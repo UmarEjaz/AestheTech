@@ -142,6 +142,7 @@ model Salon {
   invoices                   Invoice[]
   refunds                    Refund[]
   schedules                  Schedule[]
+  timeOff                    TimeOff[]
   loyaltyPoints              LoyaltyPoints[]
   loyaltyTransactions        LoyaltyTransaction[]
   recurringAppointmentSeries RecurringAppointmentSeries[]
@@ -163,26 +164,25 @@ model Salon {
 
 // User model for staff/admin accounts
 model User {
-  id                String   @id @default(cuid())
-  email             String   @unique
-  password          String
-  firstName         String
-  lastName          String
-  phone             String?
-  salonId           String? // Current/active salon (denormalized from UserSalon)
-  roleDefinitionId  String? // Current role at active salon (denormalized from UserSalon)
-  isSuperAdmin      Boolean  @default(false)
-  isActive          Boolean  @default(true)
-  isServiceProvider Boolean  @default(false)
-  createdAt         DateTime @default(now())
-  updatedAt         DateTime @updatedAt
+  id           String   @id @default(cuid())
+  email        String   @unique
+  password     String
+  firstName    String
+  lastName     String
+  phone        String?
+  salonId      String? // The branch they last used, where sign-in lands. Their role there lives on UserSalon.
+  isSuperAdmin Boolean  @default(false)
+  isActive     Boolean  @default(true)
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
 
   // Relations
   salon                   Salon?                       @relation(fields: [salonId], references: [id], onDelete: SetNull)
-  roleDefinition          RoleDefinition?              @relation(fields: [roleDefinitionId], references: [id], onDelete: SetNull)
   userSalons              UserSalon[]
   appointmentServices     AppointmentService[]         @relation("StaffAppointmentServices")
   schedules               Schedule[]
+  timeOff                 TimeOff[]                    @relation("StaffTimeOff")
+  timeOffAdded            TimeOff[]                    @relation("TimeOffAddedBy")
   sales                   Sale[]
   saleItems               SaleItem[]
   refunds                 Refund[]
@@ -199,19 +199,19 @@ model User {
   userPermissions         UserPermission[]
 
   @@index([salonId])
-  @@index([roleDefinitionId])
   @@map("users")
 }
 
 // Junction table: User ↔ Salon (many-to-many with per-salon role)
 model UserSalon {
-  id               String   @id @default(cuid())
-  userId           String
-  salonId          String
-  roleDefinitionId String
-  isActive         Boolean  @default(true)
-  createdAt        DateTime @default(now())
-  updatedAt        DateTime @updatedAt
+  id                String   @id @default(cuid())
+  userId            String
+  salonId           String
+  roleDefinitionId  String
+  isActive          Boolean  @default(true)
+  isServiceProvider Boolean  @default(false) // can be booked for services at this branch
+  createdAt         DateTime @default(now())
+  updatedAt         DateTime @updatedAt
 
   user           User           @relation(fields: [userId], references: [id], onDelete: Cascade)
   salon          Salon          @relation(fields: [salonId], references: [id], onDelete: Cascade)
@@ -374,6 +374,9 @@ model Appointment {
   notes                String?
   seriesId             String?
   isDetachedFromSeries Boolean           @default(false) // True if edited independently from series
+  // Staff who had this booking before it was moved to someone else. They may be put back on it even if
+  // they've since stopped taking new bookings (so a mistaken move can be undone).
+  pastStaffIds         String[]          @default([])
   createdAt            DateTime          @default(now())
   updatedAt            DateTime          @updatedAt
 
@@ -397,21 +400,21 @@ model Appointment {
 // Additional services on an appointment (beyond the primary service on Appointment).
 // price/duration are snapshots taken at booking time; staffId is the per-service provider.
 model AppointmentService {
-  id            String   @id @default(cuid())
+  id            String    @id @default(cuid())
   salonId       String
   appointmentId String
   serviceId     String
   staffId       String
-  price         Decimal  @db.Decimal(10, 2)
+  price         Decimal   @db.Decimal(10, 2)
   duration      Int
-  order         Int      @default(0)
+  order         Int       @default(0)
   // Absolute busy window for this provider's slice (= appointment.startTime + prior durations).
   // Stored so a Postgres exclusion constraint (see prisma/constraints.sql) can physically prevent
   // double-booking a provider. `active` is false for cancelled/no-show rows so they free the slot.
   segmentStart  DateTime?
   segmentEnd    DateTime?
-  active        Boolean  @default(true)
-  createdAt     DateTime @default(now())
+  active        Boolean   @default(true)
+  createdAt     DateTime  @default(now())
 
   salon       Salon       @relation(fields: [salonId], references: [id], onDelete: Cascade)
   appointment Appointment @relation(fields: [appointmentId], references: [id], onDelete: Cascade)
@@ -474,7 +477,7 @@ model SaleItem {
   productId  String?
   quantity   Int      @default(1)
   price      Decimal  @db.Decimal(10, 2)
-  discount   Decimal  @db.Decimal(10, 2) @default(0) // per-line discount amount (currency) off this line
+  discount   Decimal  @default(0) @db.Decimal(10, 2) // per-line discount amount (currency) off this line
   note       String? // per-line note (e.g. colour formula, special request) — shown on sale/invoice/receipt
   costAtSale Decimal? @db.Decimal(10, 2) // snapshot of cost at time of sale (for profit tracking)
   createdAt  DateTime @default(now())
@@ -572,6 +575,27 @@ model Refund {
   @@index([invoiceId])
   @@index([salonId, createdAt]) // reports: a salon's refunds in a date range
   @@map("refunds")
+}
+
+// Days a staff member is off (holiday, sick day, training...): whole days in the salon's calendar, first and
+// last day included. Nobody can be booked with them on those days, at any branch, whatever their weekly hours.
+model TimeOff {
+  id          String   @id @default(cuid())
+  salonId     String // the branch it was recorded at
+  staffId     String
+  startDate   DateTime @db.Date // first day off
+  endDate     DateTime @db.Date // last day off (included)
+  reason      String?  @db.VarChar(200)
+  createdById String?
+  createdAt   DateTime @default(now())
+
+  salon     Salon @relation(fields: [salonId], references: [id], onDelete: Cascade)
+  staff     User  @relation("StaffTimeOff", fields: [staffId], references: [id], onDelete: Cascade)
+  createdBy User? @relation("TimeOffAddedBy", fields: [createdById], references: [id], onDelete: SetNull) // who added it
+
+  @@index([staffId, endDate])
+  @@index([salonId])
+  @@map("time_off")
 }
 
 // Schedule model
@@ -928,33 +952,33 @@ model PayrollEntry {
 
 // Settings model for salon configuration — 1:1 with Salon
 model Settings {
-  id                           String  @id @default(cuid())
-  salonId                      String  @unique
-  salonName                    String  @default("AestheTech Salon")
-  salonAddress                 String? // Full address for invoices
-  salonPhone                   String? // Contact phone for invoices
-  salonEmail                   String? // Contact email for invoices
-  salonLogo                    String? // Base64 encoded logo for invoices
-  timezone                     String  @default("UTC") // IANA timezone e.g. "Asia/Karachi"
-  currencyCode                 String  @default("USD") @db.VarChar(3) // ISO 4217 currency code
-  taxRate                      Decimal @default(0) @db.Decimal(5, 2) // percentage
+  id                     String  @id @default(cuid())
+  salonId                String  @unique
+  salonName              String  @default("AestheTech Salon")
+  salonAddress           String? // Full address for invoices
+  salonPhone             String? // Contact phone for invoices
+  salonEmail             String? // Contact email for invoices
+  salonLogo              String? // Base64 encoded logo for invoices
+  timezone               String  @default("UTC") // IANA timezone e.g. "Asia/Karachi"
+  currencyCode           String  @default("USD") @db.VarChar(3) // ISO 4217 currency code
+  taxRate                Decimal @default(0) @db.Decimal(5, 2) // percentage
   // Business tax/VAT/GST registration number shown on invoices & receipts (required for a compliant
   // tax invoice where the salon is tax-registered). Free text; null = not set.
-  taxNumber                    String? @db.VarChar(50)
+  taxNumber              String? @db.VarChar(50)
   // Optional terms / footer note printed at the foot of sales receipts & invoices (e.g. a return
   // policy or thank-you message). Free text; null = not shown.
-  receiptFooter                String? @db.VarChar(300)
-  businessHoursStart           String  @default("09:00") // HH:mm format
-  businessHoursEnd             String  @default("19:00") // HH:mm format
-  appointmentInterval          Int     @default(30) // minutes
-  allowOnlineBooking           Boolean @default(true)
+  receiptFooter          String? @db.VarChar(300)
+  businessHoursStart     String  @default("09:00") // HH:mm format
+  businessHoursEnd       String  @default("19:00") // HH:mm format
+  appointmentInterval    Int     @default(30) // minutes
+  allowOnlineBooking     Boolean @default(true)
   // Which mode the New-booking screen opens in by default: "WALK_IN" (here now) or "APPOINTMENT" (later).
-  defaultBookingMode           String  @default("APPOINTMENT")
+  defaultBookingMode     String  @default("APPOINTMENT")
   // Paper size for printed/downloaded customer receipts. One of RECEIPT_SIZES
   // (lib/constants/receipt-sizes.ts): "THERMAL_80" | "THERMAL_58" | "A5" | "A4".
-  receiptSize                  String  @default("THERMAL_80")
-  loyaltyProgramEnabled        Boolean @default(true)
-  loyaltyPointsPerDollar       Int     @default(1)
+  receiptSize            String  @default("THERMAL_80")
+  loyaltyProgramEnabled  Boolean @default(true)
+  loyaltyPointsPerDollar Int     @default(1)
 
   // Loyalty tier thresholds
   goldThreshold     Int @default(500)
@@ -1069,7 +1093,6 @@ model RoleDefinition {
   // Reverse relations
   userSalons      UserSalon[]
   rolePermissions RolePermission[]
-  users           User[]
 
   @@unique([salonId, slug])
   @@index([salonId])

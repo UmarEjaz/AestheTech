@@ -7,7 +7,9 @@ const mockGetSettings = vi.fn();
 const mockServiceFindMany = vi.fn();
 const mockAppointmentFindMany = vi.fn();
 const mockUserSalonFindMany = vi.fn();
+const mockScheduleFindMany = vi.fn();
 
+vi.mock("server-only", () => ({}));
 vi.mock("@/lib/auth-helpers", () => ({ checkAuth: (...a: unknown[]) => mockCheckAuth(...a) }));
 vi.mock("@/lib/permissions", () => ({ hasPermission: vi.fn() }));
 vi.mock("./settings", () => ({ getSettings: (...a: unknown[]) => mockGetSettings(...a) }));
@@ -20,17 +22,20 @@ vi.mock("@/lib/payment-guards", () => ({ assertPaymentOwner: vi.fn() }));
 vi.mock("@/lib/prisma", () => ({
   prisma: {
     service: { findMany: (...a: unknown[]) => mockServiceFindMany(...a) },
-    appointment: { findMany: (...a: unknown[]) => mockAppointmentFindMany(...a) },
+    appointment: { findMany: (...a: unknown[]) => mockAppointmentFindMany(...a), findFirst: vi.fn(async () => ({ pastStaffIds: [], services: [{ staffId: "stf_1" }] })) },
     userSalon: { findMany: (...a: unknown[]) => mockUserSalonFindMany(...a) },
+    schedule: { findMany: (...a: unknown[]) => mockScheduleFindMany(...a) },
+    timeOff: { findMany: vi.fn(async () => []) },
+    user: { findUnique: vi.fn(async () => ({ firstName: "Emma", lastName: "Wilson" })) },
   },
 }));
 
-import { validateCustomTime } from "./appointment";
+import { getAvailableSlots, validateCustomTime } from "./appointment";
 
 // Karachi is UTC+5 with no DST — 09:00 local = 04:00 UTC.
 const TZ = "Asia/Karachi";
 // A future date (so "past" checks don't interfere) at a chosen local hour.
-const at = (localHour: number, localMin = 0) => {
+const at = (localHour: number, localMin = 0): Date => {
   const d = new Date();
   d.setUTCDate(d.getUTCDate() + 30);
   // localHour Karachi = (localHour - 5) UTC
@@ -52,6 +57,7 @@ beforeEach(() => {
   vi.setSystemTime(new Date("2026-06-15T12:00:00Z"));
   vi.clearAllMocks();
   mockCheckAuth.mockResolvedValue({ salonId: "salon_1", userId: "u1" });
+  mockScheduleFindMany.mockResolvedValue([]); // no weekly hours set: nobody is limited
   mockGetSettings.mockResolvedValue({
     success: true,
     data: {
@@ -137,6 +143,8 @@ describe("validateCustomTime", () => {
     expect(res.data.reason).toBe("conflict");
     // 10:00 is taken, so the next 30-min slot is 10:30.
     expect(res.data.suggestionLabel).toBe("10:30 AM");
+    // Bookings at every branch of the organization count: busy at another branch is busy
+    expect(mockAppointmentFindMany.mock.calls[0][0].where.salon.OR).toEqual(expect.arrayContaining([{ id: "salon_1" }, { parentSalonId: "salon_1" }]));
   });
 
   it("rolls the suggestion to the next open day when the requested day is full", async () => {
@@ -189,6 +197,8 @@ describe("validateCustomTime", () => {
       excludeAppointmentId: "apt_self",
     });
     expect(mockAppointmentFindMany.mock.calls[0][0].where.id).toEqual({ not: "apt_self" });
+    // ...and whoever is on it (or had it) may stay, even if they've stopped taking new bookings
+    expect(mockUserSalonFindMany.mock.calls[0][0].where.OR[1]).toMatchObject({ isActive: true, userId: { in: ["stf_1"] } });
   });
 
   it("detects a conflict on a LATER segment of a multi-service booking", async () => {
@@ -255,7 +265,32 @@ describe("validateCustomTime", () => {
     expect(res.success).toBe(false);
     if (!res.success)
       expect(res.error).toBe(
-        "Staff member not found, inactive, or not a service provider in this branch"
+        "Staff member not found, inactive, or doesn't take bookings"
       );
   });
 });
+
+describe("staff working hours", () => {
+  // stf_1 works 9:00–12:00 every day at this branch
+  const mornings = (): object[] => Array.from({ length: 7 }, (_, d) => ({ staffId: "stf_1", dayOfWeek: d, startTime: "09:00", endTime: "12:00", isAvailable: true }));
+
+  it("refuses a time they aren't working, says their hours, and suggests their next working slot", async () => {
+    mockScheduleFindMany.mockResolvedValue(mornings());
+    const res = await validateCustomTime({ assignments: oneService, startTime: at(14) });
+    if (!res.success) throw new Error(res.error);
+    expect(res.data.ok).toBe(false);
+    if (res.data.ok) return;
+    expect(res.data.reason).toBe("staff-hours");
+    expect(res.data.message).toMatch(/^Emma Wilson isn't working at that time \(Emma works 9:00 AM–12:00 PM on \w+days\)\.$/);
+    expect(res.data.suggestionHHMM).toBe("09:00"); // the next morning
+  });
+
+  it("only offers slots inside their hours", async () => {
+    mockScheduleFindMany.mockResolvedValue(mornings());
+    const res = await getAvailableSlots({ assignments: oneService, date: at(10) });
+    if (!res.success) throw new Error(res.error);
+    const labels = res.data.map((s) => formatInTz(s.startTime, "HH:mm", TZ));
+    expect(labels).toEqual(["09:00", "09:30", "10:00", "10:30", "11:00", "11:30"]);
+  });
+});
+

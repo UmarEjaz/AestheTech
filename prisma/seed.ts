@@ -5,7 +5,7 @@ import bcrypt from "bcryptjs";
 
 const prisma = new PrismaClient();
 
-async function main() {
+async function main(): Promise<void> {
   console.log("Starting seed...");
 
   // Apply partial unique index for system roles.
@@ -158,7 +158,6 @@ async function main() {
       lastName: "Johnson",
       phone: "+1234567890",
       salonId: salon.id,
-      roleDefinitionId: requireRole(defaultSalonRoles, SYSTEM_ROLES.OWNER),
     },
   });
 
@@ -170,7 +169,6 @@ async function main() {
       lastName: "Chen",
       phone: "+1234567891",
       salonId: salon.id,
-      roleDefinitionId: requireRole(defaultSalonRoles, SYSTEM_ROLES.ADMIN),
     },
   });
 
@@ -182,8 +180,6 @@ async function main() {
       lastName: "Wilson",
       phone: "+1234567892",
       salonId: salon.id,
-      roleDefinitionId: requireRole(defaultSalonRoles, SYSTEM_ROLES.STAFF),
-      isServiceProvider: true, // performs services → appears in sale/appointment staff pickers
     },
   });
 
@@ -195,8 +191,6 @@ async function main() {
       lastName: "Brown",
       phone: "+1234567893",
       salonId: salon.id,
-      roleDefinitionId: requireRole(defaultSalonRoles, SYSTEM_ROLES.STAFF),
-      isServiceProvider: true, // performs services → appears in sale/appointment staff pickers
     },
   });
 
@@ -208,7 +202,6 @@ async function main() {
       lastName: "Martinez",
       phone: "+1234567894",
       salonId: salon.id,
-      roleDefinitionId: requireRole(defaultSalonRoles, SYSTEM_ROLES.RECEPTIONIST),
     },
   });
 
@@ -217,16 +210,16 @@ async function main() {
   // Create UserSalon records for the default salon (using per-salon role IDs).
   // NOTE: superAdmin is intentionally excluded — it is platform-level only.
   const defaultSalonUsers = [
-    { user: owner, roleSlug: SYSTEM_ROLES.OWNER },
-    { user: admin, roleSlug: SYSTEM_ROLES.ADMIN },
-    { user: staff1, roleSlug: SYSTEM_ROLES.STAFF },
-    { user: staff2, roleSlug: SYSTEM_ROLES.STAFF },
-    { user: lisa, roleSlug: SYSTEM_ROLES.RECEPTIONIST },
+    { user: owner, roleSlug: SYSTEM_ROLES.OWNER, bookable: false },
+    { user: admin, roleSlug: SYSTEM_ROLES.ADMIN, bookable: false },
+    { user: staff1, roleSlug: SYSTEM_ROLES.STAFF, bookable: true }, // performs services → appears in sale/appointment staff pickers
+    { user: staff2, roleSlug: SYSTEM_ROLES.STAFF, bookable: true },
+    { user: lisa, roleSlug: SYSTEM_ROLES.RECEPTIONIST, bookable: false },
   ];
 
-  for (const { user: u, roleSlug } of defaultSalonUsers) {
+  for (const { user: u, roleSlug, bookable } of defaultSalonUsers) {
     await prisma.userSalon.create({
-      data: { userId: u.id, salonId: salon.id, roleDefinitionId: requireRole(defaultSalonRoles, roleSlug) },
+      data: { userId: u.id, salonId: salon.id, roleDefinitionId: requireRole(defaultSalonRoles, roleSlug), isServiceProvider: bookable },
     });
   }
 
@@ -267,7 +260,7 @@ async function main() {
   });
   // Assign one staff member to both branches (using the branch's per-salon Staff role)
   await prisma.userSalon.create({
-    data: { userId: staff1.id, salonId: branchSalon.id, roleDefinitionId: requireRole(branchSalonRoles, SYSTEM_ROLES.STAFF) },
+    data: { userId: staff1.id, salonId: branchSalon.id, roleDefinitionId: requireRole(branchSalonRoles, SYSTEM_ROLES.STAFF), isServiceProvider: true },
   });
 
   console.log("Created demo branch salon");
@@ -704,16 +697,19 @@ async function main() {
 
   console.log("Created staff schedules");
 
-  // Create some sample appointments for today and upcoming days (salon-scoped)
-  const today = new Date();
-  const tomorrow = new Date(today);
-  tomorrow.setDate(tomorrow.getDate() + 1);
+  // Sample appointments on the next two weekdays (the sample staff work weekdays), at times in the salon's
+  // timezone, which the seed leaves at UTC, so they fall inside opening hours wherever this runs.
+  const DAY = 86_400_000;
+  const weekday = (ms: number): number => ([0, 6].includes(new Date(ms).getUTCDay()) ? weekday(ms + DAY) : ms);
+  const today = weekday(Date.now());
+  const tomorrow = weekday(today + DAY);
+  const at = (day: number, h: number, m = 0): Date => new Date(Math.floor(day / DAY) * DAY + (h * 60 + m) * 60_000);
 
   // Single-service samples: the service's busy window (segmentStart/End) spans the whole
   // appointment, and active=true — same shape a real booking writes, so the no_provider_overlap
   // constraint protects seed rows too (no separate SQL backfill needed).
-  const a1Start = new Date(today); a1Start.setHours(10, 0, 0, 0);
-  const a1End = new Date(today); a1End.setHours(11, 0, 0, 0);
+  const a1Start = at(today, 10);
+  const a1End = at(today, 11);
   await prisma.appointment.create({
     data: {
       salonId: salon.id,
@@ -727,8 +723,8 @@ async function main() {
     },
   });
 
-  const a2Start = new Date(today); a2Start.setHours(14, 0, 0, 0);
-  const a2End = new Date(today); a2End.setHours(14, 30, 0, 0);
+  const a2Start = at(today, 14);
+  const a2End = at(today, 14, 30);
   await prisma.appointment.create({
     data: {
       salonId: salon.id,
@@ -742,8 +738,8 @@ async function main() {
     },
   });
 
-  const a3Start = new Date(tomorrow); a3Start.setHours(11, 0, 0, 0);
-  const a3End = new Date(tomorrow); a3End.setHours(12, 0, 0, 0);
+  const a3Start = at(tomorrow, 11);
+  const a3End = at(tomorrow, 12);
   await prisma.appointment.create({
     data: {
       salonId: salon.id,
@@ -758,6 +754,10 @@ async function main() {
   });
 
   console.log("Created appointments");
+
+  // A sample day off for staff2, two weeks on, added by the org owner
+  const offDay = at(today + 14 * DAY, 0);
+  await prisma.timeOff.create({ data: { salonId: salon.id, staffId: staff2.id, startDate: offDay, endDate: offDay, reason: "Holiday", createdById: owner.id } });
 
   // ============================================
   // EXPENSE CATEGORIES & EXPENSES

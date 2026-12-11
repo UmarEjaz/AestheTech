@@ -1,0 +1,420 @@
+import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
+import { Prisma } from "@prisma/client";
+
+// Staff schedules stay inside the salon the actor is signed in to (branch_b here): reads, writes and the
+// audit rows they leave. A person's shifts at other branches only count for clash checks.
+
+const { mockLogAudit, mockCheckAuth, db } = vi.hoisted(() => ({
+  mockLogAudit: vi.fn(),
+  mockCheckAuth: vi.fn(),
+  db: {
+    user: { count: vi.fn() },
+    userSalon: { findMany: vi.fn() },
+    schedule: { findUnique: vi.fn(), findMany: vi.fn(), create: vi.fn(), update: vi.fn(), delete: vi.fn(), deleteMany: vi.fn() },
+    $transaction: vi.fn(),
+    $executeRaw: vi.fn(), // the per-person schedule lock
+  },
+}));
+vi.mock("server-only", () => ({}));
+vi.mock("@/lib/prisma", () => ({ prisma: db }));
+vi.mock("./audit", () => ({ logAudit: (...a: unknown[]) => mockLogAudit(...a) }));
+vi.mock("@/lib/auth-helpers", () => ({ checkAuth: () => mockCheckAuth(), checkAuthBasic: () => mockCheckAuth() }));
+vi.mock("@/lib/permissions", () => ({ hasPermission: vi.fn(async () => true) }));
+vi.mock("./modules", () => ({ isModuleEnabled: vi.fn(async () => true) }));
+vi.mock("next/cache", () => ({ revalidatePath: vi.fn() }));
+
+import {
+  getSchedules,
+  getStaffSchedule,
+  getSchedule,
+  getStaffWithSchedules,
+  getAvailabilityForDate,
+  createSchedule,
+  setWeekSchedule,
+  copySchedule,
+  updateSchedule,
+  deleteSchedule,
+  toggleScheduleAvailability,
+  reassignSchedule,
+} from "./schedule";
+import { hasPermission } from "@/lib/permissions";
+
+/** The salon of the one audit row the action wrote (fails if it wrote none, or more than one). */
+const loggedSalon = (): unknown => {
+  expect(mockLogAudit).toHaveBeenCalledTimes(1);
+  return mockLogAudit.mock.calls[0][0].salonId;
+};
+
+beforeEach((): void => {
+  vi.clearAllMocks();
+  db.$transaction.mockImplementation(async (fn: (tx: typeof db) => Promise<unknown>) => fn(db));
+  vi.mocked(hasPermission).mockResolvedValue(true);
+  mockCheckAuth.mockResolvedValue({ userId: "u1", role: "OWNER", roleId: "r1", salonId: "branch_b", isSuperAdmin: false });
+});
+
+afterEach((): void => {
+  vi.restoreAllMocks(); // undo the console.error silencing spy, even when a test fails early
+});
+
+describe("schedule reads show only the actor's own salon's shifts", () => {
+  beforeEach((): void => {
+    db.schedule.findMany.mockResolvedValue([]);
+  });
+
+  it("the list, filtered or not", async () => {
+    await getSchedules();
+    expect(db.schedule.findMany).toHaveBeenLastCalledWith(expect.objectContaining({ where: { salonId: "branch_b" } }));
+    await getSchedules({ staffId: "s1", dayOfWeek: 0 });
+    expect(db.schedule.findMany).toHaveBeenLastCalledWith(expect.objectContaining({ where: { salonId: "branch_b", staffId: "s1", dayOfWeek: 0 } }));
+  });
+
+  it("one person's week", async () => {
+    await getStaffSchedule("s1");
+    expect(db.schedule.findMany).toHaveBeenCalledWith(expect.objectContaining({ where: { staffId: "s1", salonId: "branch_b" } }));
+  });
+
+  it("a single shift: another salon's is not found", async () => {
+    db.schedule.findUnique.mockResolvedValue({ id: "sch1", salonId: "branch_a" });
+    expect(await getSchedule("sch1")).toEqual({ success: false, error: "Schedule not found" });
+    db.schedule.findUnique.mockResolvedValue({ id: "sch1", salonId: "branch_b" });
+    expect(await getSchedule("sch1")).toEqual({ success: true, data: { id: "sch1", salonId: "branch_b" } });
+  });
+
+  it("the staff list: this salon's members, with only their shifts here and their role here", async () => {
+    const shifts = [{ id: "sch1", dayOfWeek: 1, startTime: "09:00", endTime: "17:00", shiftType: "REGULAR", isAvailable: true }];
+    db.userSalon.findMany.mockResolvedValue([
+      { user: { id: "s1", firstName: "Sam", lastName: "Lee", email: "sam@example.com", schedules: shifts }, roleDefinition: { name: "Stylist", slug: "stylist" } },
+    ]);
+    const result = await getStaffWithSchedules();
+    const query = db.userSalon.findMany.mock.calls[0][0];
+    expect(query.where).toEqual({ salonId: "branch_b", isActive: true, user: { isActive: true, isSuperAdmin: false } }); // no super admins
+    expect(query.select.user.select.schedules.where).toEqual({ salonId: "branch_b" });
+    expect(result).toEqual({
+      success: true,
+      data: [{ id: "s1", firstName: "Sam", lastName: "Lee", email: "sam@example.com", role: "stylist", roleLabel: "Stylist", schedules: shifts }],
+    });
+  });
+
+  it("who works on a given day", async () => {
+    db.schedule.findMany.mockResolvedValue([
+      { staffId: "s1", staff: { firstName: "Sam", lastName: "Lee" }, startTime: "09:00", endTime: "17:00", isAvailable: true },
+    ]);
+    const result = await getAvailabilityForDate(new Date(2026, 10, 2, 12)); // a Monday, local time
+    expect(db.schedule.findMany).toHaveBeenCalledWith(expect.objectContaining({ where: { dayOfWeek: 1, salonId: "branch_b" } }));
+    expect(result).toEqual({ success: true, data: [{ staffId: "s1", staffName: "Sam Lee", startTime: "09:00", endTime: "17:00", isAvailable: true }] });
+  });
+
+  it("asks for nothing when not signed in", async () => {
+    mockCheckAuth.mockResolvedValue(null);
+    expect(await getSchedules()).toEqual({ success: false, error: "Unauthorized" });
+    expect(db.schedule.findMany).not.toHaveBeenCalled();
+  });
+});
+
+describe("schedules: only the actor's own salon's can be changed", () => {
+  const ownSalonOnly = { where: { id: "sch1", salonId: "branch_b" } };
+
+  it("won't update another salon's schedule", async () => {
+    db.schedule.findUnique.mockResolvedValue(null);
+    const result = await updateSchedule("sch1", { staffId: "s1", dayOfWeek: 1, startTime: "09:00", endTime: "17:00", shiftType: "REGULAR", isAvailable: true });
+    expect(result).toEqual({ success: false, error: "Schedule not found" });
+    expect(db.schedule.findUnique).toHaveBeenCalledWith(ownSalonOnly);
+    expect(mockLogAudit).not.toHaveBeenCalled();
+  });
+
+  it("won't move another salon's schedule to a new day", async () => {
+    db.schedule.findUnique.mockResolvedValue(null);
+    expect(await reassignSchedule("sch1", 2)).toEqual({ success: false, error: "Schedule not found" });
+    expect(db.schedule.findUnique).toHaveBeenCalledWith(ownSalonOnly);
+  });
+
+  it("won't toggle another salon's schedule", async () => {
+    db.schedule.findUnique.mockResolvedValue(null);
+    expect(await toggleScheduleAvailability("sch1")).toEqual({ success: false, error: "Schedule not found" });
+    expect(db.schedule.findUnique).toHaveBeenCalledWith(expect.objectContaining(ownSalonOnly));
+  });
+
+  describe("within the actor's own salon, the write itself is scoped too", () => {
+    const shift = { id: "sch1", staffId: "s1", dayOfWeek: 1, startTime: "09:00", endTime: "17:00", isAvailable: true };
+    beforeEach((): void => {
+      db.schedule.findUnique.mockResolvedValue(shift);
+      db.schedule.findMany.mockResolvedValue([]); // no overlapping shifts
+      db.schedule.update.mockResolvedValue(shift);
+    });
+
+    it("update", async () => {
+      expect((await updateSchedule("sch1", { ...shift, shiftType: "REGULAR" })).success).toBe(true);
+      expect(db.schedule.update).toHaveBeenCalledWith(expect.objectContaining(ownSalonOnly));
+      expect(loggedSalon()).toBe("branch_b");
+    });
+
+    it("an edit takes the person's lock before reading the shift it checks, so it can't check a stale copy", async () => {
+      // Before the lock it only learns whose shift it is; a save that got in first moved the shift to 13:00-18:00.
+      db.schedule.findUnique.mockResolvedValueOnce({ staffId: "s1" }).mockResolvedValueOnce({ ...shift, startTime: "13:00", endTime: "18:00" });
+      expect((await reassignSchedule("sch1", 2)).success).toBe(true);
+      expect(db.$executeRaw.mock.calls[0].slice(1)).toEqual(["staff-schedule", "s1"]);
+      expect(db.$executeRaw.mock.invocationCallOrder[0]).toBeLessThan(db.schedule.findUnique.mock.invocationCallOrder[1]);
+      // The clash check used the fresh times, on the new day.
+      expect(db.schedule.findMany).toHaveBeenCalledWith(expect.objectContaining({ where: { staffId: "s1", dayOfWeek: 2, id: { not: "sch1" } } }));
+      db.schedule.findMany.mockResolvedValue([{ startTime: "17:00", endTime: "18:00", salon: { name: "North" } }]); // clashes with 13-18, not 09-17
+      db.schedule.findUnique.mockResolvedValueOnce({ staffId: "s1" }).mockResolvedValueOnce({ ...shift, startTime: "13:00", endTime: "18:00" });
+      expect(await reassignSchedule("sch1", 2)).toEqual({
+        success: false,
+        error: "Cannot move: overlaps with existing shift (17:00 - 18:00 on Tuesday at North)",
+      });
+    });
+
+    it("a clash when adding, editing or moving one shift is refused with its message, not logged as a fault", async () => {
+      const errorLog = vi.spyOn(console, "error").mockImplementation(() => {});
+      const clashing = [{ startTime: "08:00", endTime: "10:00", salon: { name: "North" } }];
+      db.user.count.mockResolvedValue(1);
+      db.schedule.findMany.mockResolvedValue(clashing);
+      expect(await createSchedule({ staffId: "s1", dayOfWeek: 1, startTime: "09:00", endTime: "17:00", shiftType: "REGULAR", isAvailable: true })).toEqual({
+        success: false,
+        error: "Schedule overlaps with existing shift (08:00 - 10:00 on Monday at North)",
+      });
+      db.schedule.findUnique.mockResolvedValueOnce({ staffId: "s1" }).mockResolvedValueOnce(shift);
+      expect(await updateSchedule("sch1", { staffId: "s1", dayOfWeek: 1, startTime: "09:00", endTime: "17:00", shiftType: "REGULAR", isAvailable: true })).toEqual({
+        success: false,
+        error: "Schedule overlaps with existing shift (08:00 - 10:00 on Monday at North)",
+      });
+      db.schedule.findUnique.mockResolvedValueOnce({ staffId: "s1" }).mockResolvedValueOnce(shift);
+      expect(await reassignSchedule("sch1", 1)).toEqual({ success: false, error: "Cannot move: overlaps with existing shift (08:00 - 10:00 on Monday at North)" });
+      expect(errorLog).not.toHaveBeenCalled();
+      expect(db.schedule.create).not.toHaveBeenCalled();
+      expect(db.schedule.update).not.toHaveBeenCalled();
+    });
+
+    it("a real fault while saving one shift is still logged, with a generic message", async () => {
+      const errorLog = vi.spyOn(console, "error").mockImplementation(() => {});
+      db.user.count.mockResolvedValue(1);
+      db.$executeRaw.mockRejectedValueOnce(new Error("connection lost"));
+      expect(await createSchedule({ staffId: "s1", dayOfWeek: 1, startTime: "09:00", endTime: "17:00", shiftType: "REGULAR", isAvailable: true })).toEqual({
+        success: false,
+        error: "Failed to create schedule", // not the raw technical message
+      });
+      expect(errorLog).toHaveBeenCalledWith("Error creating schedule:", expect.any(Error));
+    });
+
+    it("an update also takes the lock before reading the shift it checks", async () => {
+      // Another save moved the shift to Wednesday while this one waited: the check must look at Wednesday.
+      db.schedule.findUnique.mockResolvedValueOnce({ staffId: "s1" }).mockResolvedValueOnce({ ...shift, dayOfWeek: 3 });
+      expect((await updateSchedule("sch1", { ...shift, shiftType: "REGULAR" })).success).toBe(true);
+      expect(db.$executeRaw.mock.invocationCallOrder[0]).toBeLessThan(db.schedule.findUnique.mock.invocationCallOrder[1]);
+      expect(db.schedule.findMany).toHaveBeenCalledWith(expect.objectContaining({ where: { staffId: "s1", dayOfWeek: 3, id: { not: "sch1" } } }));
+    });
+
+    it("says not found when the shift was deleted while it waited for the lock", async () => {
+      db.schedule.findUnique.mockResolvedValueOnce({ staffId: "s1" }).mockResolvedValueOnce(null);
+      expect(await updateSchedule("sch1", { ...shift, shiftType: "REGULAR" })).toEqual({ success: false, error: "Schedule not found" });
+      expect(db.$executeRaw.mock.calls[0].slice(1)).toEqual(["staff-schedule", "s1"]);
+      expect(db.schedule.update).not.toHaveBeenCalled();
+      expect(mockLogAudit).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      ["update", () => updateSchedule("sch1", { ...shift, shiftType: "REGULAR" })],
+      ["move", () => reassignSchedule("sch1", 2)],
+      ["toggle", () => toggleScheduleAvailability("sch1")],
+    ])("%s says not found, not a technical error, when the shift was deleted just before the write", async (_label, run) => {
+      const errorLog = vi.spyOn(console, "error").mockImplementation(() => {});
+      db.schedule.update.mockRejectedValue(new Prisma.PrismaClientKnownRequestError("No record", { code: "P2025", clientVersion: "6" }));
+      expect(await run()).toEqual({ success: false, error: "Schedule not found" });
+      expect(errorLog).not.toHaveBeenCalled();
+    });
+
+    it("move to another day", async () => {
+      expect((await reassignSchedule("sch1", 2)).success).toBe(true);
+      expect(db.schedule.update).toHaveBeenCalledWith(expect.objectContaining(ownSalonOnly));
+      expect(loggedSalon()).toBe("branch_b");
+    });
+
+    it("toggle", async () => {
+      expect((await toggleScheduleAvailability("sch1")).success).toBe(true);
+      expect(db.schedule.update).toHaveBeenCalledWith(expect.objectContaining(ownSalonOnly));
+      expect(loggedSalon()).toBe("branch_b");
+    });
+  });
+
+  it("says a schedule it can't find to delete wasn't found, not that something broke", async () => {
+    const errorLog = vi.spyOn(console, "error").mockImplementation(() => {});
+    db.schedule.delete.mockRejectedValue(new Prisma.PrismaClientKnownRequestError("No record", { code: "P2025", clientVersion: "6" }));
+    expect(await deleteSchedule("sch1")).toEqual({ success: false, error: "Schedule not found" });
+    expect(errorLog).not.toHaveBeenCalled();
+    expect(mockLogAudit).not.toHaveBeenCalled();
+  });
+
+  it("won't give a shift to someone who isn't staff at this salon", async () => {
+    db.user.count.mockResolvedValue(0);
+    const result = await createSchedule({ staffId: "s9", dayOfWeek: 1, startTime: "09:00", endTime: "17:00", shiftType: "REGULAR", isAvailable: true });
+    expect(result).toEqual({ success: false, error: "Staff member not found or inactive" });
+    expect(db.user.count).toHaveBeenCalledWith({
+      where: { id: "s9", isActive: true, isSuperAdmin: false, userSalons: { some: { salonId: "branch_b", isActive: true } } }, // never a super admin
+    });
+  });
+
+  const memberHere = { where: { id: "s9", isActive: true, isSuperAdmin: false, userSalons: { some: { salonId: "branch_b", isActive: true } } } };
+
+  it("won't set a week of shifts for someone who isn't staff at this salon", async () => {
+    db.user.count.mockResolvedValue(0);
+    const result = await setWeekSchedule({ staffId: "s9", schedules: [{ dayOfWeek: 1, startTime: "09:00", endTime: "17:00", shiftType: "REGULAR", isAvailable: true }] });
+    expect(result).toEqual({ success: false, error: "Staff member not found or inactive" });
+    expect(db.user.count).toHaveBeenCalledWith(memberHere);
+    expect(db.$transaction).not.toHaveBeenCalled();
+  });
+
+  it("won't save a week for someone removed from this branch while the save waited for their lock", async () => {
+    db.user.count.mockResolvedValueOnce(1).mockResolvedValueOnce(0); // here at first, gone once the lock is held
+    const result = await setWeekSchedule({ staffId: "s9", schedules: [{ dayOfWeek: 1, startTime: "09:00", endTime: "17:00", shiftType: "REGULAR", isAvailable: true }] });
+    expect(result).toEqual({ success: false, error: "Staff member not found or inactive" });
+    expect(db.$executeRaw.mock.invocationCallOrder[0]).toBeLessThan(db.user.count.mock.invocationCallOrder[1]);
+    expect(db.schedule.deleteMany).not.toHaveBeenCalled();
+    expect(db.schedule.create).not.toHaveBeenCalled();
+  });
+
+  it("gives a shift to active staff of this salon, and logs it here", async () => {
+    db.user.count.mockResolvedValue(1);
+    db.schedule.findMany.mockResolvedValue([]); // no overlaps
+    db.schedule.create.mockResolvedValue({ id: "sch2" });
+    const result = await createSchedule({ staffId: "s9", dayOfWeek: 1, startTime: "09:00", endTime: "17:00", shiftType: "REGULAR", isAvailable: true });
+    expect(result.success).toBe(true);
+    expect(db.user.count).toHaveBeenCalledWith(memberHere);
+    expect(db.schedule.create).toHaveBeenCalledWith(expect.objectContaining({ data: expect.objectContaining({ salonId: "branch_b", staffId: "s9" }) }));
+    expect(loggedSalon()).toBe("branch_b");
+  });
+
+  describe("a week of shifts that clashes with one the person has at another branch", () => {
+    const elsewhere = { startTime: "08:00", endTime: "12:00", salon: { name: "North" } }; // what's left after this branch's are cleared
+    const clash = "This overlaps a shift they already have (08:00 - 12:00 on Monday at North).";
+    /** The person's lock came first, then this branch's shifts were cleared, then the clash check looked at every branch. */
+    const checkedAfterClearing = (): void => {
+      const lastRead = db.schedule.findMany.mock.calls.length - 1;
+      expect(db.schedule.findMany.mock.calls[lastRead][0]).toEqual(expect.objectContaining({ where: { staffId: "s9", dayOfWeek: 1 } }));
+      expect(db.$executeRaw.mock.invocationCallOrder[0]).toBeLessThan(db.schedule.deleteMany.mock.invocationCallOrder[0]);
+      expect(db.schedule.deleteMany.mock.invocationCallOrder[0]).toBeLessThan(db.schedule.findMany.mock.invocationCallOrder[lastRead]);
+      expect(db.$executeRaw.mock.calls[0].slice(1)).toEqual(["staff-schedule", "s9"]);
+    };
+    beforeEach((): void => {
+      db.user.count.mockResolvedValue(1);
+    });
+
+    it("isn't set, and isn't logged as a fault", async () => {
+      const errorLog = vi.spyOn(console, "error").mockImplementation(() => {});
+      db.schedule.findMany.mockResolvedValueOnce([]).mockResolvedValue([elsewhere]);
+      const result = await setWeekSchedule({ staffId: "s9", schedules: [{ dayOfWeek: 1, startTime: "09:00", endTime: "17:00", shiftType: "REGULAR", isAvailable: true }] });
+      expect(result).toEqual({ success: false, error: clash });
+      expect(db.schedule.create).not.toHaveBeenCalled();
+      expect(errorLog).not.toHaveBeenCalled();
+      checkedAfterClearing();
+    });
+
+    it("isn't copied", async () => {
+      db.schedule.findMany
+        .mockResolvedValueOnce([{ dayOfWeek: 1, startTime: "09:00", endTime: "17:00", shiftType: "REGULAR", isAvailable: true }]) // the source's
+        .mockResolvedValueOnce([]) // the target's at this branch
+        .mockResolvedValue([elsewhere]);
+      expect(await copySchedule("s1", "s9")).toEqual({ success: false, error: clash });
+      expect(db.schedule.create).not.toHaveBeenCalled();
+      checkedAfterClearing();
+    });
+  });
+
+  describe("which permission a week save needs is decided after the person's lock", () => {
+    const monday = [{ dayOfWeek: 1, startTime: "09:00", endTime: "17:00", shiftType: "REGULAR" as const, isAvailable: true }];
+    beforeEach((): void => {
+      db.user.count.mockResolvedValue(1);
+    });
+
+    it("counts a Monday shift another save added while this one waited, so it needs update", async () => {
+      const errorLog = vi.spyOn(console, "error").mockImplementation(() => {});
+      vi.mocked(hasPermission).mockImplementation(async (_r, p) => p !== "schedules:update");
+      db.schedule.findMany.mockResolvedValue([{ dayOfWeek: 1 }]); // what the person has here once the lock is held
+      const result = await setWeekSchedule({ staffId: "s9", schedules: monday });
+      expect(result).toEqual({ success: false, error: "You don't have permission to update schedules" });
+      expect(db.$executeRaw.mock.invocationCallOrder[0]).toBeLessThan(db.schedule.findMany.mock.invocationCallOrder[0]);
+      expect(db.schedule.findMany).toHaveBeenCalledWith({ where: { staffId: "s9", salonId: "branch_b" }, select: { dayOfWeek: true } });
+      expect(db.schedule.deleteMany).not.toHaveBeenCalled();
+      expect(db.schedule.create).not.toHaveBeenCalled();
+      expect(mockLogAudit).not.toHaveBeenCalled();
+      expect(errorLog).not.toHaveBeenCalled(); // a refusal, not a fault
+    });
+
+    it("counts shifts another save removed while this one waited, so a copy needs create", async () => {
+      vi.mocked(hasPermission).mockImplementation(async (_r, p) => p !== "schedules:create");
+      db.schedule.findMany.mockResolvedValueOnce(monday).mockResolvedValue([]); // the source's, then the target's under the lock
+      expect(await copySchedule("s1", "s9")).toEqual({ success: false, error: "You don't have permission to create schedules" });
+      expect(db.$executeRaw.mock.invocationCallOrder[0]).toBeLessThan(db.schedule.findMany.mock.invocationCallOrder[1]);
+      expect(db.schedule.deleteMany).not.toHaveBeenCalled();
+      expect(mockLogAudit).not.toHaveBeenCalled();
+    });
+
+    it("needs delete to clear a week: an empty week wipes the days they have", async () => {
+      vi.mocked(hasPermission).mockImplementation(async (_r, p) => p !== "schedules:delete");
+      db.schedule.findMany.mockResolvedValue([{ dayOfWeek: 1 }, { dayOfWeek: 2 }]);
+      expect(await setWeekSchedule({ staffId: "s9", schedules: [] })).toEqual({ success: false, error: "You don't have permission to delete schedules" });
+      expect(db.schedule.deleteMany).not.toHaveBeenCalled();
+      expect(mockLogAudit).not.toHaveBeenCalled();
+    });
+
+    it("needs delete when a copy drops days the person has, and names everything missing", async () => {
+      vi.mocked(hasPermission).mockImplementation(async (_r, p) => p === "schedules:create");
+      db.schedule.findMany.mockResolvedValueOnce(monday).mockResolvedValue([{ dayOfWeek: 1 }, { dayOfWeek: 2 }]); // copying Monday over Mon + Tue
+      expect(await copySchedule("s1", "s9")).toEqual({ success: false, error: "You don't have permission to update schedules and delete schedules" });
+      expect(db.schedule.deleteMany).not.toHaveBeenCalled();
+    });
+
+    it("lets someone allowed only to delete clear a week", async () => {
+      vi.mocked(hasPermission).mockImplementation(async (_r, p) => p === "schedules:delete");
+      db.schedule.findMany.mockResolvedValue([{ dayOfWeek: 1 }, { dayOfWeek: 2 }]);
+      expect(await setWeekSchedule({ staffId: "s9", schedules: [] })).toEqual({ success: true, data: [] });
+      expect(db.schedule.deleteMany).toHaveBeenCalledWith({ where: { staffId: "s9", salonId: "branch_b" } });
+      expect(loggedSalon()).toBe("branch_b");
+    });
+
+    it("asks for no extra permission to save an empty week for someone with no shifts here: nothing changes", async () => {
+      vi.mocked(hasPermission).mockImplementation(async (_r, p) => p === "schedules:update"); // update only, no create or delete
+      db.schedule.findMany.mockResolvedValue([]);
+      expect(await setWeekSchedule({ staffId: "s9", schedules: [] })).toEqual({ success: true, data: [] });
+      expect(db.schedule.create).not.toHaveBeenCalled();
+    });
+
+    it("still needs create to add a first day for someone with no shifts here", async () => {
+      vi.mocked(hasPermission).mockImplementation(async (_r, p) => p !== "schedules:create");
+      db.schedule.findMany.mockResolvedValue([]);
+      expect(await setWeekSchedule({ staffId: "s9", schedules: monday })).toEqual({ success: false, error: "You don't have permission to create schedules" });
+      expect(db.schedule.create).not.toHaveBeenCalled();
+    });
+
+    it("allows it with every permission it needs", async () => {
+      db.schedule.findMany.mockResolvedValueOnce([{ dayOfWeek: 1 }, { dayOfWeek: 2 }]).mockResolvedValue([]);
+      db.schedule.create.mockResolvedValue({ id: "sch3" });
+      expect((await setWeekSchedule({ staffId: "s9", schedules: monday })).success).toBe(true);
+      expect(vi.mocked(hasPermission).mock.calls.map((c) => c[1])).toEqual(expect.arrayContaining(["schedules:update", "schedules:delete"]));
+      expect(loggedSalon()).toBe("branch_b");
+    });
+
+    it("refuses someone with no say over schedules before looking anything up or taking the lock", async () => {
+      vi.mocked(hasPermission).mockResolvedValue(false);
+      const refused = { success: false, error: "You don't have permission to change schedules" };
+      expect(await setWeekSchedule({ staffId: "s9", schedules: monday })).toEqual(refused);
+      expect(await copySchedule("s1", "s9")).toEqual(refused);
+      expect(db.user.count).not.toHaveBeenCalled();
+      expect(db.schedule.findMany).not.toHaveBeenCalled();
+      expect(db.$executeRaw).not.toHaveBeenCalled();
+    });
+  });
+
+  it("won't copy a week of shifts to someone who isn't staff at this salon", async () => {
+    db.schedule.findMany.mockResolvedValue([{ dayOfWeek: 1, startTime: "09:00", endTime: "17:00" }]);
+    db.user.count.mockResolvedValue(0);
+    expect(await copySchedule("s1", "s9")).toEqual({ success: false, error: "Staff member not found or inactive" });
+    expect(mockLogAudit).not.toHaveBeenCalled();
+  });
+
+  it("deletes only within the actor's salon, and logs it there", async () => {
+    db.schedule.delete.mockResolvedValue({ staffId: "s1", dayOfWeek: 1, startTime: "09:00", endTime: "17:00" });
+    expect((await deleteSchedule("sch1")).success).toBe(true);
+    expect(db.schedule.delete).toHaveBeenCalledWith(expect.objectContaining(ownSalonOnly));
+    expect(loggedSalon()).toBe("branch_b");
+  });
+});

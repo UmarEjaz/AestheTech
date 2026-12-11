@@ -231,6 +231,7 @@ export async function createService(data: ServiceFormData): Promise<ActionResult
     entityId: service.id,
     userId: authResult.userId,
     userRole: authResult.role,
+    salonId: authResult.salonId,
     details: { name: rest.name, price: rest.price, cost: cost ?? null, duration: rest.duration },
   });
 
@@ -295,6 +296,7 @@ export async function updateService(
     entityId: id,
     userId: authResult.userId,
     userRole: authResult.role,
+    salonId: authResult.salonId,
     details: changes,
   });
 
@@ -336,6 +338,7 @@ export async function deleteService(id: string): Promise<ActionResult> {
     entityId: id,
     userId: authResult.userId,
     userRole: authResult.role,
+    salonId: authResult.salonId,
     details: { name: service.name },
   });
 
@@ -368,6 +371,7 @@ export async function restoreService(id: string): Promise<ActionResult> {
     entityId: id,
     userId: authResult.userId,
     userRole: authResult.role,
+    salonId: authResult.salonId,
     details: { name: service.name },
   });
 

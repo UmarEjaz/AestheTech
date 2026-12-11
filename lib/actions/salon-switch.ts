@@ -79,13 +79,10 @@ export async function switchSalon(
       return { success: false, error: "This salon is not active" };
     }
 
-    // Update user's current salon and roleDefinitionId
+    // Remember this branch so their next sign-in lands here (their role here lives on the membership)
     await prisma.user.update({
       where: { id: authResult.userId },
-      data: {
-        salonId: targetSalonId,
-        roleDefinitionId: userSalon.roleDefinitionId,
-      },
+      data: { salonId: targetSalonId },
     });
 
     return {

@@ -35,7 +35,7 @@ interface ResolvedActor {
  * no active salon, or no role can be resolved.
  *  - PLATFORM ("Enter salon"): the super admin acts as themselves, unrestricted.
  *  - AS_USER ("Login as Owner/user"): behaves exactly as the borrowed tenant user.
- *  - No impersonation: ordinary tenant user (or legacy super admin pinned to a salon).
+ *  - No impersonation: ordinary tenant user (or an unimpersonated super admin, who has no salon and is denied).
  */
 function resolveActor(u: Session["user"]): ResolvedActor | null {
   const a = getEffectiveActor(u);

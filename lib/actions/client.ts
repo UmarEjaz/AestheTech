@@ -2,6 +2,7 @@
 
 import { revalidatePath } from "next/cache";
 import { prisma } from "@/lib/prisma";
+import { auditActor } from "@/lib/effective-actor";
 import { checkAuth } from "@/lib/auth-helpers";
 import { clientSchema, clientUpdateSchema, walkInClientSchema, bookingClientSchema, ClientFormData, ClientSearchParams, WalkInClientData, BookingClientData } from "@/lib/validations/client";
 import { Prisma, LoyaltyTier, AppointmentStatus } from "@prisma/client";
@@ -91,76 +92,74 @@ export async function getClients(params: ClientSearchParams = {}): Promise<Actio
 }
 
 // Function to get client include with fresh date filter (avoids stale date issue)
-function getClientInclude() {
-  return {
-    loyaltyPoints: true,
-    // "Total visits" = completed appointments only (not scheduled/cancelled/no-show).
-    _count: {
-      select: {
-        appointments: { where: { status: "COMPLETED" as const } },
-      },
+const getClientInclude = (() => ({
+  loyaltyPoints: true,
+  // "Total visits" = completed appointments only (not scheduled/cancelled/no-show).
+  _count: {
+    select: {
+      appointments: { where: { status: "COMPLETED" as const } },
     },
-    appointments: {
-      orderBy: { startTime: "desc" as const },
-      take: 10,
-      include: {
-        services: {
-          orderBy: { order: "asc" as const },
-          select: {
-            service: { select: { name: true } },
-            staff: { select: { firstName: true, lastName: true } },
-          },
-        },
-      },
-    },
-    sales: {
-      orderBy: { createdAt: "desc" as const },
-      take: 10,
-      include: {
-        items: {
-          include: {
-            service: true,
-            product: true,
-          },
+  },
+  appointments: {
+    orderBy: { startTime: "desc" as const },
+    take: 10,
+    include: {
+      services: {
+        orderBy: { order: "asc" as const },
+        select: {
+          service: { select: { name: true } },
+          staff: { select: { firstName: true, lastName: true } },
         },
       },
     },
-    loyaltyTransactions: {
-      orderBy: { createdAt: "desc" as const },
-      take: 50,
-    },
-    recurringSeries: {
-      orderBy: { createdAt: "desc" as const },
-      include: {
-        service: {
-          select: { name: true, duration: true },
-        },
-        staff: {
-          select: { firstName: true, lastName: true },
-        },
-        client: {
-          select: { firstName: true, lastName: true },
-        },
-        exceptions: {
-          select: { id: true, date: true, reason: true },
-          orderBy: { date: "asc" as const },
-        },
-        appointments: {
-          where: {
-            startTime: { gte: new Date() }, // Evaluated fresh on each call
-            status: { notIn: ["CANCELLED", "NO_SHOW"] as const },
-          },
-          orderBy: { startTime: "asc" as const },
-          select: {
-            id: true,
-            startTime: true,
-            status: true,
-          },
+  },
+  sales: {
+    orderBy: { createdAt: "desc" as const },
+    take: 10,
+    include: {
+      items: {
+        include: {
+          service: true,
+          product: true,
         },
       },
     },
-  } satisfies Prisma.ClientInclude;
-}
+  },
+  loyaltyTransactions: {
+    orderBy: { createdAt: "desc" as const },
+    take: 50,
+  },
+  recurringSeries: {
+    orderBy: { createdAt: "desc" as const },
+    include: {
+      service: {
+        select: { name: true, duration: true },
+      },
+      staff: {
+        select: { firstName: true, lastName: true },
+      },
+      client: {
+        select: { firstName: true, lastName: true },
+      },
+      exceptions: {
+        select: { id: true, date: true, reason: true },
+        orderBy: { date: "asc" as const },
+      },
+      appointments: {
+        where: {
+          startTime: { gte: new Date() }, // Evaluated fresh on each call
+          status: { notIn: ["CANCELLED", "NO_SHOW"] as const },
+        },
+        orderBy: { startTime: "asc" as const },
+        select: {
+          id: true,
+          startTime: true,
+          status: true,
+        },
+      },
+    },
+  },
+})) satisfies () => Prisma.ClientInclude;
 
 export type ClientWithRelations = Prisma.ClientGetPayload<{
   include: ReturnType<typeof getClientInclude>;
@@ -258,8 +257,7 @@ export async function createClient(data: ClientFormData): Promise<ActionResult<{
     action: "CLIENT_CREATED",
     entityType: "Client",
     entityId: client.id,
-    userId: authResult.userId,
-    userRole: authResult.role,
+    ...auditActor(authResult),
     details: { firstName: rest.firstName, lastName: rest.lastName, phone: rest.phone },
   });
 
@@ -322,8 +320,7 @@ export async function createWalkInClient(data: WalkInClientData): Promise<Action
     action: "WALKIN_CLIENT_CREATED",
     entityType: "Client",
     entityId: client.id,
-    userId: authResult.userId,
-    userRole: authResult.role,
+    ...auditActor(authResult),
     details: { firstName, phone: normalizedPhone },
   });
 
@@ -375,8 +372,7 @@ export async function createBookingClient(data: BookingClientData): Promise<Acti
     action: "CLIENT_CREATED",
     entityType: "Client",
     entityId: client.id,
-    userId: authResult.userId,
-    userRole: authResult.role,
+    ...auditActor(authResult),
     details: { firstName, phone: normalizedPhone },
   });
 
@@ -441,12 +437,13 @@ export async function updateClient(data: { id: string } & Partial<ClientFormData
     entityId: id,
     userId: authResult.userId,
     userRole: authResult.role,
+    salonId: existingClient.salonId,
     details: changes,
   });
 
   revalidatePath("/dashboard/clients");
   revalidatePath(`/dashboard/clients/${id}`);
-  await invalidateDashboardCache(authResult.salonId);
+  await invalidateDashboardCache(existingClient.salonId);
   return { success: true, data: undefined };
 }
 
@@ -566,11 +563,12 @@ export async function deleteClient(id: string): Promise<ActionResult> {
     entityId: id,
     userId: authResult.userId,
     userRole: authResult.role,
+    salonId: client.salonId,
     details: { firstName: client.firstName, lastName: client.lastName },
   });
 
   revalidatePath("/dashboard/clients");
-  await invalidateDashboardCache(authResult.salonId);
+  await invalidateDashboardCache(client.salonId);
   return { success: true, data: undefined };
 }
 
@@ -600,11 +598,12 @@ export async function restoreClient(id: string): Promise<ActionResult> {
     entityId: id,
     userId: authResult.userId,
     userRole: authResult.role,
+    salonId: client.salonId,
     details: { firstName: client.firstName, lastName: client.lastName },
   });
 
   revalidatePath("/dashboard/clients");
-  await invalidateDashboardCache(authResult.salonId);
+  await invalidateDashboardCache(client.salonId);
   return { success: true, data: undefined };
 }
 

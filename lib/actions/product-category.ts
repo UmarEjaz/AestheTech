@@ -174,6 +174,7 @@ export async function createProductCategory(
       entityId: category.id,
       userId: authResult.userId,
       userRole: authResult.role,
+      salonId: orgRootId,
       details: { name },
     });
 
@@ -246,6 +247,7 @@ export async function updateProductCategory(
       entityId: id,
       userId: authResult.userId,
       userRole: authResult.role,
+      salonId: orgRootId,
       details: { name, previousName: existing.name },
     });
 
@@ -304,6 +306,7 @@ export async function toggleProductCategory(
       entityId: id,
       userId: authResult.userId,
       userRole: authResult.role,
+      salonId: orgRootId,
       details: { name: existing.name },
     });
 
@@ -392,6 +395,7 @@ export async function deleteProductCategory(
       entityId: id,
       userId: authResult.userId,
       userRole: authResult.role,
+      salonId: orgRootId,
       details: { hardDeleted, snapshot },
     });
 

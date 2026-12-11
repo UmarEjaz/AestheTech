@@ -48,24 +48,6 @@ export const weekScheduleSchema = z.object({
   ),
 });
 
-// Schema for time-off request
-export const timeOffSchema = z.object({
-  staffId: z.string().min(1, "Staff member is required"),
-  startDate: z.coerce.date({ message: "Start date is required" }),
-  endDate: z.coerce.date({ message: "End date is required" }),
-  reason: z
-    .string()
-    .max(500, "Reason must be less than 500 characters")
-    .optional()
-    .or(z.literal("")),
-}).refine(
-  (data) => data.endDate >= data.startDate,
-  {
-    message: "End date must be on or after start date",
-    path: ["endDate"],
-  }
-);
-
 // Schema for schedule search/filter
 export const scheduleSearchSchema = z.object({
   staffId: z.string().optional(),
@@ -76,5 +58,4 @@ export const scheduleSearchSchema = z.object({
 // Types
 export type ScheduleFormData = z.infer<typeof scheduleSchema>;
 export type WeekScheduleFormData = z.infer<typeof weekScheduleSchema>;
-export type TimeOffFormData = z.infer<typeof timeOffSchema>;
 export type ScheduleSearchParams = z.input<typeof scheduleSearchSchema>;

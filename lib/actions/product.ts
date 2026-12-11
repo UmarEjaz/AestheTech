@@ -177,6 +177,7 @@ export async function createProduct(data: ProductFormData): Promise<ActionResult
       entityId: product.id,
       userId: authResult.userId,
       userRole: authResult.role,
+      salonId: authResult.salonId,
       details: { name: rest.name, price: rest.price, stock: rest.stock, sku },
     });
 
@@ -253,6 +254,7 @@ export async function updateProduct(
       entityId: id,
       userId: authResult.userId,
       userRole: authResult.role,
+      salonId: authResult.salonId,
       details: changes,
     });
 
@@ -297,6 +299,7 @@ export async function deleteProduct(id: string): Promise<ActionResult> {
       entityId: id,
       userId: authResult.userId,
       userRole: authResult.role,
+      salonId: authResult.salonId,
       details: { name: product.name, sku: product.sku },
     });
 
@@ -334,6 +337,7 @@ export async function restoreProduct(id: string): Promise<ActionResult> {
       entityId: id,
       userId: authResult.userId,
       userRole: authResult.role,
+      salonId: authResult.salonId,
       details: { name: product.name, sku: product.sku },
     });
 
