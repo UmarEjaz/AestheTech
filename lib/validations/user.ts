@@ -34,6 +34,11 @@ export const userSchema = z.object({
     .or(z.literal("")),
   role: z.string().min(1, "Please select a role"),
   isServiceProvider: z.boolean().optional(),
+  /** Other branches of the organization they start at, besides the one the form is used at. */
+  otherBranches: z
+    .array(z.object({ salonId: z.string().min(1), roleId: z.string().min(1), isServiceProvider: z.boolean() }))
+    .max(100)
+    .optional(),
 }).refine((data) => data.password === data.confirmPassword, {
   message: "Passwords don't match",
   path: ["confirmPassword"],
@@ -63,7 +68,7 @@ export const userUpdateSchema = z.object({
     .regex(/^[\d\s\-+()]*$/, "Invalid phone number format")
     .optional()
     .or(z.literal("")),
-  role: z.string().min(1, "Please select a role"),
+  role: z.string().min(1, "Please select a role").optional(), // left out = unchanged
   isActive: z.boolean().optional(),
   isServiceProvider: z.boolean().optional(),
 });

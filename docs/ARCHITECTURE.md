@@ -289,34 +289,30 @@ Database (PostgreSQL)
 ### Prisma Schema
 
 ```prisma
-// User model for staff/admin accounts
+// User model for staff/admin accounts. Roles aren't stored here: a person's role, and whether they take
+// bookings, are per branch, on UserSalon (see prisma/schema.prisma for the full, current model).
 model User {
-  id        String   @id @default(cuid())
-  email     String   @unique
-  password  String
-  role      Role
-  firstName String
-  lastName  String
-  phone     String?
-  isActive  Boolean  @default(true)
-  createdAt DateTime @default(now())
-  updatedAt DateTime @updatedAt
+  id           String   @id @default(cuid())
+  email        String   @unique
+  password     String
+  firstName    String
+  lastName     String
+  phone        String?
+  salonId      String? // the branch they last used, where sign-in lands
+  isSuperAdmin Boolean  @default(false)
+  isActive     Boolean  @default(true)
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
 
-  // Relations
-  appointments  Appointment[] @relation("StaffAppointments")
-  schedules     Schedule[]
-  sales         Sale[]
-  saleItems     SaleItem[]
+  // Relations (main ones)
+  userSalons          UserSalon[] // one per branch they work at: role + "Takes bookings" there
+  appointmentServices AppointmentService[] @relation("StaffAppointmentServices")
+  schedules           Schedule[]
+  timeOff             TimeOff[]   @relation("StaffTimeOff")
+  sales               Sale[]
+  saleItems           SaleItem[]
 
   @@map("users")
-}
-
-enum Role {
-  SUPER_ADMIN
-  OWNER
-  ADMIN
-  STAFF
-  RECEPTIONIST
 }
 
 // Client model for customers
@@ -894,6 +890,32 @@ SMTP_PASSWORD="..."
 - Better pricing for database-heavy apps
 - Easy scaling
 - Good developer experience
+
+### Who can be booked, and when?
+- **Per branch:** roles and "Takes bookings" live on the branch membership (`UserSalon`), never on `User`.
+  `User.salonId` is only the branch someone last used.
+- **Weekly hours** (`Schedule`) are per branch; **time off** (`TimeOff`) is per person and counts at every branch.
+- **One check for every booking path** (`lib/staff-hours.ts`): new, edit, drag, reassign, recurring and the
+  free-slot list all refuse a time outside the person's hours or on their time off. No schedule at a branch
+  means no weekly limit there.
+- **Authority is judged at the branch being changed** (`lib/branch-authority.ts`): you must outrank the person
+  at that branch; changes that count at every branch (see "One branch at a time" below) need you to outrank them
+  at every branch they work at. The org owner (Owner at the main salon) manages everyone but co-owners.
+
+### One branch at a time
+- **Everything shows the branch picked at the top.** The Staff page lists that branch's people; to see another
+  branch, switch (the switcher lists only branches you work at). There is no branch detail page.
+- **Your role at that branch decides what you can do there.** Giving someone a place at a branch, changing their
+  role or "Takes bookings", and removing them are judged by your role at that branch.
+- **Changes that count at every branch** (deactivate, delete, name, email, phone, password, time off) need you to be
+  above them at every branch they work at (`everyBranchRefusal`); nobody does these for themselves except the org
+  owner, so your own time off is added by someone above you. The boxes
+  ask first and explain instead of showing a form that would be refused. Since you then work at all their branches,
+  their bookings everywhere are shown in full; at a branch you don't work at, only how many.
+- **No second accounts:** an email belongs to one account, and a phone number (compared by its last 10 digits) to one
+  person in the organization (`lib/staff-identity.ts`). "Add Staff" spots either while you type and offers to add
+  that person to the branch you're using instead; creating or editing someone refuses a phone that's already someone else's,
+  checked under a per-organization lock so two saves at once can't both pass.
 
 ---
 

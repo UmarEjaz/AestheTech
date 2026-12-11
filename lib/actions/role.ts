@@ -80,12 +80,12 @@ export async function getRoleDefinitions(): Promise<ActionResult<RoleInfo[]>> {
     const [orgCounts, branchCounts] = await Promise.all([
       prisma.userSalon.groupBy({
         by: ["roleDefinitionId"],
-        where: { salonId: { in: orgSalonIds }, isActive: true },
+        where: { salonId: { in: orgSalonIds }, isActive: true, user: { isSuperAdmin: false } },
         _count: true,
       }),
       prisma.userSalon.groupBy({
         by: ["roleDefinitionId"],
-        where: { salonId: authResult.salonId, isActive: true },
+        where: { salonId: authResult.salonId, isActive: true, user: { isSuperAdmin: false } },
         _count: true,
       }),
     ]);

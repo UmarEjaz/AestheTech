@@ -175,6 +175,7 @@ export async function createServiceCategory(
       entityId: category.id,
       userId: authResult.userId,
       userRole: authResult.role,
+      salonId: orgRootId,
       details: { name },
     });
 
@@ -247,6 +248,7 @@ export async function updateServiceCategory(
       entityId: id,
       userId: authResult.userId,
       userRole: authResult.role,
+      salonId: orgRootId,
       details: { name, previousName: existing.name },
     });
 
@@ -305,6 +307,7 @@ export async function toggleServiceCategory(
       entityId: id,
       userId: authResult.userId,
       userRole: authResult.role,
+      salonId: orgRootId,
       details: { name: existing.name },
     });
 
@@ -396,6 +399,7 @@ export async function deleteServiceCategory(
       entityId: id,
       userId: authResult.userId,
       userRole: authResult.role,
+      salonId: orgRootId,
       details: { hardDeleted, snapshot },
     });
 

@@ -1,0 +1,292 @@
+import { describe, it, expect, vi, beforeEach } from "vitest";
+
+const { db, mockCheckAuth, mockHasPermission, mockLogAudit } = vi.hoisted(() => ({
+  mockCheckAuth: vi.fn(),
+  mockHasPermission: vi.fn(),
+  mockLogAudit: vi.fn(),
+  db: {
+    appointment: { count: vi.fn(), findMany: vi.fn(), findFirst: vi.fn(), update: vi.fn() },
+    userSalon: { findMany: vi.fn(), findFirst: vi.fn() },
+    appointmentService: { updateMany: vi.fn() },
+    schedule: { findMany: vi.fn() },
+    timeOff: { findMany: vi.fn(async () => []) },
+    settings: { findFirst: vi.fn() },
+    user: { findUnique: vi.fn() },
+  },
+}));
+vi.mock("server-only", () => ({}));
+vi.mock("@/lib/prisma", () => ({ prisma: db }));
+vi.mock("@/lib/auth-helpers", () => ({ checkAuth: () => mockCheckAuth() }));
+vi.mock("@/lib/permissions", () => ({ hasPermission: (...a: unknown[]) => mockHasPermission(...a) }));
+vi.mock("@/lib/db-retry", () => ({ runSerializable: (fn: (tx: typeof db) => Promise<unknown>) => fn(db) }));
+vi.mock("@/lib/redis", () => ({ invalidateDashboardCache: vi.fn() }));
+vi.mock("next/cache", () => ({ revalidatePath: vi.fn() }));
+vi.mock("./audit", () => ({ logAudit: (...a: unknown[]) => mockLogAudit(...a) }));
+vi.mock("@/lib/branch-authority", () => ({
+  loadOrg: vi.fn(async () => ({ rootId: "main", branches: [{ id: "main", name: "Main", parentSalonId: null }, { id: "north", name: "North", parentSalonId: "main" }, { id: "south", name: "South", parentSalonId: "main" }] })),
+  // The signed-in person works at Main and North, not South
+  branchAuthorities: vi.fn(async (_a: unknown, _r: string, ids: string[]) => new Map(ids.map((id) => [id, { salonId: id, roleId: id === "south" ? null : "admin", orgOwner: false, superAdmin: false, manages: id !== "south" }]))),
+}));
+
+import { getUpcomingBookings, reassignBooking } from "./staff-bookings";
+import type { Prisma } from "@prisma/client";
+import { computeSegments, hasSegmentConflict, isOverlapConstraintError } from "@/lib/appointment-segments";
+
+const AT = new Date("2027-01-05T10:00:00Z");
+/** Sara's booking: a 30-minute Haircut by Sara, then a 30-minute Blow-dry by Liam. */
+const row = (id: string): object => ({
+  id,
+  startTime: AT,
+  client: { firstName: "Maria", lastName: "Garcia" },
+  services: [
+    { staffId: "sara", duration: 30, active: true, service: { name: "Haircut" } },
+    { staffId: "liam", duration: 30, active: true, service: { name: "Blow-dry" } },
+  ],
+});
+const person = (id: string, firstName: string): object => ({ user: { id, firstName, lastName: "Smith" } });
+
+beforeEach((): void => {
+  vi.clearAllMocks();
+  mockCheckAuth.mockResolvedValue({ userId: "me", role: "admin", roleId: "admin", salonId: "main", isSuperAdmin: false });
+  mockHasPermission.mockResolvedValue(false);
+  db.appointment.count.mockResolvedValue(25);
+  db.appointment.findMany.mockResolvedValue([row("a1")]);
+  db.userSalon.findMany.mockResolvedValue([person("liam", "Liam"), person("zoe", "Zoe")]);
+  db.schedule.findMany.mockResolvedValue([]); // no weekly hours set: nobody is limited
+  db.settings.findFirst.mockResolvedValue({ timezone: "UTC" });
+  db.user.findUnique.mockResolvedValue({ firstName: "Zoe", lastName: "Smith" });
+});
+
+describe("getUpcomingBookings", () => {
+  it("reads the first page, soonest first, with only their own services, and times as ISO", async () => {
+    const result = await getUpcomingBookings({ userId: "sara", salonId: "north", after: null });
+    expect(result).toEqual({
+      success: true,
+      data: { total: 25, hasMore: false, before: 0, reassignTo: null, timezone: "UTC", items: [{ id: "a1", startTime: "2027-01-05T10:00:00.000Z", clientName: "Maria Garcia", services: ["Haircut"], busyIds: [], offIds: [] }] },
+    });
+    const args = db.appointment.findMany.mock.calls[0][0];
+    expect(args).toMatchObject({ take: 11, orderBy: [{ startTime: "asc" }, { id: "asc" }] });
+    expect(args.where).toMatchObject({ salonId: "north", services: { some: { staffId: "sara", active: true } } });
+  });
+
+  it("continues just after the last booking shown, and says when there are more", async () => {
+    db.appointment.findMany.mockResolvedValue(Array.from({ length: 11 }, (_, i) => row(`b${i}`)));
+    const after = { startTime: "2027-01-04T09:00:00.000Z", id: "z9" };
+    const result = await getUpcomingBookings({ userId: "sara", salonId: "north", after });
+    expect(result.success && result.data.items).toHaveLength(10);
+    expect(result.success && result.data.hasMore).toBe(true);
+    const at = new Date(after.startTime);
+    expect(db.appointment.findMany.mock.calls[0][0].where.AND[1]).toEqual({ OR: [{ startTime: { gt: at } }, { startTime: at, id: { gt: "z9" } }] });
+    // How many still come before it is counted, not worked out from the page number (some may have been reassigned)
+    expect(db.appointment.count.mock.calls[1][0].where.AND[1]).toEqual({ NOT: { OR: [{ startTime: { gt: at } }, { startTime: at, id: { gt: "z9" } }] } });
+    expect(result.success && result.data.before).toBe(25);
+  });
+
+  it("at your own branch, with permission to change appointments, lists who could take each one and who is busy then", async () => {
+    mockHasPermission.mockResolvedValue(true);
+    // Zoe has a booking 10:15–10:45 (overlaps Sara's 10:00–10:30 Haircut); Liam is only busy at 10:30 (in this one)
+    db.appointment.findMany
+      .mockResolvedValueOnce([row("a1")])
+      .mockResolvedValueOnce([{ startTime: new Date("2027-01-05T10:15:00Z"), services: [{ staffId: "zoe", duration: 30 }] }]);
+    const result = await getUpcomingBookings({ userId: "sara", salonId: "main", after: null });
+    expect(result.success && result.data.reassignTo).toEqual([{ id: "liam", name: "Liam Smith" }, { id: "zoe", name: "Zoe Smith" }]);
+    expect(result.success && result.data.items[0].busyIds).toEqual(["zoe"]);
+    // Others: the page's own bookings excluded, and only ones overlapping Sara's slice are read
+    const others = db.appointment.findMany.mock.calls[1][0].where;
+    expect(others.id).toEqual({ notIn: ["a1"] });
+    expect(others.OR).toEqual([{ startTime: { lt: new Date("2027-01-05T10:30:00Z") }, endTime: { gt: AT } }]);
+    expect(db.userSalon.findMany.mock.calls[0][0].where.userId).toEqual({ not: "sara" });
+  });
+
+  it("a branch you don't work at: only how many, no clients or times", async () => {
+    const result = await getUpcomingBookings({ userId: "sara", salonId: "south", after: null });
+    expect(result).toEqual({ success: true, data: { total: 25, items: [], hasMore: false, before: 0, reassignTo: null, timezone: "UTC" } });
+    expect(db.appointment.findMany).not.toHaveBeenCalled();
+  });
+
+  it("offers no reassigning at another branch, even with permission", async () => {
+    mockHasPermission.mockResolvedValue(true);
+    const result = await getUpcomingBookings({ userId: "sara", salonId: "north", after: null });
+    expect(result.success && result.data.reassignTo).toBeNull();
+    expect(db.userSalon.findMany).not.toHaveBeenCalled();
+  });
+
+  it("doesn't read rows when there are none", async () => {
+    db.appointment.count.mockResolvedValue(0);
+    const result = await getUpcomingBookings({ userId: "sara", salonId: "north", after: null });
+    expect(result).toEqual({ success: true, data: { total: 0, hasMore: false, before: 0, reassignTo: null, timezone: "UTC", items: [] } });
+    expect(db.appointment.findMany).not.toHaveBeenCalled();
+  });
+
+  it("can be limited to some days, in the salon's calendar (e.g. the days of some time off)", async () => {
+    db.settings.findFirst.mockResolvedValue({ timezone: "Asia/Karachi" });
+    await getUpcomingBookings({ userId: "sara", salonId: "north", after: null, within: { from: "2026-12-24", to: "2026-12-26" } });
+    const where = db.appointment.count.mock.calls[0][0].where;
+    // Karachi is UTC+5: 24 Dec starts at 23 Dec 19:00 UTC, and 27 Dec (the day after the last) at 26 Dec 19:00 UTC
+    expect(where.AND[1]).toEqual({ startTime: { lt: new Date("2026-12-26T19:00:00Z") }, endTime: { gt: new Date("2026-12-23T19:00:00Z") } });
+    expect(where.AND[0]).toMatchObject({ salonId: "north", services: { some: { staffId: "sara", active: true } } });
+  });
+
+  it("sends that branch's timezone, so another branch's bookings show in its own time", async () => {
+    db.settings.findFirst.mockResolvedValue({ timezone: "Asia/Karachi" });
+    db.appointment.count.mockResolvedValue(0);
+    const result = await getUpcomingBookings({ userId: "sara", salonId: "north", after: null });
+    expect(result.success && result.data.timezone).toBe("Asia/Karachi");
+    expect(db.settings.findFirst.mock.calls[0][0].where).toEqual({ salonId: "north" });
+  });
+
+  it("refuses a branch outside your organization, a bad starting point, and no sign-in", async () => {
+    expect(await getUpcomingBookings({ userId: "sara", salonId: "elsewhere", after: null })).toEqual({ success: false, error: "Branch is not in your organization" });
+    expect(await getUpcomingBookings({ userId: "sara", salonId: "north", after: { startTime: "not a time", id: "a1" } })).toEqual({ success: false, error: "Invalid request" });
+    mockCheckAuth.mockResolvedValue(null);
+    expect(await getUpcomingBookings({ userId: "sara", salonId: "north", after: null })).toEqual({ success: false, error: "Unauthorized" });
+  });
+
+  it("says so when the lookup fails", async () => {
+    db.appointment.count.mockRejectedValue(new Error("db down"));
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    expect(await getUpcomingBookings({ userId: "sara", salonId: "north", after: null })).toEqual({ success: false, error: "Failed to load their bookings" });
+  });
+});
+
+describe("reassignBooking", () => {
+  const input = { appointmentId: "a1", fromStaffId: "sara", toStaffId: "zoe" };
+  beforeEach((): void => {
+    db.appointment.findFirst.mockResolvedValue({
+      startTime: AT,
+      pastStaffIds: [],
+      services: [{ id: "s1", staffId: "sara", duration: 30, active: true }, { id: "s2", staffId: "liam", duration: 30, active: true }],
+    });
+    db.userSalon.findFirst.mockResolvedValue({ isServiceProvider: true, user: { firstName: "Zoe", lastName: "Smith" } });
+    db.appointment.findMany.mockResolvedValue([]); // no clashes
+  });
+
+  it("moves only their services to the new person, checked for clashes first, and logs it", async () => {
+    expect(await reassignBooking(input)).toEqual({ success: true, data: { toName: "Zoe Smith" } });
+    expect(db.appointmentService.updateMany).toHaveBeenCalledWith({ where: { id: { in: ["s1"] }, staffId: "sara" }, data: { staffId: "zoe" } });
+    expect(db.appointment.findFirst.mock.calls[0][0].where).toMatchObject({ id: "a1", salonId: "main", services: { some: { staffId: "sara", active: true } } });
+    expect(db.userSalon.findFirst.mock.calls[0][0].where).toMatchObject({ userId: "zoe", salonId: "main", isActive: true });
+    // Sara is remembered, so it can be given back to her
+    expect(db.appointment.update).toHaveBeenCalledWith({ where: { id: "a1" }, data: { pastStaffIds: ["sara"] } });
+    expect(mockLogAudit).toHaveBeenCalledWith(expect.objectContaining({ action: "APPOINTMENT_REASSIGNED", salonId: "main", details: { fromStaffId: "sara", toStaffId: "zoe", services: 1 } }));
+  });
+
+  it("refuses when the new person is already booked then", async () => {
+    db.appointment.findMany.mockResolvedValue([{ startTime: new Date("2027-01-05T10:15:00Z"), services: [{ staffId: "zoe", duration: 30 }] }]);
+    expect(await reassignBooking(input)).toEqual({ success: false, error: "Zoe Smith is already booked at that time." });
+    expect(db.appointmentService.updateMany).not.toHaveBeenCalled();
+  });
+
+  it("checks only the part being taken over, at every branch, and leaves a removed service with whoever did it", async () => {
+    db.appointment.findFirst.mockResolvedValue({
+      startTime: AT,
+      pastStaffIds: [],
+      services: [{ id: "s1", staffId: "sara", duration: 30, active: true }, { id: "s0", staffId: "sara", duration: 15, active: false }, { id: "s2", staffId: "liam", duration: 30, active: true }],
+    });
+    expect(await reassignBooking(input)).toEqual({ success: true, data: { toName: "Zoe Smith" } });
+    expect(db.appointmentService.updateMany).toHaveBeenCalledWith({ where: { id: { in: ["s1"] }, staffId: "sara" }, data: { staffId: "zoe" } });
+    const clash = db.appointment.findMany.mock.calls.at(-1)![0].where;
+    expect(clash.salon.OR).toEqual(expect.arrayContaining([{ id: "main" }, { parentSalonId: "main" }])); // every branch of the organization
+    expect(clash.services).toEqual({ some: { staffId: { in: ["zoe"] } } });
+  });
+
+  it("gives it back to someone who had it, even if they no longer take new bookings, but no one else like that", async () => {
+    db.userSalon.findFirst.mockResolvedValue({ isServiceProvider: false, user: { firstName: "Zoe", lastName: "Smith" } });
+    expect(await reassignBooking(input)).toEqual({ success: false, error: "That staff member can't take bookings." });
+    db.appointment.findFirst.mockResolvedValue({ startTime: AT, pastStaffIds: ["zoe"], services: [{ id: "s1", staffId: "sara", duration: 30, active: true }] });
+    expect(await reassignBooking(input)).toEqual({ success: true, data: { toName: "Zoe Smith" } });
+    expect(db.appointment.update).toHaveBeenCalledWith({ where: { id: "a1" }, data: { pastStaffIds: ["zoe", "sara"] } });
+  });
+
+  it("refuses a booking that has changed, someone who can't take bookings here, and nonsense", async () => {
+    db.userSalon.findFirst.mockResolvedValueOnce(null);
+    expect(await reassignBooking(input)).toEqual({ success: false, error: "That staff member can't take bookings." });
+    db.appointment.findFirst.mockResolvedValueOnce(null);
+    expect(await reassignBooking(input)).toEqual({ success: false, error: "This booking has already changed. Refresh the list and try again." });
+    expect(await reassignBooking({ ...input, toStaffId: "sara" })).toEqual({ success: false, error: "Invalid request" });
+    mockCheckAuth.mockResolvedValue(null);
+    expect(await reassignBooking(input)).toEqual({ success: false, error: "Unauthorized" });
+  });
+
+  it("moves nothing when someone edited or reassigned it in the meantime", async () => {
+    // (the first read is outside the save; the second is inside it)
+    const first = { startTime: AT, pastStaffIds: [], services: [{ id: "s1", staffId: "sara", duration: 30, active: true }, { id: "s2", staffId: "liam", duration: 30, active: true }] };
+    db.appointment.findFirst.mockResolvedValueOnce(first).mockResolvedValueOnce({ ...first, services: [{ id: "s1", staffId: "max" }, { id: "s2", staffId: "liam" }] });
+    expect(await reassignBooking(input)).toEqual({ success: false, error: "This booking has already changed. Refresh the list and try again." });
+    // Cancelled or finished meanwhile: no longer an upcoming booking of hers, so the read inside the save finds nothing
+    db.appointment.findFirst.mockResolvedValueOnce(first).mockResolvedValueOnce(null);
+    expect(await reassignBooking(input)).toEqual({ success: false, error: "This booking has already changed. Refresh the list and try again." });
+    expect(db.appointment.findFirst.mock.calls.at(-1)![0].where).toMatchObject({ id: "a1", salonId: "main", services: { some: { staffId: "sara", active: true } } });
+    db.appointment.findFirst.mockResolvedValueOnce(null);
+    expect(await reassignBooking(input)).toEqual({ success: false, error: "This booking has already changed. Refresh the list and try again." });
+    expect(db.appointmentService.updateMany).not.toHaveBeenCalled();
+  });
+
+  it("turns the database's double-booking guard into a clear message, and other failures into a general one", async () => {
+    db.appointmentService.updateMany.mockRejectedValueOnce(new Error('violates exclusion constraint "no_provider_overlap"'));
+    expect(await reassignBooking(input)).toEqual({ success: false, error: "That staff member is already booked at that time." });
+    db.appointmentService.updateMany.mockRejectedValueOnce(new Error("db down"));
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    expect(await reassignBooking(input)).toEqual({ success: false, error: "Failed to reassign the booking" });
+  });
+});
+
+describe("working hours when reassigning", () => {
+  // AT is Tue 5 Jan 2027, 10:00 UTC. Zoe works Tuesdays 12:00–18:00 only; Liam has no hours set.
+  const zoeAfternoons = [{ staffId: "zoe", dayOfWeek: 2, startTime: "12:00", endTime: "18:00", isAvailable: true }];
+
+  it("marks who isn't working during their part of each booking", async () => {
+    mockHasPermission.mockResolvedValue(true);
+    db.appointment.findMany.mockResolvedValueOnce([row("a1")]).mockResolvedValueOnce([]);
+    db.schedule.findMany.mockResolvedValue(zoeAfternoons);
+    const result = await getUpcomingBookings({ userId: "sara", salonId: "main", after: null });
+    expect(result.success && result.data.items[0].offIds).toEqual(["zoe"]);
+  });
+
+  it("refuses someone who isn't working then, with their hours", async () => {
+    db.appointment.findFirst.mockResolvedValue({ startTime: AT, pastStaffIds: [], services: [{ id: "s1", staffId: "sara", duration: 30, active: true }] });
+    db.userSalon.findFirst.mockResolvedValue({ isServiceProvider: true, user: { firstName: "Zoe", lastName: "Smith" } });
+    db.schedule.findMany.mockResolvedValue(zoeAfternoons);
+    expect(await reassignBooking({ appointmentId: "a1", fromStaffId: "sara", toStaffId: "zoe" })).toEqual({
+      success: false,
+      error: "Zoe Smith isn't working at that time (Zoe works 12:00 PM–6:00 PM on Tuesdays).",
+    });
+    expect(db.appointmentService.updateMany).not.toHaveBeenCalled();
+  });
+});
+
+// ---- The shared busy check (lib/appointment-segments) that reassigning, and every booking path, relies on ----
+// "Is this person busy?" looks at every branch of the organization: someone who works at two branches is busy at
+// both, so a booking at one blocks the same time at the other.
+const at = (hhmm: string): number => new Date(`2027-01-05T${hhmm}:00Z`).getTime();
+
+function dbWith(rows: { startTime: Date; services: { staffId: string; duration: number }[] }[]): { db: Prisma.TransactionClient; findMany: ReturnType<typeof vi.fn> } {
+  const findMany = vi.fn(async () => rows);
+  return { db: { appointment: { findMany } } as unknown as Prisma.TransactionClient, findMany };
+}
+
+describe("hasSegmentConflict", () => {
+  it("finds a clash with a booking at any branch of the organization, never another organization", async () => {
+    const { db, findMany } = dbWith([{ startTime: new Date(at("10:00")), services: [{ staffId: "mike", duration: 60 }] }]);
+    expect(await hasSegmentConflict(db, "main", computeSegments(at("10:30"), [{ staffId: "mike", duration: 30 }]))).toBe(true);
+    const where = findMany.mock.calls[0][0].where;
+    expect(where.salon.OR).toEqual(expect.arrayContaining([{ id: "main" }, { parentSalonId: "main" }, { branches: { some: { id: "main" } } }]));
+    expect(where.salonId).toBeUndefined();
+  });
+
+  it("only counts the slice each person actually works, and ignores the booking being changed", async () => {
+    const { db, findMany } = dbWith([{ startTime: new Date(at("10:00")), services: [{ staffId: "zoe", duration: 30 }, { staffId: "mike", duration: 30 }] }]);
+    // Mike is busy 10:30–11:00 there, so 10:00–10:30 is free for him
+    expect(await hasSegmentConflict(db, "main", computeSegments(at("10:00"), [{ staffId: "mike", duration: 30 }]), "a1")).toBe(false);
+    expect(findMany.mock.calls[0][0].where.id).toEqual({ not: "a1" });
+    expect(await hasSegmentConflict(db, "main", [])).toBe(false);
+  });
+});
+
+describe("isOverlapConstraintError", () => {
+  it("recognises only the double-booking rule", () => {
+    expect(isOverlapConstraintError(new Error('violates exclusion constraint "no_provider_overlap"'))).toBe(true);
+    expect(isOverlapConstraintError(new Error("payment_owner_required"))).toBe(false);
+    expect(isOverlapConstraintError("no_provider_overlap")).toBe(false);
+  });
+});

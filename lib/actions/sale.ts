@@ -3,6 +3,7 @@
 import { addMonths } from "date-fns";
 import { revalidatePath } from "next/cache";
 import { prisma } from "@/lib/prisma";
+import { auditActor } from "@/lib/effective-actor";
 import { assertPaymentOwner } from "@/lib/payment-guards";
 import { checkAuth } from "@/lib/auth-helpers";
 import { hasPermission } from "@/lib/permissions";
@@ -416,8 +417,7 @@ export async function createSale(data: CreateSaleInput): Promise<ActionResult<Sa
       action: "SALE_CREATED",
       entityType: "Sale",
       entityId: sale.id,
-      userId: authResult.userId,
-      userRole: authResult.role,
+      ...auditActor(authResult),
       details: { clientId, itemsCount: items.length, totalAmount, finalAmount },
     });
 
@@ -785,8 +785,7 @@ export async function completeSale(data: CompleteSaleInput): Promise<ActionResul
       action: "SALE_COMPLETED",
       entityType: "Sale",
       entityId: saleId,
-      userId: authResult.userId,
-      userRole: authResult.role,
+      ...auditActor(authResult),
       details: { invoiceNumber, subtotal: Number(sale.finalAmount), redeemPoints, tax: Number(tax), total: Number(totalWithTax), pointsEarned, birthdayBonus: birthdayBonusPoints },
     });
 
@@ -869,8 +868,7 @@ export async function deleteSale(id: string): Promise<ActionResult<void>> {
       action: "SALE_DELETED",
       entityType: "Sale",
       entityId: id,
-      userId: authResult.userId,
-      userRole: authResult.role,
+      ...auditActor(authResult),
       details: { clientId: sale.clientId, totalAmount: Number(sale.totalAmount) },
     });
 
