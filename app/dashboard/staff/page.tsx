@@ -1,15 +1,17 @@
+import type { ReactElement } from "react";
 import { auth } from "@/lib/auth";
 import { getEffectiveActor } from "@/lib/effective-actor";
 import { redirect } from "next/navigation";
 import { StaffTable } from "@/components/staff/staff-table";
-import { getUsers } from "@/lib/actions/user";
+import { getUsers } from "@/lib/actions/staff-list";
 import { getTimezone } from "@/lib/actions/settings";
 import { getStaffUsage } from "@/lib/actions/staff-cap";
 import { hasPermission } from "@/lib/permissions";
 import { redirectAccessDenied } from "@/lib/redirect-access-denied";
 import { requireModule } from "@/lib/require-module";
 
-export default async function StaffPage() {
+/** The staff list: the people at the branch you're using (switch branch at the top to see another). */
+export default async function StaffPage(): Promise<ReactElement> {
   const session = await auth();
 
   if (!session) {
