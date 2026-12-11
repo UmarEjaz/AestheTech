@@ -1,6 +1,7 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useRef, useState, type ReactElement } from "react";
+import { useRouter } from "next/navigation";
 import { toast } from "sonner";
 import { formatInTz } from "@/lib/utils/timezone";
 import {
@@ -34,23 +35,47 @@ const STATUS_COLORS: Record<string, string> = {
   NO_SHOW: "bg-orange-100 text-orange-800 dark:bg-orange-900/30 dark:text-orange-200",
 };
 
+/** What the viewer may do to an appointment at this branch (the same choices as on the calendar). */
+export interface AppointmentPermissions {
+  canUpdate: boolean;
+  canCancel: boolean;
+  canDelete: boolean;
+}
+
 /**
- * Recent-appointments table on a staff profile. Rows open a READ-ONLY appointment drawer
- * (info only — no checkout / lifecycle / edit), scoped to the staff-detail context.
+ * Recent-appointments table on a staff profile (this branch only). Rows open the same appointment drawer as the
+ * calendar, with whatever the viewer is allowed to do there: edit, confirm, check out, cancel and so on.
  */
 export function StaffRecentAppointments({
   appointments,
   timezone,
   currencyCode,
+  permissions,
 }: {
   appointments: Row[];
   timezone: string;
   currencyCode: string;
-}) {
+  permissions: AppointmentPermissions;
+}): ReactElement {
+  const router = useRouter();
   const [selected, setSelected] = useState<AppointmentListItem | null>(null);
+  // The appointment open in the drawer right now, so a reload that finishes after it's closed doesn't reopen it
+  const openId = useRef<string | null>(null);
+  useEffect(() => {
+    openId.current = selected?.id ?? null;
+  }, [selected]);
   const [loadingId, setLoadingId] = useState<string | null>(null);
 
-  const openAppointment = async (id: string) => {
+  // After a change in the drawer: refresh the table, and show the appointment as it is now (or close if it's gone)
+  const reload = async (): Promise<void> => {
+    router.refresh();
+    if (!selected) return;
+    const id = selected.id;
+    const result = await getAppointment(id).catch(() => null);
+    if (openId.current === id) setSelected(result?.success ? result.data : null);
+  };
+
+  const openAppointment = async (id: string): Promise<void> => {
     if (loadingId) return;
     setLoadingId(id);
     try {
@@ -144,9 +169,10 @@ export function StaffRecentAppointments({
           appointment={selected}
           isOpen={!!selected}
           onClose={() => setSelected(null)}
+          onDataChange={reload}
+          {...permissions}
           timezone={timezone}
           currencyCode={currencyCode}
-          readOnly
         />
       )}
     </>

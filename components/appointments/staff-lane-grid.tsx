@@ -1,14 +1,10 @@
 "use client";
 
 import {
-  Fragment,
-  useEffect,
-  useMemo,
-  useRef,
-  useState,
+  Fragment, useEffect, useMemo, useRef, useState,
   type PointerEvent as ReactPointerEvent,
   type KeyboardEvent as ReactKeyboardEvent,
-  type MouseEvent as ReactMouseEvent,
+  type MouseEvent as ReactMouseEvent, type ReactElement,
 } from "react";
 import { Loader2 } from "lucide-react";
 import { TZDate } from "@date-fns/tz";
@@ -22,6 +18,8 @@ import {
   type AppointmentSegment,
 } from "./appointment-visuals";
 import { CalendarEmptyState } from "./calendar-empty-state";
+import { offOn, type LaneStaff } from "./lane-staff";
+import { ClosedLaneLabel, DayOffLaneLabel } from "./closed-lane-label";
 
 const SLOT_MIN = 30; // one row = 30 minutes (matches the FullCalendar views)
 // Dragging snaps to this finer step so an appointment can be rescheduled to an off-grid minute
@@ -36,7 +34,7 @@ const GUTTER_PX = 64; // time-gutter width (w-16)
 
 interface StaffLaneGridProps {
   appointments: AppointmentListItem[];
-  staff: { id: string; firstName: string; lastName: string }[];
+  staff: LaneStaff[]; // one lane each; a `closed` lane shows existing bookings but takes no new ones
   /** The selected day, as an instant; its salon-timezone calendar day anchors the view. */
   date: Date;
   /** "day" = staff columns for one day. "week" = 7 days, each split into staff columns. */
@@ -47,6 +45,7 @@ interface StaffLaneGridProps {
   canCreate?: boolean;
   /** Whether appointments may be dragged to reschedule / reassign provider. */
   canDrag?: boolean;
+  staffYouManage?: string[]; // those whose closed lane shows how to turn their bookings back on
   /** Show a spinner overlay while the day/week is being (re)fetched. */
   loading?: boolean;
   onSelectAppointment: (id: string) => void;
@@ -86,7 +85,7 @@ function clusterSegments(segs: AppointmentSegment[]): AppointmentSegment[][] {
   return clusters;
 }
 
-const isInactive = (s: AppointmentSegment) =>
+const isInactive = (s: AppointmentSegment): boolean =>
   s.appointment.status === "CANCELLED" || s.appointment.status === "NO_SHOW";
 
 // The segment shown full-width for a cluster: prefer an active appointment, then the earliest start.
@@ -105,14 +104,14 @@ export function StaffLaneGrid({
   businessHoursEnd,
   timezone,
   canCreate = false,
-  canDrag = false,
+  canDrag = false, staffYouManage = [],
   loading = false,
   onSelectAppointment,
   onBookSlot,
   onReschedule,
   onEmptyBook,
   onEmptyToday,
-}: StaffLaneGridProps) {
+}: StaffLaneGridProps): ReactElement {
   const gridRef = useRef<HTMLDivElement>(null);
   // Lane elements captured at drag start; their rects are read LIVE during the drag so a sideways
   // scroll mid-drag can't send the drop to a stale position.
@@ -155,7 +154,7 @@ export function StaffLaneGrid({
   const [overlapPopover, setOverlapPopover] = useState<
     { x: number; y: number; segs: AppointmentSegment[] } | null
   >(null);
-  const openOverlapPopover = (e: ReactMouseEvent<HTMLElement>, cluster: AppointmentSegment[]) => {
+  const openOverlapPopover = (e: ReactMouseEvent<HTMLElement>, cluster: AppointmentSegment[]): void => {
     e.stopPropagation();
     const wrap = wrapperRef.current;
     if (!wrap) return;
@@ -165,7 +164,7 @@ export function StaffLaneGrid({
   };
   useEffect(() => {
     if (!overlapPopover) return;
-    const onKey = (e: KeyboardEvent) => e.key === "Escape" && setOverlapPopover(null);
+    const onKey = (e: KeyboardEvent): void => { if (e.key === "Escape") setOverlapPopover(null); };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
   }, [overlapPopover]);
@@ -213,7 +212,7 @@ export function StaffLaneGrid({
   const columns = useMemo(
     () =>
       dayKeys.flatMap((dk) =>
-        staff.map((s) => ({ key: `${dk}|${s.id}`, dayKey: dk, staff: s }))
+        staff.map((s) => ({ key: `${dk}|${s.id}`, dayKey: dk, staff: s, off: offOn(s, dk) }))
       ),
     [dayKeys, staff]
   );
@@ -231,7 +230,7 @@ export function StaffLaneGrid({
     });
   }, [columns.length, numSlots]);
 
-  const minutesOfDay = (d: Date) => {
+  const minutesOfDay = (d: Date): number => {
     const [h, m] = formatInTz(d, "HH:mm", timezone).split(":").map(Number);
     return h * 60 + m;
   };
@@ -276,7 +275,7 @@ export function StaffLaneGrid({
   const firstTodayColIndex = columns.findIndex((c) => c.dayKey === todayKey);
 
   // Text spoken by screen readers as the keyboard cursor moves (silent/invisible to sighted users).
-  // Tells them which provider + time is selected, so Enter never books an unknown slot.
+  // Tells them which provider + time is selected (and if it can't be booked), so Enter never books an unknown slot.
   const cursorLabel = (() => {
     if (!cursor) return "";
     const c = columns[cursor.col];
@@ -284,7 +283,7 @@ export function StaffLaneGrid({
     const abs = startMin + cursor.slot * SLOT_MIN;
     const [y, m, d] = c.dayKey.split("-").map(Number);
     const cd = new TZDate(y, m - 1, d, Math.floor(abs / 60), abs % 60, timezone);
-    return `${c.staff.firstName} ${c.staff.lastName}, ${formatInTz(cd, "EEE MMM d, h:mm a", timezone)}`;
+    return `${c.staff.firstName} ${c.staff.lastName}, ${formatInTz(cd, "EEE MMM d, h:mm a", timezone)}${c.staff.closed ? ", doesn't take bookings" : c.off ? `, day off${c.off.reason ? ` (${c.off.reason})` : ""}${c.off.addedBy ? `, added by ${c.off.addedBy}` : ""}` : ""}`;
   })();
 
   const hourLabels = useMemo(() => {
@@ -301,22 +300,19 @@ export function StaffLaneGrid({
   }, [startMin, endMin, dayKeys, timezone]);
 
   // Offset-aware ISO (salon tz) for a given minutes-past-open on a day.
-  const slotStartAtMin = (dayKey: string, minFromOpen: number) => {
+  const slotStartAtMin = (dayKey: string, minFromOpen: number): string => {
     const abs = startMin + minFromOpen;
     const [y, m, d] = dayKey.split("-").map(Number);
     const slot = new TZDate(y, m - 1, d, Math.floor(abs / 60), abs % 60, timezone);
     return formatInTz(slot, "yyyy-MM-dd'T'HH:mm:ssXXX", timezone);
   };
   // Offset-aware ISO (salon tz) for a (day, slot) cell — used for booking a whole 30-min slot.
-  const slotStart = (dayKey: string, slotIndex: number) => slotStartAtMin(dayKey, slotIndex * SLOT_MIN);
-  const bookSlot = (dayKey: string, staffId: string, slotIndex: number) => {
-    if (!canCreate || !onBookSlot) return;
-    onBookSlot(staffId, slotStart(dayKey, slotIndex));
-  };
+  const slotStart = (dayKey: string, slotIndex: number): string => slotStartAtMin(dayKey, slotIndex * SLOT_MIN);
+  const bookSlot = (dayKey: string, s: LaneStaff, slotIndex: number): void => { if (canCreate && onBookSlot && !s.closed && !offOn(s, dayKey)) onBookSlot(s.id, slotStart(dayKey, slotIndex)); };
 
   // Only the PRIMARY segment (order 0) drives drag — the backend reschedules the whole appointment
   // from its start and reassigns the primary provider. Non-primary segments follow along.
-  const canDragSeg = (seg: AppointmentSegment) =>
+  const canDragSeg = (seg: AppointmentSegment): boolean =>
     canDrag &&
     !!onReschedule &&
     seg.serviceIndex === 0 &&
@@ -324,7 +320,7 @@ export function StaffLaneGrid({
 
   // Set the drop target from a viewport pointer position. Uses LIVE lane rects + the stable drag meta
   // (from refs), so it's safe to call from both moveDrag and the auto-scroll loop.
-  const applyPointer = (clientX: number, clientY: number) => {
+  const applyPointer = (clientX: number, clientY: number): void => {
     const meta = dragMetaRef.current;
     if (!meta) return;
     let hit: { dayKey: string; staffId: string; rect: DOMRect } | undefined;
@@ -349,7 +345,7 @@ export function StaffLaneGrid({
   // or time can be reached without letting go (works on touch + desktop). ────────────────────────────
   const AUTO_SCROLL_EDGE = 64; // px from an edge where scrolling kicks in
   const AUTO_SCROLL_MAX = 22; // px per frame at the very edge
-  const edgeSpeed = (pos: number, min: number, max: number) => {
+  const edgeSpeed = (pos: number, min: number, max: number): number => {
     if (pos < min + AUTO_SCROLL_EDGE)
       return -Math.ceil(((min + AUTO_SCROLL_EDGE - pos) / AUTO_SCROLL_EDGE) * AUTO_SCROLL_MAX);
     if (pos > max - AUTO_SCROLL_EDGE)
@@ -367,12 +363,12 @@ export function StaffLaneGrid({
     }
     return null;
   };
-  const stopAutoScroll = () => {
+  const stopAutoScroll = (): void => {
     if (autoScrollRef.current.raf != null) cancelAnimationFrame(autoScrollRef.current.raf);
     autoScrollRef.current = { vx: 0, vy: 0, raf: null };
     vScrollerRef.current = null; // drop the per-drag scroller cache
   };
-  const updateAutoScroll = (clientX: number, clientY: number) => {
+  const updateAutoScroll = (clientX: number, clientY: number): void => {
     const grid = gridRef.current;
     const vScroller = vScrollerRef.current;
     const vTop = vScroller ? vScroller.getBoundingClientRect().top : 0;
@@ -387,7 +383,7 @@ export function StaffLaneGrid({
     autoScrollRef.current.vx = vx;
     autoScrollRef.current.vy = vy;
     if ((vx !== 0 || vy !== 0) && autoScrollRef.current.raf == null) {
-      const step = () => {
+      const step = (): void => {
         const { vx, vy } = autoScrollRef.current;
         if (vx === 0 && vy === 0) {
           autoScrollRef.current.raf = null;
@@ -407,7 +403,7 @@ export function StaffLaneGrid({
     }
   };
 
-  const beginDrag = (e: ReactPointerEvent<HTMLButtonElement>, seg: AppointmentSegment) => {
+  const beginDrag = (e: ReactPointerEvent<HTMLButtonElement>, seg: AppointmentSegment): void => {
     if (!canDragSeg(seg)) return;
     e.preventDefault();
     e.currentTarget.setPointerCapture(e.pointerId);
@@ -415,7 +411,8 @@ export function StaffLaneGrid({
     didDragRef.current = false;
     pressPosRef.current = { x: e.clientX, y: e.clientY };
     dragLanesRef.current = gridRef.current
-      ? Array.from(gridRef.current.querySelectorAll<HTMLElement>("[data-lane]")).map((lane) => ({
+      ? // No day-off lane (but the one it's already in); a closed lane only for someone who has (or had) this booking
+        Array.from(gridRef.current.querySelectorAll<HTMLElement>("[data-lane]")).filter((l) => (l.dataset.off === undefined || (l.dataset.staffId === seg.staffId && l.dataset.dayKey === formatInTz(seg.start, "yyyy-MM-dd", timezone))) && (l.dataset.staffId === seg.staffId || l.dataset.closed === undefined || [...seg.appointment.services.map((x) => x.staff.id), ...seg.appointment.pastStaffIds].includes(l.dataset.staffId!))).map((lane) => ({
           dayKey: lane.dataset.dayKey!,
           staffId: lane.dataset.staffId!,
           el: lane,
@@ -442,7 +439,7 @@ export function StaffLaneGrid({
     lastPointerRef.current = { x: e.clientX, y: e.clientY };
     setDrag({ apptId: seg.appointment.id, durationMin, grabOffsetPx, origin, target: null });
   };
-  const moveDrag = (e: ReactPointerEvent<HTMLButtonElement>) => {
+  const moveDrag = (e: ReactPointerEvent<HTMLButtonElement>): void => {
     if (!drag) return;
     // Ignore sub-threshold jitter so a shaky tap still registers as a click (opens the drawer).
     if (!didDragRef.current) {
@@ -454,7 +451,7 @@ export function StaffLaneGrid({
     applyPointer(e.clientX, e.clientY); // set the drop target (LIVE lane rects)
     updateAutoScroll(e.clientX, e.clientY); // scroll the view if the pointer is near an edge
   };
-  const endDrag = () => {
+  const endDrag = (): void => {
     stopAutoScroll();
     // A real drag's pointerup synthesizes a trailing click on the captured block, which the onClick
     // handler swallows by reading didDragRef (still true here). But when the pointer is released over a
@@ -480,7 +477,7 @@ export function StaffLaneGrid({
   // Pointer cancelled (touch interruption, context menu, gesture takeover) — pointerup never fires,
   // so just clear the drag visuals. Do NOT reschedule: the drag never completed, and the appointment
   // was never actually moved (only the faded block + drop preview were shown).
-  const cancelDrag = () => {
+  const cancelDrag = (): void => {
     stopAutoScroll();
     // A cancelled pointer stream fires no click, so clear the click guard here too — otherwise the
     // next click on this block is swallowed and its details drawer won't open.
@@ -490,15 +487,15 @@ export function StaffLaneGrid({
 
   // Arrow-key navigation over the slot grid, Enter to book — parity with the FullCalendar views.
   // (Keys from a focused appointment block bubble here too; ignore those so Enter still opens it.)
-  const handleKeyDown = (e: ReactKeyboardEvent<HTMLDivElement>) => {
+  const handleKeyDown = (e: ReactKeyboardEvent<HTMLDivElement>): void => {
     if (e.target !== e.currentTarget) return;
     if (!["ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight", "Enter", " "].includes(e.key)) return;
     e.preventDefault();
     const cur = cursor ?? { col: 0, slot: 0 };
     if (e.key === "Enter" || e.key === " ") {
       const c = columns[cur.col];
-      if (c && canCreate && onBookSlot) onBookSlot(c.staff.id, slotStart(c.dayKey, cur.slot));
-      return;
+      setCursor(cur); // shows, and says, which slot Enter was for (and why it can't be booked, if it can't)
+      return void (c && bookSlot(c.dayKey, c.staff, cur.slot));
     }
     let { col, slot } = cur;
     if (e.key === "ArrowDown") slot = Math.min(slot + 1, numSlots - 1);
@@ -595,6 +592,7 @@ export function StaffLaneGrid({
                   <span className="block truncate">
                     {c.staff.firstName} {span === "day" ? c.staff.lastName : ""}
                   </span>
+                  {c.staff.closed ? <ClosedLaneLabel firstName={c.staff.firstName} canManageStaff={staffYouManage.includes(c.staff.id)} /> : c.off && <DayOffLaneLabel firstName={c.staff.firstName} off={c.off} />}
                 </div>
               );
             })}
@@ -627,6 +625,8 @@ export function StaffLaneGrid({
                 data-lane
                 data-day-key={c.dayKey}
                 data-staff-id={c.staff.id}
+                data-closed={c.staff.closed ? "" : undefined}
+                data-off={c.off ? "" : undefined}
                 className={`relative border-r last:border-r-0 ${
                   dayBoundary ? "border-l-2 border-l-border" : ""
                 }`}
@@ -656,10 +656,10 @@ export function StaffLaneGrid({
                   <div
                     key={i}
                     className={`border-b border-dashed border-border/60 ${
-                      canCreate ? "hover:bg-primary/5" : ""
+                      c.staff.closed || c.off ? "bg-muted/30" : canCreate ? "hover:bg-primary/5" : ""
                     }`}
                     style={{ height: ROW_H }}
-                    onDoubleClick={() => bookSlot(c.dayKey, c.staff.id, i)}
+                    onDoubleClick={() => bookSlot(c.dayKey, c.staff, i)}
                   />
                 ))}
 

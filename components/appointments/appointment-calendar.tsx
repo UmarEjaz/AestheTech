@@ -6,7 +6,7 @@ import {
   useCallback,
   useRef,
   type KeyboardEvent as ReactKeyboardEvent,
-  type MouseEvent as ReactMouseEvent,
+  type MouseEvent as ReactMouseEvent, type ReactElement,
 } from "react";
 import { useRouter } from "next/navigation";
 import { z } from "zod";
@@ -26,6 +26,7 @@ import { Button } from "@/components/ui/button";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { AppointmentDetailModal } from "./appointment-detail-modal";
 import { StaffLaneGrid } from "./staff-lane-grid";
+import { lanesFor, type LaneStaff } from "./lane-staff";
 import { CalendarEmptyState } from "./calendar-empty-state";
 import {
   STATUS_COLORS,
@@ -47,7 +48,7 @@ type SpanKey = (typeof SPANS)[number]["key"];
 
 // Non-interactive checked indicator for the staff-filter rows (the row button owns the interaction;
 // its state is exposed via aria-pressed, so this is purely visual and hidden from assistive tech).
-function StaffCheckIndicator({ checked }: { checked: boolean }) {
+function StaffCheckIndicator({ checked }: { checked: boolean }): ReactElement {
   return (
     <span
       aria-hidden
@@ -72,8 +73,8 @@ interface AppointmentCalendarProps {
   canCreate?: boolean;
   canUpdate?: boolean;
   canCancel?: boolean;
-  canDelete?: boolean;
-  staff?: { id: string; firstName: string; lastName: string }[];
+  canDelete?: boolean; staffYouManage?: string[]; // whose bookings you may switch back on
+  staff?: LaneStaff[]; // with their days off, so the staff view can mark them
   businessHoursStart?: string;
   businessHoursEnd?: string;
   timezone: string;
@@ -85,13 +86,13 @@ export function AppointmentCalendar({
   canCreate = false,
   canUpdate = false,
   canCancel = false,
-  canDelete = false,
+  canDelete = false, staffYouManage = [],
   staff = [],
   businessHoursStart = "08:00",
   businessHoursEnd = "20:00",
   timezone,
   currencyCode,
-}: AppointmentCalendarProps) {
+}: AppointmentCalendarProps): ReactElement {
   const router = useRouter();
   const calendarRef = useRef<FullCalendar>(null);
   const [appointments, setAppointments] = useState<AppointmentListItem[]>(initialAppointments);
@@ -104,7 +105,7 @@ export function AppointmentCalendar({
   const [viewType, setViewType] = useState<"calendar" | "staff">("calendar");
   const [span, setSpan] = useState<SpanKey>("week");
 
-  const calendarApi = () => calendarRef.current?.getApi();
+  const calendarApi = (): ReturnType<FullCalendar["getApi"]> | undefined => calendarRef.current?.getApi();
   // Date nav, staff filter, and modal refreshes all fetch concurrently. Stamp each fetch with a
   // sequence number and only apply the newest response, so a slow earlier request can't overwrite
   // the latest view. (Server actions aren't fetch-cancellable, so a sequence guard is the tool.)
@@ -148,7 +149,7 @@ export function AppointmentCalendar({
   const laneStep = laneSpan === "week" ? 7 : 1;
   // Step laneDate by whole SALON-timezone days. Browser-local addDays could repeat or skip a day
   // across a salon daylight-saving transition, since the grid derives its day keys in the salon tz.
-  const stepLaneDate = (days: number) =>
+  const stepLaneDate = (days: number): void =>
     setLaneDate((d) => {
       const z = new TZDate(d.getTime(), timezone);
       // Normalize to midday in the salon tz before stepping so a DST changeover can't skip/repeat a
@@ -246,21 +247,21 @@ export function AppointmentCalendar({
     }
   }, [viewType, span]);
 
-  const openAppointment = (id: string) => {
+  const openAppointment = (id: string): void => {
     setSelectedAppointmentId(id);
     setIsModalOpen(true);
   };
-  const bookInLane = (staffId: string, startISO: string) => {
+  const bookInLane = (staffId: string, startISO: string): void => {
     router.push(
       `/dashboard/appointments/new?startTime=${encodeURIComponent(startISO)}&staffId=${staffId}`
     );
   };
   // Shared by the "Today" toolbar button and the empty-state card's "Jump to today".
-  const goToToday = () => {
+  const goToToday = (): void => {
     if (isLaneView) setLaneDate(new Date());
     else calendarApi()?.today();
   };
-  const goBookNew = () => router.push("/dashboard/appointments/new");
+  const goBookNew = (): void => router.push("/dashboard/appointments/new");
   // Whether the visible period already includes today — if so, the empty state hides "Jump to today".
   const viewingToday = (() => {
     const now = Date.now();
@@ -304,7 +305,7 @@ export function AppointmentCalendar({
 
   // Undo a reschedule back to its previous slot. If it fails, re-offer a one-click "Retry" so a
   // transient error doesn't strand the appointment at the dragged-to spot with no easy way back.
-  const attemptUndo = async (apptId: string, prevStart: Date, prevStaffId: string) => {
+  const attemptUndo = async (apptId: string, prevStart: Date, prevStaffId: string): Promise<void> => {
     const retryAction = {
       label: "Retry",
       onClick: () => attemptUndo(apptId, prevStart, prevStaffId),
@@ -326,7 +327,7 @@ export function AppointmentCalendar({
   // Drag-drop in a lane: reschedule to the drop time and (if the lane changed) reassign the primary
   // provider. rescheduleAppointment conflict-checks + is serializable; on any failure we refetch so
   // the block snaps back to the truth.
-  const rescheduleInLane = async (apptId: string, staffId: string, startISO: string) => {
+  const rescheduleInLane = async (apptId: string, staffId: string, startISO: string): Promise<void> => {
     // Remember where it was so we can offer an Undo.
     const before = [...laneAppointments, ...appointments].find((a) => a.id === apptId);
     const prevStart = before ? new Date(before.startTime) : null;
@@ -488,7 +489,7 @@ export function AppointmentCalendar({
     },
     [currentViewDates]
   );
-  const toggleStaff = (id: string) => {
+  const toggleStaff = (id: string): Promise<void> => {
     const cur = selectedStaffIdsRef.current; // latest applied selection, not the render snapshot
     return applyStaffSelection(cur.includes(id) ? cur.filter((s) => s !== id) : [...cur, id]);
   };
@@ -503,7 +504,7 @@ export function AppointmentCalendar({
         : `${selectedStaffIds.length} staff`;
 
   // Handle event click
-  const handleEventClick = (arg: EventClickArg) => {
+  const handleEventClick = (arg: EventClickArg): void => {
     const appointment = arg.event.extendedProps.appointment as AppointmentListItem;
     // If this click came from inside the "+N more" popover, close the popover so it doesn't
     // linger overlapping the details drawer.
@@ -527,7 +528,7 @@ export function AppointmentCalendar({
   const containerRef = useRef<HTMLDivElement>(null);
   const lastSlotClickRef = useRef<{ dateStr: string; time: number } | null>(null);
   const dblClickAtRef = useRef<number>(0);
-  const tryOpenCreateFromDoubleClick = () => {
+  const tryOpenCreateFromDoubleClick = (): void => {
     if (!canCreate) return;
     const slot = lastSlotClickRef.current;
     const now = Date.now();
@@ -538,7 +539,7 @@ export function AppointmentCalendar({
       router.push(`/dashboard/appointments/new?startTime=${encodeURIComponent(slot.dateStr)}`);
     }
   };
-  const handleDateClick = (arg: DateClickArg) => {
+  const handleDateClick = (arg: DateClickArg): void => {
     lastSlotClickRef.current = { dateStr: arg.dateStr, time: Date.now() };
     const api = calendarApi();
     if (api && canCreate) {
@@ -550,7 +551,7 @@ export function AppointmentCalendar({
     }
     tryOpenCreateFromDoubleClick();
   };
-  const handleCalendarDoubleClick = (e: ReactMouseEvent<HTMLDivElement>) => {
+  const handleCalendarDoubleClick = (e: ReactMouseEvent<HTMLDivElement>): void => {
     // Only a double-click on an EMPTY grid slot may arm the create gesture. A double-click on an
     // event, the "+N more" overflow link (which lives inside the grid body but isn't an event), the
     // popover it opens, a day header, the toolbar, or the legend must NOT stamp — otherwise its
@@ -575,7 +576,7 @@ export function AppointmentCalendar({
   const kbCursorRef = useRef<Date | null>(null);
   const [bhStartH, bhStartM] = businessHoursStart.split(":").map(Number);
   const [bhEndH, bhEndM] = businessHoursEnd.split(":").map(Number);
-  const handleCalendarKeyDown = (e: ReactKeyboardEvent<HTMLDivElement>) => {
+  const handleCalendarKeyDown = (e: ReactKeyboardEvent<HTMLDivElement>): void => {
     if (!canCreate) return;
     // Only when the wrapper itself is focused — not a toolbar button or event inside it.
     if (e.target !== e.currentTarget) return;
@@ -656,7 +657,7 @@ export function AppointmentCalendar({
   );
 
   // Refresh appointments after modal closes
-  const handleModalClose = () => {
+  const handleModalClose = (): void => {
     setIsModalOpen(false);
     setSelectedAppointmentId(null);
   };
@@ -1045,7 +1046,7 @@ export function AppointmentCalendar({
           // This inner button is the ONE focusable control for the event (FC's own interactivity is
           // disabled via eventInteractive={false} above), so keyboard/screen-reader users can open
           // its details (parity with the Staff lanes).
-          const openOnKey = (e: ReactKeyboardEvent) => {
+          const openOnKey = (e: ReactKeyboardEvent): void => {
             if (e.key === "Enter" || e.key === " ") {
               e.preventDefault();
               openAppointment(apt.id);
@@ -1098,10 +1099,8 @@ export function AppointmentCalendar({
         nowIndicator={true}
         height="auto"
         eventDisplay="block"
-        // Until per-staff lanes exist, all providers share one column, so overlapping appointments
-        // would crumble. Show ONE appointment per slot and collapse the rest into a native
-        // "+N more" link → clicking it opens a popover of all appointments at that time, and
-        // clicking any of them fires eventClick → the appointment details drawer.
+        // In these views all providers share one column: show ONE appointment per slot and collapse the
+        // rest into "+N more" (a popover of them all; clicking one opens its details drawer).
         eventMaxStack={1}
         dayMaxEvents={3}
         weekends={true}
@@ -1111,14 +1110,14 @@ export function AppointmentCalendar({
       {isLaneView && (
         <StaffLaneGrid
           appointments={laneAppointments}
-          staff={selectedStaffIds.length === 0 ? staff : staff.filter((s) => selectedStaffIds.includes(s.id))}
+          staff={lanesFor(staff, laneAppointments, selectedStaffIds)}
           date={laneDate}
           span={laneSpan}
           businessHoursStart={businessHoursStart}
           businessHoursEnd={businessHoursEnd}
           timezone={timezone}
           canCreate={canCreate}
-          canDrag={canUpdate}
+          canDrag={canUpdate} staffYouManage={staffYouManage}
           loading={laneLoading}
           onSelectAppointment={openAppointment}
           onBookSlot={bookInLane}

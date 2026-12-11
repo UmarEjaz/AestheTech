@@ -32,7 +32,9 @@ beforeEach(() => {
   mockCancel.mockResolvedValue({ success: true, data: { refunded: 30, kept: 0, pointsTakenBack: 12, pointsReturned: 0 } });
 });
 
-describe("CancelInvoiceDialog", () => {
+// The first test pays the one-time cost of rendering the dialog (about 0.3 s alone), which during the coverage
+// run, with every file running at once, has gone past the default 5 s and failed although nothing was wrong.
+describe("CancelInvoiceDialog", { timeout: 20_000 }, () => {
   it("asks what happens to money already paid, and won't cancel until staff choose", async () => {
     render(<CancelInvoiceDialog {...props} />);
     expect(screen.getByText("$30.00 has been paid on this bill. Choose what happens to it. This can't be undone.")).toBeInTheDocument();
