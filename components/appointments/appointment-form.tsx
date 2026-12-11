@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, useEffect, useMemo } from "react";
+import { useState, useEffect, useMemo, type ReactElement } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useForm } from "react-hook-form";
@@ -106,7 +106,7 @@ interface Service {
 interface Staff {
   id: string;
   firstName: string;
-  lastName: string;
+  lastName: string; note?: string; // e.g. "not taking new bookings" (allowed back on a booking they had)
 }
 
 interface SelectOption {
@@ -132,7 +132,7 @@ function SearchSelect({
   searchPlaceholder: string;
   emptyText?: string;
   triggerId?: string;
-}) {
+}): ReactElement {
   const [open, setOpen] = useState(false);
   const selected = options.find((o) => o.value === value);
   return (
@@ -211,7 +211,7 @@ export function AppointmentForm({
   defaultBookingMode = "APPOINTMENT",
   timezone = "UTC",
   canTakeDeposit = false,
-}: AppointmentFormProps) {
+}: AppointmentFormProps): ReactElement {
   const router = useRouter();
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [slotError, setSlotError] = useState<string | null>(null);
@@ -357,7 +357,7 @@ export function AppointmentForm({
   }));
   const staffOptions: SelectOption[] = staff.map((m) => ({
     value: m.id,
-    label: `${m.firstName} ${m.lastName}`,
+    label: `${m.firstName} ${m.lastName}${m.note ? ` (${m.note})` : ""}`,
   }));
 
   const watchedStartTime = watch("startTime");
@@ -486,7 +486,7 @@ export function AppointmentForm({
   // Fetch available slots when the service/staff assignments or date change
   useEffect(() => {
     let cancelled = false;
-    const fetchSlots = async () => {
+    const fetchSlots = async (): Promise<void> => {
       // Clear stale slots whenever inputs change so the grid + submit can't validate against
       // a previous date's times.
       if (assignments.length === 0 || !selectedDate) {
@@ -571,7 +571,7 @@ export function AppointmentForm({
   }, [recurrencePattern, customWeeks, specificDays, nthWeek, endType, endAfterCount, endByDate, watchedStartTime, primaryStaffId, primaryServiceId]);
 
   // Handle conflict preview
-  const handlePreviewConflicts = async () => {
+  const handlePreviewConflicts = async (): Promise<void> => {
     if (!primaryServiceId || !primaryStaffId || !watchedStartTime) {
       toast.error("Please select service, staff, and time first");
       return;
@@ -623,7 +623,7 @@ export function AppointmentForm({
   };
 
   // Handle selecting an alternative slot
-  const handleSelectAlternative = (originalDate: Date, alternative: AlternativeSlot) => {
+  const handleSelectAlternative = (originalDate: Date, alternative: AlternativeSlot): void => {
     setSelectedAlternatives((prev) => {
       // Remove any existing selection for this date
       const filtered = prev.filter(
@@ -639,7 +639,7 @@ export function AppointmentForm({
   };
 
   // Handle skipping a date
-  const handleSkipDate = (date: Date) => {
+  const handleSkipDate = (date: Date): void => {
     setSkippedDates((prev) => {
       if (prev.some((d) => d.toDateString() === date.toDateString())) {
         return prev;
@@ -706,7 +706,7 @@ export function AppointmentForm({
   };
 
   // Switch the client picker into "add new" mode, pre-filling name or phone from the search.
-  const startAddNewClient = () => {
+  const startAddNewClient = (): void => {
     const q = clientQuery.trim();
     const looksLikePhone = /^[\d\s\-+()]{4,}$/.test(q);
     setNewClient({ name: looksLikePhone ? "" : q, phone: looksLikePhone ? q : "", email: "" });
@@ -717,14 +717,14 @@ export function AppointmentForm({
   };
 
   // Open the inline contact editor, seeding it with the client's current phone/email.
-  const openContactEditor = () => {
+  const openContactEditor = (): void => {
     setEditContact({ phone: clientCtx?.phone ?? "", email: clientCtx?.email ?? "" });
     setEditingContact(true);
   };
 
   // Save an inline phone/email edit for the selected client, then refresh the strip so the
   // change shows immediately (instant feedback — no page reload, no leaving the booking flow).
-  const saveContact = async () => {
+  const saveContact = async (): Promise<void> => {
     if (!selectedClientId) return;
     const phone = editContact.phone.trim();
     const email = editContact.email.trim();
@@ -754,7 +754,7 @@ export function AppointmentForm({
 
   // Walk-in visit: book at the current time (bypassing the slot grid & business hours).
   // "checkout" goes straight to checkout; "only" just adds it to the calendar.
-  const handleWalkInSubmit = async (action: "checkout" | "only") => {
+  const handleWalkInSubmit = async (action: "checkout" | "only"): Promise<void> => {
     const services = buildServices();
     if (!services) {
       toast.error("Please choose a service and staff for every line");
@@ -791,7 +791,7 @@ export function AppointmentForm({
     }
   };
 
-  const onSubmit = async (data: BookingFormValues) => {
+  const onSubmit = async (data: BookingFormValues): Promise<void> => {
     // Walk-in visits book at "now" via their own buttons; if the form is submitted while
     // in walk-in mode (e.g. the Enter key), route to the walk-in handler instead.
     if (visitMode === "walkin" && mode === "create") {
@@ -939,7 +939,7 @@ export function AppointmentForm({
     }
   };
 
-  const handleDateSelect = (date: Date | undefined) => {
+  const handleDateSelect = (date: Date | undefined): void => {
     setSelectedDate(date);
     if (date) {
       // Keep the existing time-of-day but move it to the newly picked day, building the instant
@@ -962,7 +962,7 @@ export function AppointmentForm({
     }
   };
 
-  const handleTimeSlotSelect = (slot: { startTime: Date; endTime: Date }) => {
+  const handleTimeSlotSelect = (slot: { startTime: Date; endTime: Date }): void => {
     clearCustomTimeForSlot(); // picking a listed slot clears any custom time
     setValue("startTime", slot.startTime);
     setSlotError(null);

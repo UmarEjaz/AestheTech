@@ -8,6 +8,7 @@ import {
   verifySuperAdminPassword,
   findOrCreateSuperAdminUser,
 } from "@/lib/super-admin";
+import { pickSignInBranch } from "@/lib/sign-in-branch";
 
 const prisma = new PrismaClient();
 
@@ -126,8 +127,13 @@ export const { handlers, signIn, signOut, auth } = NextAuth({
         const user = await prisma.user.findUnique({
           where: { email },
           include: {
-            salon: { select: { isActive: true } },
-            roleDefinition: { select: { id: true, slug: true } },
+            // Where they may sign in: active memberships at active salons. Their role comes from the
+            // membership, never from the user row.
+            userSalons: {
+              where: { isActive: true, salon: { isActive: true } },
+              select: { salonId: true, roleDefinitionId: true, roleDefinition: { select: { slug: true } } },
+              orderBy: { createdAt: "asc" },
+            },
           },
         });
 
@@ -141,11 +147,9 @@ export const { handlers, signIn, signOut, auth } = NextAuth({
           return null;
         }
 
-        // Non-superadmins must belong to an active salon
-        if (!user.isSuperAdmin) {
-          if (!user.salonId || !user.salon?.isActive) {
-            return null;
-          }
+        const membership = pickSignInBranch(user.salonId, user.userSalons);
+        if (!user.isSuperAdmin && !membership) {
+          return null;
         }
 
         return {
@@ -154,9 +158,9 @@ export const { handlers, signIn, signOut, auth } = NextAuth({
           firstName: user.firstName,
           lastName: user.lastName,
           isSuperAdmin: user.isSuperAdmin,
-          salonId: user.salonId,
-          salonRole: user.roleDefinition?.slug ?? null,
-          salonRoleId: user.roleDefinitionId,
+          salonId: membership?.salonId ?? null,
+          salonRole: membership?.roleDefinition.slug ?? null,
+          salonRoleId: membership?.roleDefinitionId ?? null,
         };
       },
     }),

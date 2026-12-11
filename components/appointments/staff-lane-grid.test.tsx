@@ -3,6 +3,7 @@ import { describe, it, expect, vi, beforeEach, afterEach, type Mock } from "vite
 import { render, screen, fireEvent } from "@testing-library/react";
 import { StaffLaneGrid } from "./staff-lane-grid";
 import type { AppointmentListItem } from "@/lib/actions/appointment";
+import type { LaneStaff } from "./lane-staff";
 
 // Asia/Karachi is UTC+5 with no DST; 04:00Z = 09:00 local.
 const TZ = "Asia/Karachi";
@@ -29,7 +30,7 @@ function makeAppt(over: Partial<AppointmentListItem> = {}): AppointmentListItem 
 }
 
 interface BaseProps {
-  staff: Array<{ id: string; firstName: string; lastName: string }>;
+  staff: Array<{ id: string; firstName: string; lastName: string; closed?: boolean }>;
   date: Date;
   span: "day";
   businessHoursStart: string;
@@ -236,12 +237,12 @@ describe("StaffLaneGrid — drag to reschedule", () => {
   afterEach(() => vi.restoreAllMocks());
 
   type OnReschedule = (apptId: string, staffId: string, startISO: string) => void;
-  function renderDraggable(): { onReschedule: Mock<OnReschedule>; block: HTMLElement } {
+  function renderDraggable(staff: LaneStaff[] = twoStaff): { onReschedule: Mock<OnReschedule>; block: HTMLElement } {
     const onReschedule = vi.fn<OnReschedule>();
     render(
       <StaffLaneGrid
         {...baseProps}
-        staff={twoStaff}
+        staff={staff}
         appointments={[makeAppt()]}
         canDrag
         onReschedule={onReschedule}
@@ -264,6 +265,14 @@ describe("StaffLaneGrid — drag to reschedule", () => {
     expect(typeof startISO).toBe("string");
     // Dropped at the top of the lane → 09:00 on 2026-08-17 in the salon tz (+05:00).
     expect(startISO).toBe("2026-08-17T09:00:00+05:00");
+  });
+
+  it("won't drop a booking onto someone's day off", () => {
+    const { onReschedule, block } = renderDraggable([twoStaff[0], { ...twoStaff[1], daysOff: [{ from: "2026-08-17", to: "2026-08-17", reason: "Holiday" }] }]);
+    fireEvent.pointerDown(block, { clientX: 50, clientY: 10, pointerId: 1 });
+    fireEvent.pointerMove(block, { clientX: 150, clientY: 10, pointerId: 1 }); // over stf_2's lane: a day off
+    fireEvent.pointerUp(block, { clientX: 150, clientY: 10, pointerId: 1 });
+    expect(onReschedule).not.toHaveBeenCalledWith("apt_1", "stf_2", expect.any(String));
   });
 
   it("does not reschedule when dropped back on the original slot", () => {
@@ -316,5 +325,25 @@ describe("StaffLaneGrid — drag to reschedule", () => {
     fireEvent.click(block);
     expect(onReschedule).not.toHaveBeenCalled();
     expect(baseProps.onSelectAppointment).toHaveBeenCalledWith("apt_1");
+  });
+
+  it("labels a closed lane and won't book into it by double-click or keyboard", () => {
+    const onBookSlot = vi.fn();
+    const staff = [{ id: "stf_1", firstName: "Emma", lastName: "Wilson", closed: true }, { id: "stf_2", firstName: "Liam", lastName: "Brown" }];
+    const { container } = render(<StaffLaneGrid {...baseProps} staff={staff} appointments={[makeAppt()]} canCreate onBookSlot={onBookSlot} />);
+    expect(screen.getByText("Doesn't take bookings")).toBeTruthy();
+    const [emmaLane, liamLane] = Array.from(container.querySelectorAll<HTMLElement>("[data-lane]"));
+    expect(emmaLane.dataset.closed).toBe("");
+    expect(liamLane.dataset.closed).toBeUndefined();
+    fireEvent.doubleClick(emmaLane.children[emmaLane.children.length - 1]);
+    expect(onBookSlot).not.toHaveBeenCalled();
+    const grid = screen.getByLabelText(/^Staff schedule\./);
+    fireEvent.keyDown(grid, { key: "Enter" }); // cursor starts on the first lane: Emma's, closed
+    expect(onBookSlot).not.toHaveBeenCalled();
+    expect(screen.getByRole("status").textContent).toContain("Emma Wilson"); // and says why Enter did nothing
+    expect(screen.getByRole("status").textContent).toContain(", doesn't take bookings");
+    fireEvent.keyDown(grid, { key: "ArrowRight" });
+    fireEvent.keyDown(grid, { key: "Enter" });
+    expect(onBookSlot).toHaveBeenCalledWith("stf_2", expect.any(String));
   });
 });

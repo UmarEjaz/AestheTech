@@ -112,7 +112,7 @@ export async function getStaffCurrentConfig(
     // Operational reads are branch-scoped: callers must be on the same branch as the
     // requested salonId. To view a staff member's config at another branch, switch first.
     if (salonId !== authResult.salonId) {
-      return { success: false, error: "Unauthorized access to this branch" };
+      return { success: false, error: "Unauthorized" };
     }
 
     // "Effective as of today" in the salon timezone. effectiveDate is a date-only field stored
@@ -160,11 +160,11 @@ export async function createSalaryConfig(
   try {
     // Verify staff belongs to branch via UserSalon
     const userSalon = await prisma.userSalon.findFirst({
-      where: { userId, salonId: authResult.salonId, isActive: true },
+      where: { userId, salonId: authResult.salonId, isActive: true, user: { isSuperAdmin: false } },
     });
 
     if (!userSalon) {
-      return { success: false, error: "Staff member not found at this branch" };
+      return { success: false, error: "Staff member not found" };
     }
 
     const config = await prisma.salaryConfig.create({
@@ -235,11 +235,11 @@ export async function updateSalaryConfig(
     // If userId changed, verify the new staff member belongs to this branch
     if (userId !== existing.userId) {
       const userSalon = await prisma.userSalon.findFirst({
-        where: { userId, salonId: existing.salonId, isActive: true },
+        where: { userId, salonId: existing.salonId, isActive: true, user: { isSuperAdmin: false } },
       });
 
       if (!userSalon) {
-        return { success: false, error: "Staff member not found at this branch" };
+        return { success: false, error: "Staff member not found" };
       }
     }
 
@@ -404,7 +404,7 @@ export async function getBranchStaff(): Promise<
 
   try {
     const userSalons = await prisma.userSalon.findMany({
-      where: { salonId: authResult.salonId, isActive: true },
+      where: { salonId: authResult.salonId, isActive: true, user: { isSuperAdmin: false } },
       include: {
         user: { select: { id: true, firstName: true, lastName: true, email: true } },
         roleDefinition: { select: { slug: true, name: true } },

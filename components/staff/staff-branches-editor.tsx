@@ -1,0 +1,147 @@
+"use client";
+
+import { useState, useTransition, type ReactElement } from "react";
+import { useRouter } from "next/navigation";
+import { Loader2, Lock } from "lucide-react";
+import { toast } from "sonner";
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
+import { Checkbox } from "@/components/ui/checkbox";
+import { Label } from "@/components/ui/label";
+import { removeStaffFromBranch, saveStaffBranch, type StaffBranchRow } from "@/lib/actions/staff-transfer";
+import { BranchPlaceFields } from "./branch-place-fields";
+import { BookingsOffNote, ConfirmRemove } from "./branch-bookings-notices";
+import { orOffline } from "@/lib/types";
+
+interface StaffBranchesEditorProps {
+  userId: string;
+  personName: string;
+  rows: StaffBranchRow[];
+  /** The salon's timezone, for showing booking times. */
+  timezone: string;
+}
+
+/** The staff profile's Branches section: where this person works, their role and bookings at each branch. */
+export function StaffBranchesEditor({ userId, personName, rows, timezone }: StaffBranchesEditorProps): ReactElement {
+  return (
+    <Card>
+      <CardHeader>
+        <CardTitle>Branches</CardTitle>
+        <CardDescription>Where {personName} works, with {personName}&apos;s role at each branch and whether clients can book {personName} there.</CardDescription>
+      </CardHeader>
+      <CardContent className="space-y-3">
+        {rows.map((row) => (
+          // Keyed on the saved values, so a row starts fresh once a save comes back
+          <BranchRow key={`${row.salonId}:${row.membership?.roleId}:${row.membership?.isServiceProvider}`} userId={userId} personName={personName} row={row} timezone={timezone} />
+        ))}
+      </CardContent>
+    </Card>
+  );
+}
+
+function BranchRow({ userId, personName, row, timezone }: { userId: string; personName: string; row: StaffBranchRow; timezone: string }): ReactElement {
+  const m = row.membership;
+  const [worksHere, setWorksHere] = useState(m !== null);
+  const [roleId, setRoleId] = useState(m?.roleId ?? row.roles.find((r) => r.slug === "staff")?.id ?? row.roles[row.roles.length - 1]?.id ?? "");
+  const [bookable, setBookable] = useState(m?.isServiceProvider ?? true);
+  const [confirmRemove, setConfirmRemove] = useState(false);
+  const [isPending, startTransition] = useTransition();
+  const router = useRouter();
+
+  // Their current role stays listed even when it isn't one you could give (e.g. a branch owner)
+  const roles = m && !row.roles.some((r) => r.id === m.roleId) ? [{ id: m.roleId, name: m.roleName, slug: "" }, ...row.roles] : row.roles;
+  const changed = m === null ? worksHere : roleId !== m.roleId || bookable !== m.isServiceProvider;
+
+  // Unticking a branch they work at asks straight away; ticking one they don't work at waits for Save
+  function toggleWorksHere(checked: boolean): void {
+    if (!checked && m) setConfirmRemove(true);
+    else setWorksHere(checked);
+  }
+
+  function remove(): void {
+    startTransition(async () => {
+      const result = await orOffline(removeStaffFromBranch(userId, row.salonId));
+      if (!result.success) {
+        toast.error(result.error);
+        return;
+      }
+      setConfirmRemove(false);
+      toast.success(`${personName} no longer works at ${row.name}.`);
+      // They're no longer staff at the branch you're using, so their profile here is gone: back to the list
+      if (row.isCurrent) router.push("/dashboard/staff");
+    });
+  }
+
+  function save(): void {
+    startTransition(async () => {
+      const roleName = roles.find((r) => r.id === roleId)?.name ?? "";
+      const result = await orOffline(saveStaffBranch({ userId, salonId: row.salonId, roleId, isServiceProvider: bookable }));
+      if (!result.success) {
+        toast.error(result.error);
+        return;
+      }
+      if (m === null) toast.success(`${personName} now works at ${row.name} as ${roleName}${bookable ? " and can be booked there" : ""}.`);
+      else toast.success(`${personName} is ${roleName} at ${row.name}, ${bookable ? "and can be booked there" : "and can't be booked there"}.`);
+    });
+  }
+
+  const id = `branch-${row.salonId}`;
+  return (
+    <div className="space-y-3 rounded-lg border p-3">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex items-center gap-2">
+          <span className="font-medium">{row.name}</span>
+          {row.isMain && <Badge variant="secondary">Main</Badge>}
+          {row.isCurrent && <Badge variant="outline">Branch you&apos;re using</Badge>}
+        </div>
+        {row.canEdit && !row.bookingOnly ? (
+          <div className="flex items-center gap-2">
+            <Checkbox id={`${id}-works`} checked={worksHere} onCheckedChange={(v) => toggleWorksHere(v === true)} />
+            <Label htmlFor={`${id}-works`} className="text-sm font-normal">Works here</Label>
+          </div>
+        ) : (
+          !row.canEdit && (
+            <span className="flex items-center gap-1 text-xs text-muted-foreground">
+              <Lock className="h-3 w-3" /> You can&apos;t change this branch
+            </span>
+          )
+        )}
+      </div>
+
+      {!worksHere ? (
+        <p className="text-sm text-muted-foreground">Doesn&apos;t work here.</p>
+      ) : row.canEdit ? (
+        <BranchPlaceFields
+          idPrefix={id}
+          branchName={row.name}
+          roles={roles}
+          roleId={roleId}
+          onRoleChange={setRoleId}
+          roleLocked={row.bookingOnly}
+          lockedRoleName={m?.roleName}
+          bookable={bookable}
+          onBookableChange={setBookable}
+        />
+      ) : (
+        <p className="text-sm text-muted-foreground">
+          {m?.roleName} · {m?.isServiceProvider ? "Takes bookings" : "Doesn't take bookings"}
+        </p>
+      )}
+
+      {m?.isServiceProvider && worksHere && !bookable && <BookingsOffNote userId={userId} personName={personName} row={row} timezone={timezone} />}
+
+      {row.canEdit && changed && (
+        <div className="flex justify-end">
+          <Button size="sm" onClick={save} disabled={isPending || !roleId}>
+            {isPending && <Loader2 className="mr-2 h-4 w-4 animate-spin" />}
+            Save
+          </Button>
+        </div>
+      )}
+      {confirmRemove && (
+        <ConfirmRemove userId={userId} personName={personName} row={row} timezone={timezone} onClose={() => setConfirmRemove(false)} isPending={isPending} onConfirm={remove} />
+      )}
+    </div>
+  );
+}

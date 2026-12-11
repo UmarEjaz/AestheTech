@@ -1,5 +1,6 @@
 "use client";
 
+import type { ReactElement } from "react";
 import { Banknote, Users, Clock, TrendingUp } from "lucide-react";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { formatCurrency } from "@/lib/utils/currency";
@@ -10,7 +11,7 @@ interface PayrollSummaryCardsProps {
   currencyCode: string;
 }
 
-export function PayrollSummaryCards({ summary, currencyCode }: PayrollSummaryCardsProps) {
+export function PayrollSummaryCards({ summary, currencyCode }: PayrollSummaryCardsProps): ReactElement {
   return (
     <div className="grid gap-4 md:grid-cols-2 lg:grid-cols-4">
       <Card>
@@ -33,7 +34,7 @@ export function PayrollSummaryCards({ summary, currencyCode }: PayrollSummaryCar
         </CardHeader>
         <CardContent>
           <div className="text-2xl font-bold">{summary.totalStaff}</div>
-          <p className="text-xs text-muted-foreground">Active at this branch</p>
+          <p className="text-xs text-muted-foreground">Active staff</p>
         </CardContent>
       </Card>
 

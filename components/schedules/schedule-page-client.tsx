@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useState, type ReactElement } from "react";
 import { ShiftType } from "@prisma/client";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { CalendarDays, CalendarRange } from "lucide-react";
@@ -27,11 +27,17 @@ interface StaffWithSchedules {
   schedules: Schedule[];
 }
 
+/** What the Add time off box needs: the branch's timezone. */
+export interface TimeOffContext {
+  timezone: string;
+}
+
 interface SchedulePageClientProps {
   staffWithSchedules: StaffWithSchedules[];
   canManage: boolean;
   salonName: string;
   timezone: string;
+  timeOff?: TimeOffContext; // set when you may add time off
 }
 
 export function SchedulePageClient({
@@ -39,7 +45,8 @@ export function SchedulePageClient({
   canManage,
   salonName,
   timezone,
-}: SchedulePageClientProps) {
+  timeOff,
+}: SchedulePageClientProps): ReactElement {
   const [view, setView] = useState<string>("week");
 
   return (
@@ -76,6 +83,7 @@ export function SchedulePageClient({
           <ScheduleWeekView
             staffWithSchedules={staffWithSchedules}
             canManage={canManage}
+            timeOff={timeOff}
           />
         </TabsContent>
 

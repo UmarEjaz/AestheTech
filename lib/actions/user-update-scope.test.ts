@@ -1,0 +1,150 @@
+import { describe, it, expect, vi, beforeEach } from "vitest";
+
+// Editing someone else: their role and "can take bookings" here belong to this branch only, so changing them
+// needs only this branch's check (the actor outranks them here). Their name, email, phone and active flag are
+// shared by every branch they work at, so changing any of those also needs the every-branch check. One save
+// that mixes both needs both, and a refusal saves nothing.
+
+const { db, mockCheckAuth, mockRefusal, mockOwnBookings } = vi.hoisted(() => ({
+  mockCheckAuth: vi.fn(),
+  mockRefusal: vi.fn(),
+  mockOwnBookings: vi.fn(),
+  db: {
+    user: { findUnique: vi.fn(), update: vi.fn() },
+    userSalon: { findFirst: vi.fn(), update: vi.fn() },
+    $transaction: vi.fn(),
+  },
+}));
+vi.mock("server-only", () => ({}));
+vi.mock("@/lib/prisma", () => ({ prisma: db }));
+vi.mock("@/lib/auth-helpers", () => ({ checkAuth: () => mockCheckAuth(), checkAuthBasic: () => mockCheckAuth() }));
+vi.mock("@/lib/permissions", () => ({ canManageRole: vi.fn(async () => true), hasPermission: vi.fn(async () => true) }));
+vi.mock("@/lib/user-account-guard", async (real) => ({
+  ...(await real<typeof import("@/lib/user-account-guard")>()), // the real changesSharedDetails
+  accountChangeRefusal: (...a: unknown[]) => mockRefusal(...a),
+  isOrgOwnerOver: vi.fn(async () => false),
+}));
+vi.mock("@/lib/branch-authority", () => ({ ownBookingsSwitchable: (...a: unknown[]) => mockOwnBookings(...a), branchPlaceRefusal: vi.fn(), loadOrg: vi.fn() }));
+const { mockSamePhone, mockLockPeople } = vi.hoisted(() => ({ mockSamePhone: vi.fn(async (..._a: unknown[]): Promise<object | null> => null), mockLockPeople: vi.fn() }));
+vi.mock("@/lib/staff-identity", () => ({
+  orgUserWithPhone: (...a: unknown[]) => mockSamePhone(...a),
+  phoneTaken: (p: { firstName: string; lastName: string }): string => `This phone number already belongs to ${p.firstName} ${p.lastName}.`,
+  everyBranchRefusal: vi.fn(),
+  lockOrgPeople: (...a: unknown[]) => mockLockPeople(...a),
+}));
+vi.mock("@/lib/super-admin", () => ({ isSuperAdminEmail: (): boolean => false }));
+vi.mock("./branch", () => ({ getOrgRootSalonId: vi.fn(async () => "north"), getOrganizationSalonIds: vi.fn(async () => ["north"]) }));
+vi.mock("./audit", () => ({ logAudit: vi.fn() }));
+vi.mock("./modules", () => ({ isModuleEnabled: vi.fn(async () => true) }));
+vi.mock("next/cache", () => ({ revalidatePath: vi.fn() }));
+vi.mock("bcryptjs", () => ({ default: { hash: vi.fn(async () => "hashed") } }));
+
+import { updateUser } from "./user";
+
+const OTHER_BRANCH = "Sara has a higher role at another branch. Ask the owner to make this change.";
+const sara = { id: "s1", firstName: "Sara", lastName: "Khan", email: "sara@example.com", phone: null, isActive: true, isSuperAdmin: false, salonId: "north" };
+/** The form as it arrives when nothing was touched: every field sent back unchanged, phone left blank. */
+const unchanged = { id: "s1", firstName: "Sara", lastName: "Khan", email: "sara@example.com", phone: "", isActive: true, isServiceProvider: true, role: "r_staff" };
+
+beforeEach((): void => {
+  vi.clearAllMocks();
+  mockCheckAuth.mockResolvedValue({ userId: "u1", role: "owner", roleId: "r_owner", salonId: "north", isSuperAdmin: false });
+  db.user.findUnique.mockImplementation(async ({ where }: { where: { id?: string } }) => (where.id ? sara : null));
+  db.userSalon.findFirst.mockResolvedValue({ roleDefinitionId: "r_staff", isServiceProvider: true, roleDefinition: { slug: "staff" } }); // takes bookings here
+  db.$transaction.mockImplementation(async (fn: (tx: typeof db) => Promise<unknown>) => fn(db));
+  mockRefusal.mockResolvedValue(OTHER_BRANCH); // she outranks the actor somewhere else
+});
+
+describe("changing her role or bookings at this branch stays with this branch's check", () => {
+  it("a role change is allowed even though the person outranks the actor at another branch", async () => {
+    expect(await updateUser({ ...unchanged, role: "r_reception" })).toEqual({ success: true, data: { id: "s1" } });
+    expect(mockRefusal).not.toHaveBeenCalled();
+    expect(mockSamePhone).not.toHaveBeenCalled(); // her phone didn't change, so it isn't checked
+    expect(mockLockPeople).not.toHaveBeenCalled();
+    expect(db.userSalon.update).toHaveBeenCalledWith({ where: { userId_salonId: { userId: "s1", salonId: "north" } }, data: { roleDefinitionId: "r_reception" } });
+  });
+
+  it("switching off their bookings changes it at this branch only, on their membership here", async () => {
+    expect(await updateUser({ ...unchanged, isServiceProvider: false })).toEqual({ success: true, data: { id: "s1" } });
+    expect(mockRefusal).not.toHaveBeenCalled();
+    expect(db.userSalon.update).toHaveBeenCalledWith({ where: { userId_salonId: { userId: "s1", salonId: "north" } }, data: { isServiceProvider: false } });
+    expect(db.user.update.mock.calls[0][0].data).not.toHaveProperty("isServiceProvider"); // not on her account
+  });
+
+  it("a save that changes nothing doesn't ask the other branches either", async () => {
+    expect((await updateUser(unchanged)).success).toBe(true);
+    expect(mockRefusal).not.toHaveBeenCalled();
+    expect(db.userSalon.update).not.toHaveBeenCalled();
+  });
+});
+
+describe("changing anything shared by every branch needs the every-branch check", () => {
+  const sharedChanges: Array<[string, Record<string, unknown>]> = [
+    ["first name", { firstName: "Sarah" }],
+    ["last name", { lastName: "Ali" }],
+    ["email", { email: "sara.k@example.com" }],
+    ["phone", { phone: "0300 1234567" }],
+    ["active", { isActive: false }],
+  ];
+  it.each(sharedChanges)("%s: refused, nothing saved", async (_label, change) => {
+    expect(await updateUser({ ...unchanged, ...change })).toEqual({ success: false, error: OTHER_BRANCH });
+    expect(mockRefusal).toHaveBeenCalledTimes(1);
+    expect(db.user.update).not.toHaveBeenCalled();
+  });
+
+  it("role and email together: refused, and not even the role is saved", async () => {
+    expect(await updateUser({ ...unchanged, role: "r_reception", email: "sara.k@example.com" })).toEqual({ success: false, error: OTHER_BRANCH });
+    expect(db.user.update).not.toHaveBeenCalled();
+    expect(db.userSalon.update).not.toHaveBeenCalled();
+  });
+
+  it("allowed when the actor outranks the person at every branch", async () => {
+    mockRefusal.mockResolvedValue(null);
+    expect((await updateUser({ ...unchanged, email: "sara.k@example.com" })).success).toBe(true);
+    expect(db.user.update).toHaveBeenCalledWith(expect.objectContaining({ data: expect.objectContaining({ email: "sara.k@example.com" }) }));
+  });
+});
+
+describe("switching your own bookings here", () => {
+  beforeEach((): void => {
+    mockCheckAuth.mockResolvedValue({ userId: "s1", role: "admin", roleId: "r_admin", salonId: "north", isSuperAdmin: false });
+  });
+
+  it("follows the same rule as the Branches section: refused unless you're an Owner here or the organization's owner", async () => {
+    mockOwnBookings.mockResolvedValue(false);
+    expect(await updateUser({ ...unchanged, isServiceProvider: false })).toEqual({
+      success: false,
+      error: "You can't change whether you take bookings. Ask the owner to change it for you.",
+    });
+    expect(mockOwnBookings).toHaveBeenCalledWith(expect.objectContaining({ userId: "s1" }), "north", { slug: "staff" });
+    expect(db.userSalon.update).not.toHaveBeenCalled();
+  });
+
+  it("never switches your own account off, even sent straight to the save", async () => {
+    mockOwnBookings.mockResolvedValue(true);
+    expect(await updateUser({ ...unchanged, isActive: false })).toEqual({ success: false, error: "You cannot deactivate your own account" });
+    expect(db.user.update).not.toHaveBeenCalled();
+  });
+
+  it("allowed when that rule says yes (the organization's owner, here as Admin)", async () => {
+    mockOwnBookings.mockResolvedValue(true);
+    expect((await updateUser({ ...unchanged, isServiceProvider: false })).success).toBe(true);
+    expect(db.userSalon.update).toHaveBeenCalledWith({ where: { userId_salonId: { userId: "s1", salonId: "north" } }, data: { isServiceProvider: false } });
+  });
+
+  it("a phone number someone else in the organization has is refused", async () => {
+    mockRefusal.mockResolvedValue(null);
+    mockSamePhone.mockResolvedValueOnce({ id: "james", firstName: "James", lastName: "Brown" });
+    expect(await updateUser({ ...unchanged, phone: "0300 1234567" })).toEqual({ success: false, error: "This phone number already belongs to James Brown." });
+    expect(mockLockPeople).toHaveBeenCalledWith(db, "north");
+    expect(mockSamePhone).toHaveBeenCalledWith(["north"], "0300 1234567", "s1", db);
+    expect(db.user.update).not.toHaveBeenCalled();
+  });
+
+  it("a new phone number nobody else has is saved, after the same check", async () => {
+    mockRefusal.mockResolvedValue(null);
+    expect((await updateUser({ ...unchanged, phone: "0300 7654321" })).success).toBe(true);
+    expect(mockSamePhone).toHaveBeenCalledWith(["north"], "0300 7654321", "s1", db);
+    expect(db.user.update).toHaveBeenCalledWith(expect.objectContaining({ data: expect.objectContaining({ phone: "0300 7654321" }) }));
+  });
+});

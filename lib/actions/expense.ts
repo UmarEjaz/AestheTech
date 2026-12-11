@@ -216,6 +216,7 @@ export async function createExpense(
       entityId: expense.id,
       userId: authResult.userId,
       userRole: authResult.role,
+      salonId: authResult.salonId,
       details: { amount, category: category.name, date: date.toISOString() },
     });
 
@@ -289,6 +290,7 @@ export async function updateExpense(
       entityId: id,
       userId: authResult.userId,
       userRole: authResult.role,
+      salonId: authResult.salonId,
       details: {
         previousAmount: existing.amount.toString(),
         newAmount: amount?.toString(),
@@ -333,6 +335,7 @@ export async function deleteExpense(id: string): Promise<ActionResult<void>> {
       entityId: id,
       userId: authResult.userId,
       userRole: authResult.role,
+      salonId: authResult.salonId,
       details: {
         amount: existing.amount.toString(),
         category: existing.category.name,

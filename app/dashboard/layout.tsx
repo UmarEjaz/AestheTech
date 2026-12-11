@@ -1,7 +1,8 @@
+import { Fragment, type ReactElement } from "react";
 import { auth } from "@/lib/auth";
 import { getPermissionsForRole } from "@/lib/permissions";
 import { PermissionsProvider } from "@/lib/permissions-context";
-import { RolesProvider } from "@/lib/roles-context";
+import { RolesProvider, type RoleInfo } from "@/lib/roles-context";
 import { ModulesProvider } from "@/lib/modules-context";
 import { getDisabledModulesForSalon } from "@/lib/actions/modules";
 import { getEffectiveActor } from "@/lib/effective-actor";
@@ -13,7 +14,7 @@ export default async function DashboardLayout({
   children,
 }: {
   children: React.ReactNode;
-}) {
+}): Promise<ReactElement> {
   const session = await auth();
   const roleId = session?.user?.salonRoleId ?? null;
   const isSuperAdmin = session?.user?.isSuperAdmin ?? false;
@@ -36,14 +37,18 @@ export default async function DashboardLayout({
     <PermissionsProvider permissions={permissions}>
       <RolesProvider roles={roleDefs}>
         <ModulesProvider disabledModules={disabledModules}>
-          <DashboardChrome isSuperAdmin={isSuperAdmin}>{children}</DashboardChrome>
+          <DashboardChrome isSuperAdmin={isSuperAdmin}>
+            {/* Keyed on the branch, so switching branch starts every page fresh: lists, forms and
+                pickers reload for the new branch instead of keeping what they showed before. */}
+            <Fragment key={salonId ?? "none"}>{children}</Fragment>
+          </DashboardChrome>
         </ModulesProvider>
       </RolesProvider>
     </PermissionsProvider>
   );
 }
 
-async function loadRoleDefinitions(salonId: string | null) {
+async function loadRoleDefinitions(salonId: string | null): Promise<RoleInfo[]> {
   if (!salonId) {
     return SYSTEM_ROLE_DEFINITIONS.map((r) => ({
       id: r.slug, // no DB row in the fallback — slug is the stable identifier

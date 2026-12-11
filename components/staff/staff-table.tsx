@@ -7,7 +7,6 @@ import {
   Search,
   Plus,
   Eye,
-  Edit,
   Trash2,
   ChevronLeft,
   ChevronRight,
@@ -23,6 +22,7 @@ import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Badge } from "@/components/ui/badge";
+import { RoleBadge, YouBadge } from "@/components/staff/staff-badges";
 import { Avatar, AvatarFallback } from "@/components/ui/avatar";
 import { Card, CardContent, CardHeader, CardTitle, CardDescription } from "@/components/ui/card";
 import {
@@ -50,10 +50,14 @@ import {
   AlertDialogHeader,
   AlertDialogTitle,
 } from "@/components/ui/alert-dialog";
-import { UserListItem, deleteUser, toggleUserActive } from "@/lib/actions/user";
+import { deleteUser, toggleUserActive } from "@/lib/actions/user";
+import type { UserListItem } from "@/lib/actions/staff-list";
+import { StaffStats } from "./staff-stats";
+import { DeactivateStaffDialog } from "./deactivate-staff-dialog";
 import { useRoles } from "@/lib/roles-context";
 import { SYSTEM_ROLE_HIERARCHY } from "@/lib/roles";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
+import { orOffline } from "@/lib/types";
 
 interface StaffTableProps {
   initialUsers: UserListItem[];
@@ -98,7 +102,7 @@ function RowAction({
   allowed: boolean;
   tooltip: string;
   children: ReactElement<ComponentProps<typeof Button>>;
-}) {
+}): ReactElement {
   if (allowed) return children;
   return (
     <TooltipProvider>
@@ -127,7 +131,7 @@ export function StaffTable({
   isSuperAdmin = false,
   timezone,
   fetchUsers,
-}: StaffTableProps) {
+}: StaffTableProps): ReactElement {
   const router = useRouter();
   const [users, setUsers] = useState<UserListItem[]>(initialUsers);
   const [total, setTotal] = useState(initialTotal);
@@ -140,17 +144,15 @@ export function StaffTable({
     ? Infinity
     : roles.find((r) => r.slug === currentUserRole)?.hierarchyLevel
       ?? (currentUserRole ? SYSTEM_ROLE_HIERARCHY[currentUserRole] ?? 0 : 0);
-  const isSelfRow = (u: UserListItem) => !!currentUserId && u.id === currentUserId;
-  const outranks = (u: UserListItem) => {
+  const isSelfRow = (u: UserListItem): boolean => !!currentUserId && u.id === currentUserId;
+  const outranks = (u: UserListItem): boolean => {
     const rowLevel =
       roles.find((r) => r.slug === u.role)?.hierarchyLevel
       ?? SYSTEM_ROLE_HIERARCHY[u.role] ?? 0;
     return viewerLevel > rowLevel;
   };
-  // Edit: people ranked below you, plus your own row (self-edit).
-  const canEditRow = (u: UserListItem) => isSelfRow(u) || outranks(u);
   // Deactivate / delete: people ranked below you — never yourself.
-  const canManageRow = (u: UserListItem) => outranks(u) && !isSelfRow(u);
+  const canManageRow = (u: UserListItem): boolean => outranks(u) && !isSelfRow(u);
   const [searchTerm, setSearchTerm] = useState("");
   const [roleFilter, setRoleFilter] = useState<string>("ALL");
   const [statusFilter, setStatusFilter] = useState<"ALL" | "ACTIVE" | "INACTIVE">("ALL");
@@ -158,6 +160,7 @@ export function StaffTable({
   const [deleteId, setDeleteId] = useState<string | null>(null);
   const [toggleId, setToggleId] = useState<string | null>(null);
   const [toggleAction, setToggleAction] = useState<"activate" | "deactivate">("deactivate");
+  const [toggling, setToggling] = useState(false);
   const debounceTimerRef = useRef<NodeJS.Timeout | null>(null);
 
   const loadUsers = useCallback(async (search: string, pageNum: number, role?: string, isActive?: boolean) => {
@@ -196,7 +199,7 @@ export function StaffTable({
   }, [loadUsers, roleFilter, statusFilter]);
 
   // Handle search input change
-  const handleSearchChange = (value: string) => {
+  const handleSearchChange = (value: string): void => {
     setSearchTerm(value);
 
     if (value.trim() === "") {
@@ -212,14 +215,14 @@ export function StaffTable({
   };
 
   // Handle filter changes
-  const handleRoleFilterChange = (value: string) => {
+  const handleRoleFilterChange = (value: string): void => {
     setRoleFilter(value);
     const roleValue = value === "ALL" ? undefined : value;
     const isActive = statusFilter === "ALL" ? undefined : statusFilter === "ACTIVE";
     loadUsers(searchTerm, 1, roleValue, isActive);
   };
 
-  const handleStatusFilterChange = (value: string) => {
+  const handleStatusFilterChange = (value: string): void => {
     const status = value as "ALL" | "ACTIVE" | "INACTIVE";
     setStatusFilter(status);
     const role = roleFilter === "ALL" ? undefined : roleFilter;
@@ -236,16 +239,16 @@ export function StaffTable({
     };
   }, []);
 
-  const handlePageChange = (newPage: number) => {
+  const handlePageChange = (newPage: number): void => {
     const role = roleFilter === "ALL" ? undefined : roleFilter;
     const isActive = statusFilter === "ALL" ? undefined : statusFilter === "ACTIVE";
     loadUsers(searchTerm, newPage, role, isActive);
   };
 
-  const handleDelete = async () => {
+  const handleDelete = async (): Promise<void> => {
     if (!deleteId) return;
 
-    const result = await deleteUser(deleteId);
+    const result = await orOffline(deleteUser(deleteId));
     if (result.success) {
       toast.success("User deleted successfully");
       setDeleteId(null);
@@ -257,12 +260,16 @@ export function StaffTable({
     }
   };
 
-  const handleToggleActive = async () => {
+  const toggled = users.find((u) => u.id === toggleId);
+  const handleToggleActive = async (): Promise<void> => {
     if (!toggleId) return;
-
-    const result = await toggleUserActive(toggleId);
+    setToggling(true);
+    const result = await toggleUserActive(toggleId, toggled ? !toggled.isActive : undefined)
+      .catch(() => ({ success: false as const, error: "Couldn't save the change. Check the connection and try again." }))
+      .finally(() => setToggling(false));
     if (result.success) {
-      toast.success(`User ${result.data.isActive ? "activated" : "deactivated"} successfully`);
+      const who = toggled ? `${toggled.firstName} ${toggled.lastName}` : "This staff member";
+      toast.success(result.data.isActive ? `${who} is active again and can sign in.` : `${who} is now inactive and can no longer sign in.`);
       setToggleId(null);
       const role = roleFilter === "ALL" ? undefined : roleFilter;
       const isActive = statusFilter === "ALL" ? undefined : statusFilter === "ACTIVE";
@@ -272,7 +279,7 @@ export function StaffTable({
     }
   };
 
-  const getInitials = (firstName: string, lastName: string) => {
+  const getInitials = (firstName: string, lastName: string): string => {
     return `${firstName[0] || ""}${lastName[0] || ""}`.toUpperCase();
   };
 
@@ -280,42 +287,7 @@ export function StaffTable({
 
   return (
     <div className="space-y-4">
-      {/* Stats Cards */}
-      <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
-        <Card>
-          <CardContent className="p-4">
-            <div className="flex items-center space-x-2">
-              <Users className="h-5 w-5 text-purple-600" />
-              <div>
-                <p className="text-sm font-medium">Total Staff</p>
-                <p className="text-2xl font-bold">{total}</p>
-              </div>
-            </div>
-          </CardContent>
-        </Card>
-        <Card>
-          <CardContent className="p-4">
-            <div className="flex items-center space-x-2">
-              <UserCheck className="h-5 w-5 text-green-600" />
-              <div>
-                <p className="text-sm font-medium">Active</p>
-                <p className="text-2xl font-bold">{activeUsers}</p>
-              </div>
-            </div>
-          </CardContent>
-        </Card>
-        <Card>
-          <CardContent className="p-4">
-            <div className="flex items-center space-x-2">
-              <UserX className="h-5 w-5 text-red-600" />
-              <div>
-                <p className="text-sm font-medium">Inactive</p>
-                <p className="text-2xl font-bold">{users.length - activeUsers}</p>
-              </div>
-            </div>
-          </CardContent>
-        </Card>
-      </div>
+      <StaffStats total={total} active={activeUsers} inactive={users.length - activeUsers} />
 
       {/* Search and Filters */}
       <Card>
@@ -422,10 +394,9 @@ export function StaffTable({
                       </Avatar>
                     </TableCell>
                     <TableCell>
-                      <div>
-                        <p className="font-medium">
-                          {user.firstName} {user.lastName}
-                        </p>
+                      <div className="flex items-center gap-2 font-medium">
+                        {user.firstName} {user.lastName}
+                        {isSelfRow(user) && <YouBadge />}
                       </div>
                     </TableCell>
                     <TableCell>
@@ -481,20 +452,6 @@ export function StaffTable({
                         </Button>
                         {canEdit && (
                           <>
-                            <RowAction
-                              allowed={canEditRow(user)}
-                              tooltip="You can only edit staff members ranked below you."
-                            >
-                              <Button
-                                variant="ghost"
-                                size="sm"
-                                className="h-8 w-8 p-0"
-                                onClick={() => router.push(`/dashboard/staff/${user.id}/edit`)}
-                                title="Edit staff"
-                              >
-                                <Edit className="h-4 w-4" />
-                              </Button>
-                            </RowAction>
                             <RowAction
                               allowed={canManageRow(user)}
                               tooltip={
@@ -585,27 +542,19 @@ export function StaffTable({
         </Card>
       )}
 
-      {/* Toggle Active Confirmation Dialog */}
-      <AlertDialog open={!!toggleId} onOpenChange={() => setToggleId(null)}>
+      {/* Deactivating lists their bookings at every branch first (the same box as on their profile); activating just asks */}
+      {toggleId && toggleAction === "deactivate" && toggled && (
+        <DeactivateStaffDialog userId={toggled.id} personName={toggled.firstName} fullName={`${toggled.firstName} ${toggled.lastName}`} timezone={timezone} isPending={toggling} onCancel={() => setToggleId(null)} onConfirm={() => void handleToggleActive()} />
+      )}
+      <AlertDialog open={!!toggleId && toggleAction === "activate"} onOpenChange={() => setToggleId(null)}>
         <AlertDialogContent>
           <AlertDialogHeader>
-            <AlertDialogTitle>
-              {toggleAction === "deactivate" ? "Deactivate Staff Member?" : "Activate Staff Member?"}
-            </AlertDialogTitle>
-            <AlertDialogDescription>
-              {toggleAction === "deactivate"
-                ? "This staff member will no longer be able to log in. Their appointment and sales history will be preserved."
-                : "This staff member will be able to log in again."}
-            </AlertDialogDescription>
+            <AlertDialogTitle>Activate {toggled ? `${toggled.firstName} ${toggled.lastName}` : "this staff member"}?</AlertDialogTitle>
+            <AlertDialogDescription>{toggled ? `${toggled.firstName} will be able to sign in again.` : "This staff member will be able to sign in again."}</AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>
             <AlertDialogCancel>Cancel</AlertDialogCancel>
-            <AlertDialogAction
-              onClick={handleToggleActive}
-              className={toggleAction === "deactivate" ? "bg-orange-600 hover:bg-orange-700" : "bg-green-600 hover:bg-green-700"}
-            >
-              {toggleAction === "deactivate" ? "Deactivate" : "Activate"}
-            </AlertDialogAction>
+            <AlertDialogAction onClick={handleToggleActive} className="bg-green-600 hover:bg-green-700">Activate</AlertDialogAction>
           </AlertDialogFooter>
         </AlertDialogContent>
       </AlertDialog>
@@ -616,8 +565,8 @@ export function StaffTable({
           <AlertDialogHeader>
             <AlertDialogTitle>Delete Staff Member?</AlertDialogTitle>
             <AlertDialogDescription>
-              This action cannot be undone. If the staff member has appointments or sales history,
-              please deactivate them instead.
+              This action cannot be undone. If this staff member has appointments or sales history,
+              deactivate the account instead.
             </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>
@@ -632,20 +581,5 @@ export function StaffTable({
         </AlertDialogContent>
       </AlertDialog>
     </div>
-  );
-}
-
-function RoleBadge({ label, color }: { label: string; color: string }) {
-  return (
-    <Badge
-      className="border"
-      style={{
-        backgroundColor: `${color}20`,
-        color: color,
-        borderColor: `${color}40`,
-      }}
-    >
-      {label}
-    </Badge>
   );
 }

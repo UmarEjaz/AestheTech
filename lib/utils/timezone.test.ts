@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { formatInTz, formatTimeRangeInTz, formatDateOnly } from "./timezone";
+import { formatInTz, formatTimeRangeInTz, formatDateOnly, formatClockTime } from "./timezone";
 
 // Asia/Karachi is UTC+5 year-round (no DST), which keeps these assertions unambiguous.
 const KHI = "Asia/Karachi";
@@ -49,6 +49,12 @@ describe("formatTimeRangeInTz", () => {
     expect(
       formatTimeRangeInTz("2026-08-07T04:20:00Z", "2026-08-07T04:40:00Z", KHI)
     ).toBe("9:20–9:40 AM");
+  });
+});
+
+describe("formatClockTime", () => {
+  it("shows a shift's wall-clock time with AM/PM, midnight and noon included", () => {
+    expect(["00:00", "09:05", "12:00", "17:30"].map(formatClockTime)).toEqual(["12:00 AM", "9:05 AM", "12:00 PM", "5:30 PM"]);
   });
 });
 

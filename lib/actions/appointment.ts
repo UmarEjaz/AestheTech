@@ -28,6 +28,12 @@ import { getSettings } from "./settings";
 import { ActionResult } from "@/lib/types";
 import { invalidateDashboardCache } from "@/lib/redis";
 import { getOrganizationSalonIds } from "./branch";
+import { bookableStaffAt, familiarStaffIds, pastStaffAfter } from "@/lib/bookable-staff";
+import { verifyStaffProviders } from "@/lib/staff-providers";
+import { computeSegments, hasSegmentConflict, isOverlapConstraintError } from "@/lib/appointment-segments";
+import { sameOrganizationAs } from "@/lib/org-scope";
+import { loadStaffHours, offHoursRefusal, staffHoursRefusal, worksDuring, type StaffHours } from "@/lib/staff-hours";
+import type { DaysOff } from "@/lib/types";
 
 // Include relations for appointment list
 const appointmentListInclude = Prisma.validator<Prisma.AppointmentInclude>()({
@@ -194,79 +200,6 @@ export async function getAppointment(id: string): Promise<ActionResult<Appointme
   }
 }
 
-// A service segment: one provider is busy for a specific slice of the appointment.
-type Segment = { staffId: string; startMs: number; endMs: number };
-
-// Compute per-service segments from ORDERED (staffId, duration) lines starting at startMs.
-// Service i occupies [start + Σd[0..i-1], + d[i]) — so each provider is only busy for the slice
-// they actually work, not the whole appointment.
-function computeSegments(startMs: number, lines: { staffId: string; duration: number }[]): Segment[] {
-  const segs: Segment[] = [];
-  let offsetMs = 0;
-  for (const line of lines) {
-    const s = startMs + offsetMs;
-    const e = s + line.duration * 60_000;
-    segs.push({ staffId: line.staffId, startMs: s, endMs: e });
-    offsetMs += line.duration * 60_000;
-  }
-  return segs;
-}
-
-// True if any provider in `segments` is already booked during their slice by another appointment.
-// Each provider is checked ONLY for the time they actually work, compared against the other
-// appointments' per-service segments — so multi-provider bookings never over-reserve, and no
-// secondary provider is missed (which single-provider checks used to allow).
-// `db` may be the base client or a transaction client — booking paths run this INSIDE a
-// serializable transaction (with the write) so the check and write can't interleave.
-async function hasSegmentConflict(
-  db: Prisma.TransactionClient,
-  salonId: string,
-  segments: Segment[],
-  excludeId?: string
-): Promise<boolean> {
-  if (segments.length === 0) return false;
-  const staffIds = Array.from(new Set(segments.map((s) => s.staffId)));
-  const windowStart = Math.min(...segments.map((s) => s.startMs));
-  const windowEnd = Math.max(...segments.map((s) => s.endMs));
-
-  const candidates = await db.appointment.findMany({
-    where: {
-      salonId,
-      id: excludeId ? { not: excludeId } : undefined,
-      status: { notIn: ["CANCELLED", "NO_SHOW"] },
-      services: { some: { staffId: { in: staffIds } } },
-      startTime: { lt: new Date(windowEnd) },
-      endTime: { gt: new Date(windowStart) },
-    },
-    select: {
-      startTime: true,
-      services: { orderBy: { order: "asc" }, select: { staffId: true, duration: true } },
-    },
-  });
-
-  for (const c of candidates) {
-    const otherSegs = computeSegments(c.startTime.getTime(), c.services);
-    for (const a of segments) {
-      for (const b of otherSegs) {
-        // Same provider AND overlapping time slice → real conflict.
-        if (a.staffId === b.staffId && a.startMs < b.endMs && a.endMs > b.startMs) {
-          return true;
-        }
-      }
-    }
-  }
-  return false;
-}
-
-// True when a write was rejected by the `no_provider_overlap` exclusion constraint — i.e. the DB
-// caught a double-booking (the storage-level backstop behind the hasSegmentConflict pre-check).
-function isOverlapConstraintError(error: unknown): boolean {
-  // Match the constraint name / SQLSTATE 23P01 (exclusion_violation) specifically. NOT the generic
-  // Prisma P2004 ("a constraint failed") — other CHECKs (e.g. payment_owner_required) share it and
-  // must not be mistaken for a scheduling conflict.
-  return error instanceof Error && /no_provider_overlap|23P01/i.test(error.message);
-}
-
 type ResolvedService = { id: string; duration: number; price: Prisma.Decimal; isActive: boolean };
 
 // Validate all services on an appointment and compute the total duration.
@@ -296,29 +229,6 @@ async function resolveServices(
   return { ok: true, totalDuration, serviceMap };
 }
 
-// Verify every staff id is assigned to the branch, active, and a service provider.
-async function verifyStaffProviders(
-  staffIds: string[],
-  salonId: string
-): Promise<{ ok: true } | { ok: false; error: string }> {
-  const valid = await prisma.userSalon.findMany({
-    where: {
-      userId: { in: staffIds },
-      salonId,
-      isActive: true,
-      user: { isActive: true, isServiceProvider: true },
-    },
-    select: { userId: true },
-  });
-  const validIds = new Set(valid.map((v) => v.userId));
-  for (const sid of staffIds) {
-    if (!validIds.has(sid)) {
-      return { ok: false, error: "Staff member not found, inactive, or not a service provider in this branch" };
-    }
-  }
-  return { ok: true };
-}
-
 // Create appointment
 export async function createAppointment(
   data: AppointmentFormData
@@ -334,7 +244,7 @@ export async function createAppointment(
   }
 
   const { clientId, services, startTime, notes } = validationResult.data;
-  // Primary provider = the first service's staff (denormalized onto the appointment).
+  // Primary provider = the first service's staff.
   const primaryStaff = services[0].staffId;
 
   try {
@@ -376,6 +286,9 @@ export async function createAppointment(
     if (!staffCheck.ok) {
       return { success: false, error: staffCheck.error };
     }
+    // Everyone must be working during their slice (their weekly hours here)
+    const offHours = await staffHoursRefusal(authResult.salonId, segments);
+    if (offHours) return { success: false, error: offHours };
 
     // Conflict check + write in ONE serializable transaction (with retry) so two concurrent
     // bookings can't both pass the check. The DB exclusion constraint is the final backstop; this
@@ -462,7 +375,7 @@ export async function updateAppointment(
   try {
     const existing = await prisma.appointment.findFirst({
       where: { id, salonId: authResult.salonId },
-      select: { status: true },
+      select: { status: true, startTime: true, pastStaffIds: true, services: { orderBy: { order: "asc" }, select: { staffId: true, duration: true } } },
     });
 
     if (!existing) {
@@ -502,10 +415,14 @@ export async function updateAppointment(
       services.map((s) => ({ staffId: s.staffId, duration: serviceMap.get(s.serviceId)!.duration }))
     );
     const distinctStaffIds = Array.from(new Set(services.map((s) => s.staffId)));
-    const staffCheck = await verifyStaffProviders(distinctStaffIds, authResult.salonId);
+    const staffCheck = await verifyStaffProviders(distinctStaffIds, authResult.salonId, familiarStaffIds(existing));
     if (!staffCheck.ok) {
       return { success: false, error: staffCheck.error };
     }
+    const pastStaffIds = pastStaffAfter(existing.pastStaffIds, existing.services.map((s) => s.staffId), distinctStaffIds);
+    // Working hours: only for a person or time that changed (an untouched slice stays as it was)
+    const offHours = await staffHoursRefusal(authResult.salonId, segments, computeSegments(existing.startTime.getTime(), existing.services));
+    if (offHours) return { success: false, error: offHours };
 
     // Conflict check + write in one serializable transaction (with retry) + DB constraint backstop.
     const outcome = await runSerializable(async (tx) => {
@@ -519,6 +436,7 @@ export async function updateAppointment(
           startTime,
           endTime,
           notes: notes || null,
+          ...(pastStaffIds && { pastStaffIds }),
           // Replace the whole service set
           services: {
             deleteMany: {},
@@ -731,7 +649,7 @@ export async function rescheduleAppointment(
     // appointment to an inactive, non-provider, or cross-branch user — verify before applying.
     const currentPrimary = primaryStaffId(existing.services);
     if (newStaffId && newStaffId !== currentPrimary) {
-      const staffCheck = await verifyStaffProviders([newStaffId], authResult.salonId);
+      const staffCheck = await verifyStaffProviders([newStaffId], authResult.salonId, familiarStaffIds(existing)); // same rule as editing: anyone on it or who had it may stay
       if (!staffCheck.ok) {
         return { success: false, error: staffCheck.error };
       }
@@ -751,6 +669,9 @@ export async function rescheduleAppointment(
       duration: s.duration,
     }));
     const rescheduleSegments = computeSegments(startTime.getTime(), rescheduleLines);
+    const pastStaffIds = pastStaffAfter(existing.pastStaffIds, existing.services.map((s) => s.staffId), rescheduleLines.map((l) => l.staffId));
+    const offHours = await staffHoursRefusal(authResult.salonId, rescheduleSegments, computeSegments(existing.startTime.getTime(), existing.services));
+    if (offHours) return { success: false, error: offHours };
 
     // Conflict check + write in one serializable transaction (with retry) + DB constraint backstop.
     // The time changed, so refresh every service row's busy window (and move the primary line to the
@@ -764,6 +685,7 @@ export async function rescheduleAppointment(
         data: {
           startTime,
           endTime,
+          ...(pastStaffIds && { pastStaffIds }),
           services: {
             update: existing.services.map((s, i) => ({
               where: { id: s.id },
@@ -944,6 +866,7 @@ async function buildBookingContext(
       dayStart: TZDate;
       dayEnd: TZDate;
       existingSegments: ReturnType<typeof computeSegments>;
+      hours: StaffHours;
     }
   | { ok: false; error: string }
 > {
@@ -952,7 +875,11 @@ async function buildBookingContext(
   // Reject an invalid staff id (another branch, inactive, or not a provider) BEFORE the availability
   // lookups — otherwise it matches no existing segment and every slot looks free. Owning this here
   // (rather than in each caller) keeps getAvailableSlots/validateCustomTime in parity automatically.
-  const staffCheck = await verifyStaffProviders(allStaffIds, salonId);
+  // When changing a booking, whoever is on it or had it may stay or go back (see verifyStaffProviders)
+  const editing = excludeAppointmentId
+    ? await prisma.appointment.findFirst({ where: { id: excludeAppointmentId, salonId }, select: { pastStaffIds: true, services: { select: { staffId: true } } } })
+    : null;
+  const staffCheck = await verifyStaffProviders(allStaffIds, salonId, editing ? familiarStaffIds(editing) : []);
   if (!staffCheck.ok) {
     return { ok: false, error: staffCheck.error };
   }
@@ -962,9 +889,10 @@ async function buildBookingContext(
   // resolveServices owns the "found + active" rule (used by createAppointment too), so availability
   // and booking stay in lockstep — no second copy of the rule to drift. Settings don't depend on it,
   // so both run concurrently (this runs on every debounced keystroke — avoid serial round trips).
-  const [serviceResolution, settingsResult] = await Promise.all([
+  const [serviceResolution, settingsResult, hours] = await Promise.all([
     getOrganizationSalonIds(salonId).then((orgSalonIds) => resolveServices(assignments, orgSalonIds)),
     getSettings(),
+    loadStaffHours(salonId, allStaffIds),
   ]);
   if (!serviceResolution.ok) {
     return { ok: false, error: serviceResolution.error };
@@ -1017,7 +945,7 @@ async function buildBookingContext(
   // Existing appointments that day involving any of our providers, precomputed as provider segments.
   const existingAppointments = await prisma.appointment.findMany({
     where: {
-      salonId,
+      salon: sameOrganizationAs(salonId), // busy at any branch is busy
       services: { some: { staffId: { in: allStaffIds } } },
       startTime: { lt: new Date(dayEnd.getTime()) },
       endTime: { gt: new Date(dayStart.getTime()) },
@@ -1033,7 +961,7 @@ async function buildBookingContext(
     computeSegments(apt.startTime.getTime(), apt.services)
   );
 
-  return { ok: true, lines, totalDuration, tz, slotInterval, dayStart, dayEnd, existingSegments };
+  return { ok: true, lines, totalDuration, tz, slotInterval, dayStart, dayEnd, existingSegments, hours };
 }
 
 export async function getAvailableSlots(params: {
@@ -1058,7 +986,7 @@ export async function getAvailableSlots(params: {
     if (!ctx.ok) {
       return { success: false, error: ctx.error };
     }
-    const { lines, totalDuration, tz, slotInterval, dayStart, dayEnd, existingSegments } = ctx;
+    const { lines, totalDuration, tz, slotInterval, dayStart, dayEnd, existingSegments, hours } = ctx;
     const dayEndMs = dayEnd.getTime();
 
     // Calculate available slots
@@ -1079,7 +1007,8 @@ export async function getAvailableSlots(params: {
             (b) => a.staffId === b.staffId && a.startMs < b.endMs && a.endMs > b.startMs
           )
         );
-        if (!conflict) {
+        // ...and working then (their weekly hours here)
+        if (!conflict && slotSegs.every((seg) => worksDuring(hours, seg, tz))) {
           slots.push({ startTime: new Date(slotStartMs), endTime: new Date(slotEndMs) });
         }
       }
@@ -1105,7 +1034,9 @@ export async function validateCustomTime(params: {
 }): Promise<
   ActionResult<{
     ok: boolean;
-    reason?: "past" | "outside-hours" | "conflict";
+    reason?: "past" | "outside-hours" | "staff-hours" | "conflict";
+    /** For "staff-hours": who isn't working then, and their hours that day. */
+    message?: string;
     openLabel?: string;
     closeLabel?: string;
     // Next bookable slot at/after the requested time (so the form can offer a one-tap fix). The
@@ -1134,7 +1065,7 @@ export async function validateCustomTime(params: {
     if (!ctx.ok) {
       return { success: false, error: ctx.error };
     }
-    const { lines, totalDuration, tz, slotInterval, dayStart, dayEnd, existingSegments } = ctx;
+    const { lines, totalDuration, tz, slotInterval, dayStart, dayEnd, existingSegments, hours } = ctx;
     const startMs = startTime.getTime();
     const totalMs = totalDuration * 60_000;
     const endMs = startMs + totalMs;
@@ -1152,8 +1083,9 @@ export async function validateCustomTime(params: {
 
     const clashesWith = (atMs: number, segs: typeof existingSegments): boolean => {
       const cand = computeSegments(atMs, lines);
+      // Someone not working then counts as unavailable too, so suggestions only offer workable times
       return cand.some((a) =>
-        segs.some((b) => a.staffId === b.staffId && a.startMs < b.endMs && a.endMs > b.startMs)
+        !worksDuring(hours, a, tz) || segs.some((b) => a.staffId === b.staffId && a.startMs < b.endMs && a.endMs > b.startMs)
       );
     };
     const hasClash = (atMs: number): boolean => clashesWith(atMs, existingSegments);
@@ -1198,7 +1130,7 @@ export async function validateCustomTime(params: {
       const rangeEnd = dayWindow(SUGGESTION_HORIZON_DAYS).closeMs;
       const appts = await prisma.appointment.findMany({
         where: {
-          salonId: authResult.salonId,
+          salon: sameOrganizationAs(authResult.salonId),
           services: { some: { staffId: { in: allStaffIds } } },
           startTime: { lt: new Date(rangeEnd) },
           endTime: { gt: new Date(rangeStart) },
@@ -1228,7 +1160,7 @@ export async function validateCustomTime(params: {
     };
 
     const requestedDayISO = format(dayStart, "yyyy-MM-dd");
-    const suggest = (ms: number | null) => {
+    const suggest = (ms: number | null): { suggestionHHMM?: string; suggestionLabel?: string; suggestionDateISO?: string } => {
       if (ms === null) return {};
       const d = new TZDate(ms, tz);
       const mm = String(d.getMinutes()).padStart(2, "0");
@@ -1262,7 +1194,13 @@ export async function validateCustomTime(params: {
       };
     }
 
-    // 3) No provider may already be booked during the slice they'd work.
+    // 3) Everyone must be working during their slice (weekly hours here).
+    const offHours = await offHoursRefusal(hours, computeSegments(startMs, lines), tz);
+    if (offHours) {
+      return { success: true, data: { ok: false, reason: "staff-hours", message: offHours, ...suggest(await findNextFree(startMs)) } };
+    }
+
+    // 4) No provider may already be booked during the slice they'd work.
     if (hasClash(startMs)) {
       return { success: true, data: { ok: false, reason: "conflict", ...suggest(await findNextFree(startMs)) } };
     }
@@ -1279,6 +1217,7 @@ export async function getStaffForAppointments(): Promise<ActionResult<{
   id: string;
   firstName: string;
   lastName: string;
+  daysOff: DaysOff[]; // their recent and coming time off in this organization, so the calendar can mark those days
 }[]>> {
   const authResult = await checkAuth("appointments:view");
   if (!authResult) {
@@ -1290,19 +1229,16 @@ export async function getStaffForAppointments(): Promise<ActionResult<{
     // user's last-used branch) so it can't be used to determine who works at this branch.
     // Restricts to service providers — function is "for appointments" so non-providers
     // should never be returned.
+    const orgIds = await getOrganizationSalonIds(authResult.salonId);
     const staffRows = await prisma.userSalon.findMany({
-      where: {
-        salonId: authResult.salonId,
-        isActive: true,
-        user: { isActive: true, isServiceProvider: true },
-      },
+      where: bookableStaffAt(authResult.salonId),
       select: {
-        user: { select: { id: true, firstName: true, lastName: true } },
+        user: { select: { id: true, firstName: true, lastName: true, timeOff: { where: { salonId: { in: orgIds }, endDate: { gte: new Date(Date.now() - 2 * 86_400_000) } }, select: { startDate: true, endDate: true, reason: true, createdBy: { select: { firstName: true, lastName: true } } } } } },
       },
       distinct: ["userId"],
       orderBy: { user: { firstName: "asc" } },
     });
-    const staff = staffRows.map((row) => row.user);
+    const staff = staffRows.map(({ user: { timeOff, ...u } }) => ({ ...u, daysOff: timeOff.map((t) => ({ from: t.startDate.toISOString().slice(0, 10), to: t.endDate.toISOString().slice(0, 10), reason: t.reason, addedBy: t.createdBy && `${t.createdBy.firstName} ${t.createdBy.lastName}` })) }));
 
     return { success: true, data: staff };
   } catch (error) {

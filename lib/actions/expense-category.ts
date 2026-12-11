@@ -178,6 +178,7 @@ export async function createExpenseCategory(
       entityId: category.id,
       userId: authResult.userId,
       userRole: authResult.role,
+      salonId: orgRootId,
       details: { name },
     });
 
@@ -250,6 +251,7 @@ export async function updateExpenseCategory(
       entityId: id,
       userId: authResult.userId,
       userRole: authResult.role,
+      salonId: orgRootId,
       details: { name, previousName: existing.name },
     });
 
@@ -308,6 +310,7 @@ export async function toggleExpenseCategory(
       entityId: id,
       userId: authResult.userId,
       userRole: authResult.role,
+      salonId: orgRootId,
       details: { name: existing.name },
     });
 
@@ -396,6 +399,7 @@ export async function deleteExpenseCategory(
       entityId: id,
       userId: authResult.userId,
       userRole: authResult.role,
+      salonId: orgRootId,
       details: { hardDeleted, snapshot },
     });
 

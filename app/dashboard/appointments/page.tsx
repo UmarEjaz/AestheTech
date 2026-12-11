@@ -1,3 +1,4 @@
+import type { ReactElement } from "react";
 import { auth } from "@/lib/auth";
 import { getEffectiveActor } from "@/lib/effective-actor";
 import { redirect } from "next/navigation";
@@ -9,10 +10,11 @@ import { getAppointmentsForCalendar, getStaffForAppointments } from "@/lib/actio
 import { getSettings } from "@/lib/actions/settings";
 import { getWeekRange } from "@/lib/utils/timezone";
 import { hasPermission } from "@/lib/permissions";
+import { bookingsSwitchableAt } from "@/lib/branch-authority";
 import { redirectAccessDenied } from "@/lib/redirect-access-denied";
 import { requireModule } from "@/lib/require-module";
 
-export default async function AppointmentsPage() {
+export default async function AppointmentsPage(): Promise<ReactElement> {
   const session = await auth();
 
   if (!session) {
@@ -39,6 +41,8 @@ export default async function AppointmentsPage() {
   if (!canView) {
     redirectAccessDenied(["appointments:view"]);
   }
+  // Only once they may see the calendar: whose closed lane may show how to reopen it
+  const staffYouManage = salonId ? await bookingsSwitchableAt(actor, salonId) : [];
 
   // Get settings first to determine timezone, then compute week range
   const settingsResult = await getSettings();
@@ -106,6 +110,7 @@ export default async function AppointmentsPage() {
             canUpdate={canUpdate}
             canCancel={canCancel}
             canDelete={canDelete}
+            staffYouManage={staffYouManage}
             staff={staff}
             businessHoursStart={settings.businessHoursStart}
             businessHoursEnd={settings.businessHoursEnd}

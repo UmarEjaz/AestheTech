@@ -266,12 +266,12 @@ export async function previewPayrollRun(
   try {
     // Get all active staff at this branch
     const activeStaff = await prisma.userSalon.findMany({
-      where: { salonId: authResult.salonId, isActive: true },
+      where: { salonId: authResult.salonId, isActive: true, user: { isActive: true, isSuperAdmin: false } },
       include: { user: { select: { id: true, firstName: true, lastName: true } } },
     });
 
     if (activeStaff.length === 0) {
-      return { success: false, error: "No active staff members found at this branch" };
+      return { success: false, error: "No active staff members found" };
     }
 
     const staffIds = activeStaff.map((s) => s.userId);
@@ -361,17 +361,17 @@ export async function createPayrollRun(
       });
 
       if (existing) {
-        throw new Error("A payroll run already exists for this period at this branch");
+        throw new Error("A payroll run already exists for this period");
       }
 
       // Get all active staff at this branch
       const activeStaff = await tx.userSalon.findMany({
-        where: { salonId: authResult.salonId, isActive: true },
+        where: { salonId: authResult.salonId, isActive: true, user: { isActive: true, isSuperAdmin: false } },
         select: { userId: true },
       });
 
       if (activeStaff.length === 0) {
-        throw new Error("No active staff members found at this branch");
+        throw new Error("No active staff members found");
       }
 
       // Find most recent salary config for each staff in a single query
@@ -888,10 +888,10 @@ export async function getPayrollSummary(
         },
         select: { totalNetPay: true },
       }),
-      // Active staff count
-      prisma.userSalon.count({
-        where: { salonId: { in: salonIds }, isActive: true },
-      }),
+      // Active staff: each person once, even if they work at more than one of these branches
+      prisma.userSalon
+        .findMany({ where: { salonId: { in: salonIds }, isActive: true, user: { isActive: true, isSuperAdmin: false } }, distinct: ["userId"], select: { userId: true } })
+        .then((people) => people.length),
       // Pending (draft + finalized) runs
       prisma.payrollRun.count({
         where: {

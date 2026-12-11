@@ -77,3 +77,16 @@ export function getMonthRange(tz: string): { start: Date; end: Date } {
   const end = endOfMonth(now);
   return { start: new Date(start.toISOString()), end: new Date(end.toISOString()) };
 }
+
+/** The moment a salon-calendar day ("yyyy-MM-dd"), or the day `plusDays` after it, starts in the salon's timezone. */
+export function dayStartInTz(day: string, tz: string, plusDays = 0): Date {
+  const [y, m, d] = day.split("-").map(Number);
+  return new Date(new TZDate(y, m - 1, d + plusDays, tz).getTime());
+}
+
+/** A wall-clock "HH:mm" (a shift's start or end) as "9:00 AM": the same in every timezone, so none is applied. */
+export function formatClockTime(hhmm: string): string {
+  const [h, m] = hhmm.split(":").map(Number);
+  const hour12 = h % 12 === 0 ? 12 : h % 12;
+  return `${hour12}:${String(m).padStart(2, "0")} ${h >= 12 ? "PM" : "AM"}`;
+}
