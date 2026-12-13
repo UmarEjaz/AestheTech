@@ -24,6 +24,16 @@ import { ActionResult } from "@/lib/types";
 import { logAudit } from "./audit";
 import { isModuleEnabled } from "./modules";
 
+/**
+ * An account-wide change (password, active or not, deletion) is the organization's: logged at its main salon, by
+ * whoever made it. Made from another branch, the entry says which (`doneFrom`); with none, it was made at the main
+ * salon (a salon without branches only has that one).
+ */
+async function accountAudit(a: { userId: string; role: string; salonId: string }, details: Record<string, string | null>): Promise<{ userId: string; userRole: string; salonId: string; details: Record<string, string | null> }> {
+  const at = await prisma.salon.findUnique({ where: { id: a.salonId }, select: { name: true, parentSalonId: true } });
+  return { ...auditActor(a), salonId: at?.parentSalonId ?? a.salonId, details: at?.parentSalonId ? { ...details, doneFrom: at.name } : details };
+}
+
 const KEEP_HISTORY = "This user has appointments, sales or other records. Please deactivate the account instead of deleting.";
 
 /**
@@ -422,7 +432,7 @@ export async function updateUser(data: UserUpdateData): Promise<ActionResult<{ i
   }
 
   // Check if email is being changed and if it's already taken
-  if (updateData.email !== existingUser.email) {
+  if (updateData.email !== undefined && updateData.email !== existingUser.email) {
     const emailExists = await prisma.user.findUnique({
       where: { email: updateData.email },
     });
@@ -432,7 +442,7 @@ export async function updateUser(data: UserUpdateData): Promise<ActionResult<{ i
   }
 
   // A phone number belongs to one person in the organization: checked inside the save, one at a time
-  const phoneChanges = (updateData.phone || null) !== existingUser.phone;
+  const phoneChanges = updateData.phone !== undefined && (updateData.phone || null) !== existingUser.phone;
   const { getOrgRootSalonId, getOrganizationSalonIds } = await import("./branch");
   const [orgRootId, orgSalonIds] = phoneChanges ? await Promise.all([getOrgRootSalonId(authResult.salonId), getOrganizationSalonIds(authResult.salonId)]) : ["", []];
 
@@ -446,10 +456,11 @@ export async function updateUser(data: UserUpdateData): Promise<ActionResult<{ i
     await tx.user.update({
       where: { id }, // membership checked above (User.salonId goes stale for branch members)
       data: {
-        firstName: updateData.firstName,
-        lastName: updateData.lastName,
-        email: updateData.email,
-        phone: updateData.phone || null,
+        // Only what was sent: a detail left out keeps whatever it is now, even if changed a moment ago
+        ...(updateData.firstName !== undefined && { firstName: updateData.firstName }),
+        ...(updateData.lastName !== undefined && { lastName: updateData.lastName }),
+        ...(updateData.email !== undefined && { email: updateData.email }),
+        ...(updateData.phone !== undefined && { phone: updateData.phone || null }),
         ...(updateData.isActive !== undefined && { isActive: updateData.isActive }),
       },
     });
@@ -467,10 +478,10 @@ export async function updateUser(data: UserUpdateData): Promise<ActionResult<{ i
   if (samePhone) return { success: false, error: phoneTaken(samePhone) };
 
   const changes: Record<string, { from: string; to: string }> = {};
-  if (updateData.email !== existingUser.email) changes.email = { from: existingUser.email, to: updateData.email };
+  if (updateData.email !== undefined && updateData.email !== existingUser.email) changes.email = { from: existingUser.email, to: updateData.email };
   if (newRoleDefId && newRoleDefId !== existingRoleDefId) changes.roleDefinitionId = { from: existingRoleDefId, to: newRoleDefId };
-  if (updateData.firstName !== existingUser.firstName) changes.firstName = { from: existingUser.firstName, to: updateData.firstName };
-  if (updateData.lastName !== existingUser.lastName) changes.lastName = { from: existingUser.lastName, to: updateData.lastName };
+  if (updateData.firstName !== undefined && updateData.firstName !== existingUser.firstName) changes.firstName = { from: existingUser.firstName, to: updateData.firstName };
+  if (updateData.lastName !== undefined && updateData.lastName !== existingUser.lastName) changes.lastName = { from: existingUser.lastName, to: updateData.lastName };
 
   await logAudit({
     action: "USER_UPDATED",
@@ -533,8 +544,7 @@ export async function changePassword(data: PasswordChangeData): Promise<ActionRe
     action: "PASSWORD_CHANGED",
     entityType: "User",
     entityId: userId,
-    ...auditActor(authResult),
-    details: { targetUser: existingUser.email },
+    ...(await accountAudit(authResult, { targetUser: existingUser.email })),
   });
 
   return { success: true, data: undefined };
@@ -581,25 +591,38 @@ export async function toggleUserActive(id: string, want?: boolean): Promise<Acti
   const refusal = await accountChangeRefusal(authResult, existingUser);
   if (refusal) return { success: false, error: refusal };
 
-  // Set the state asked for (`want`), so a page loaded earlier can't flip it back; else toggle. Global, not per-salon
-  if (want !== undefined && existingUser.isActive === want) return { success: true, data: { isActive: want } };
-  const updatedUser = await prisma.user.update({
-    where: { id },
-    data: { isActive: want ?? !existingUser.isActive },
-  });
+  // Set the state asked for (`want`), so a page loaded earlier can't flip it back; else toggle. Global, not per-salon.
+  // Written only if it isn't so already, decided by the write itself: a change made meanwhile is neither undone by
+  // a toggle nor reported as this one (nothing changed, so nothing is logged)
+  const next = want ?? !existingUser.isActive;
+  const { count } = await prisma.user.updateMany({ where: { id, isActive: !next }, data: { isActive: next } });
+  if (count === 0) return { success: true, data: { isActive: next } };
 
   await logAudit({
-    action: updatedUser.isActive ? "USER_ACTIVATED" : "USER_DEACTIVATED",
+    action: next ? "USER_ACTIVATED" : "USER_DEACTIVATED",
     entityType: "User",
     entityId: id,
-    ...auditActor(authResult),
-    details: { targetUser: existingUser.email, targetRoleDefId },
+    ...(await accountAudit(authResult, { targetUser: existingUser.email, targetRoleDefId })),
   });
 
   revalidatePath("/dashboard/staff");
   revalidatePath(`/dashboard/staff/${id}`);
 
-  return { success: true, data: { isActive: updatedUser.isActive } };
+  return { success: true, data: { isActive: next } };
+}
+
+// Anything else sent (a role, an active flag) is dropped, not saved
+const staffDetailsSchema = userUpdateSchema.pick({ id: true, firstName: true, lastName: true, email: true, phone: true });
+
+/**
+ * Saves only the details given (the profile's name editor sends the name, its contact card the email and phone),
+ * so two edits saved at once each keep the other's change. Only these four: role, bookings and active status have
+ * their own actions. Everything is checked as in updateUser.
+ */
+export async function updateStaffDetails(changes: { id: string; firstName?: string; lastName?: string; email?: string; phone?: string }): Promise<ActionResult<{ id: string }>> {
+  const parsed = staffDetailsSchema.safeParse(changes);
+  if (!parsed.success) return { success: false, error: parsed.error.issues[0].message };
+  return updateUser(parsed.data);
 }
 
 export async function deleteUser(id: string): Promise<ActionResult> {
@@ -654,7 +677,9 @@ export async function deleteUser(id: string): Promise<ActionResult> {
   if (refusal) return { success: false, error: refusal };
 
   // Check for existing data - recommend deactivation instead
-  if (existingUser._count.appointmentServices > 0 || existingUser._count.sales > 0 || existingUser._count.recurringSeries > 0) return { success: false, error: KEEP_HISTORY };
+  // A booking handed to someone else still remembers them (to give it back), so that counts as history too
+  const handedOn = await prisma.appointment.count({ where: { pastStaffIds: { has: id } } });
+  if (existingUser._count.appointmentServices > 0 || existingUser._count.sales > 0 || existingUser._count.recurringSeries > 0 || handedOn > 0) return { success: false, error: KEEP_HISTORY };
 
   // Delete the user (global; membership + hierarchy verified above)
   try {
@@ -669,8 +694,7 @@ export async function deleteUser(id: string): Promise<ActionResult> {
     action: "USER_DELETED",
     entityType: "User",
     entityId: id,
-    ...auditActor(authResult),
-    details: { email: existingUser.email, roleDefinitionId: targetRoleDefId, firstName: existingUser.firstName, lastName: existingUser.lastName },
+    ...(await accountAudit(authResult, { email: existingUser.email, roleDefinitionId: targetRoleDefId, firstName: existingUser.firstName, lastName: existingUser.lastName })),
   });
 
   revalidatePath("/dashboard/staff");

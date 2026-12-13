@@ -5,6 +5,8 @@ import { prisma } from "@/lib/prisma";
 import { checkAuth } from "@/lib/auth-helpers";
 import { userSearchSchema, type UserSearchParams } from "@/lib/validations/user";
 import { ActionResult } from "@/lib/types";
+import { branchAuthorities, loadOrg } from "@/lib/branch-authority";
+import { SYSTEM_ROLES } from "@/lib/roles";
 
 export type UserListItem = {
   id: string;
@@ -18,6 +20,8 @@ export type UserListItem = {
   isActive: boolean;
   createdAt: Date;
   updatedAt: Date;
+  /** You're the organization's owner and they aren't a co-owner: you may change them whatever their role here. */
+  orgOwnerOver: boolean;
   _count: {
     appointments: number;
     sales: number;
@@ -97,6 +101,17 @@ export async function getUsers(params: UserSearchParams = {}): Promise<ActionRes
         : [];
     const apptCountByStaff = new Map(apptCountRows.map((r) => [r.staffId, Number(r.count)]));
 
+    // The organization's owner may change anyone but a co-owner (an Owner of the main salon), whatever their
+    // role here: the same rule the server applies, so the list offers what will work
+    const org = userIds.length > 0 ? await loadOrg(here) : null;
+    const youOwnOrg = org ? (await branchAuthorities(authResult, org.rootId, [here])).get(here)?.orgOwner === true : false;
+    const coOwners = youOwnOrg && org
+      ? new Set((await prisma.userSalon.findMany({
+          where: { userId: { in: userIds }, salonId: org.rootId, isActive: true, roleDefinition: { isSystem: true, slug: SYSTEM_ROLES.OWNER } },
+          select: { userId: true },
+        })).map((m) => m.userId))
+      : new Set<string>();
+
     const mapped: UserListItem[] = users.map((u) => {
       const main = u.userSalons[0];
       return {
@@ -111,6 +126,7 @@ export async function getUsers(params: UserSearchParams = {}): Promise<ActionRes
         isActive: u.isActive,
         createdAt: u.createdAt,
         updatedAt: u.updatedAt,
+        orgOwnerOver: youOwnOrg && !coOwners.has(u.id),
         _count: { appointments: apptCountByStaff.get(u.id) ?? 0, sales: u._count.sales },
       };
     });

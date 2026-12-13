@@ -8,6 +8,7 @@ const mockServiceFindMany = vi.fn();
 const mockAppointmentFindMany = vi.fn();
 const mockUserSalonFindMany = vi.fn();
 const mockScheduleFindMany = vi.fn();
+const mockTimeOffFindMany = vi.fn(async (..._a: unknown[]): Promise<unknown[]> => []);
 
 vi.mock("server-only", () => ({}));
 vi.mock("@/lib/auth-helpers", () => ({ checkAuth: (...a: unknown[]) => mockCheckAuth(...a) }));
@@ -22,15 +23,16 @@ vi.mock("@/lib/payment-guards", () => ({ assertPaymentOwner: vi.fn() }));
 vi.mock("@/lib/prisma", () => ({
   prisma: {
     service: { findMany: (...a: unknown[]) => mockServiceFindMany(...a) },
-    appointment: { findMany: (...a: unknown[]) => mockAppointmentFindMany(...a), findFirst: vi.fn(async () => ({ pastStaffIds: [], services: [{ staffId: "stf_1" }] })) },
+    appointment: { findMany: (...a: unknown[]) => mockAppointmentFindMany(...a), findFirst: vi.fn(async () => ({ startTime: new Date(0), pastStaffIds: [], services: [{ staffId: "stf_1", duration: 30 }] })) },
     userSalon: { findMany: (...a: unknown[]) => mockUserSalonFindMany(...a) },
     schedule: { findMany: (...a: unknown[]) => mockScheduleFindMany(...a) },
-    timeOff: { findMany: vi.fn(async () => []) },
+    timeOff: { findMany: (...a: unknown[]) => mockTimeOffFindMany(...a) },
     user: { findUnique: vi.fn(async () => ({ firstName: "Emma", lastName: "Wilson" })) },
   },
 }));
 
-import { getAvailableSlots, validateCustomTime } from "./appointment";
+import { prisma } from "@/lib/prisma";
+import { getAppointmentsForCalendar, getAvailableSlots, validateCustomTime } from "./appointment";
 
 // Karachi is UTC+5 with no DST — 09:00 local = 04:00 UTC.
 const TZ = "Asia/Karachi";
@@ -285,6 +287,17 @@ describe("staff working hours", () => {
     expect(res.data.suggestionHHMM).toBe("09:00"); // the next morning
   });
 
+  it("lets an edit keep the time a booking already has, outside their hours, as saving it does", async () => {
+    mockScheduleFindMany.mockResolvedValue(mornings());
+    vi.mocked(prisma.appointment.findFirst).mockResolvedValueOnce({ startTime: at(14), pastStaffIds: [], services: [{ staffId: "stf_1", duration: 30 }] } as never);
+    const kept = await validateCustomTime({ assignments: oneService, startTime: at(14), excludeAppointmentId: "apt_self" });
+    expect(kept.success && kept.data.ok).toBe(true);
+    // Moved to another time outside their hours: checked again
+    vi.mocked(prisma.appointment.findFirst).mockResolvedValueOnce({ startTime: at(14), pastStaffIds: [], services: [{ staffId: "stf_1", duration: 30 }] } as never);
+    const moved = await validateCustomTime({ assignments: oneService, startTime: at(15), excludeAppointmentId: "apt_self" });
+    expect(moved.success && moved.data.ok).toBe(false);
+  });
+
   it("only offers slots inside their hours", async () => {
     mockScheduleFindMany.mockResolvedValue(mornings());
     const res = await getAvailableSlots({ assignments: oneService, date: at(10) });
@@ -294,3 +307,15 @@ describe("staff working hours", () => {
   });
 });
 
+describe("getAppointmentsForCalendar", () => {
+  it("gives each provider their time off in view (from any branch), for the lanes of people who no longer take bookings", async () => {
+    mockAppointmentFindMany.mockResolvedValue([{ id: "a1", payments: [], services: [{ id: "as1", price: 10, duration: 30, staff: { id: "zoe", firstName: "Zoe", lastName: "Ng" } }] }]);
+    mockTimeOffFindMany.mockResolvedValueOnce([{ staffId: "zoe", startDate: new Date("2026-12-15T00:00:00Z"), endDate: new Date("2026-12-16T00:00:00Z"), reason: "Holiday", createdBy: { firstName: "Sara", lastName: "Khan" } }]);
+    const res = await getAppointmentsForCalendar({ startDate: new Date("2026-12-14T00:00:00Z"), endDate: new Date("2026-12-21T00:00:00Z") });
+    if (!res.success) throw new Error(res.error);
+    expect(res.data[0].services[0].staff.daysOff).toEqual([{ from: "2026-12-15", to: "2026-12-16", reason: "Holiday", addedBy: "Sara Khan" }]);
+    const where = (mockTimeOffFindMany.mock.calls[0][0] as { where: { staffId: unknown; salon: { OR: unknown[] } } }).where;
+    expect(where.staffId).toEqual({ in: ["zoe"] });
+    expect(where.salon.OR).toEqual(expect.arrayContaining([{ id: "salon_1" }]));
+  });
+});

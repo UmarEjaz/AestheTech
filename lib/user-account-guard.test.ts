@@ -1,18 +1,19 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
 
-const { memberships, roleDefs, salonFind, userFind } = vi.hoisted(() => ({
+const { memberships, membershipFind, roleDefs, salonFind, userFind } = vi.hoisted(() => ({
   memberships: vi.fn(),
+  membershipFind: vi.fn(),
   roleDefs: vi.fn(),
   salonFind: vi.fn(),
   userFind: vi.fn(),
 }));
 vi.mock("server-only", () => ({}));
 vi.mock("@/lib/prisma", () => ({
-  prisma: { userSalon: { findMany: memberships }, roleDefinition: { findMany: roleDefs }, salon: { findUnique: salonFind }, user: { findUnique: userFind } },
+  prisma: { userSalon: { findMany: memberships, findFirst: membershipFind }, roleDefinition: { findMany: roleDefs }, salon: { findUnique: salonFind }, user: { findUnique: userFind } },
 }));
 vi.mock("@/lib/redis", () => ({ cacheGet: vi.fn(async () => null), cacheSet: vi.fn() }));
 
-import { accountChangeRefusal, isOrgOwnerOver } from "./user-account-guard";
+import { accountChangeRefusal, changesSharedDetails, isOrgOwnerOver, mayManagePersonHere } from "./user-account-guard";
 
 // Bob is the actor, Alice the person whose account he wants to change. "main" is the organization's main
 // salon; "north" and "south" are its branches. Higher level = more senior.
@@ -189,5 +190,36 @@ describe("isOrgOwnerOver", () => {
   it("is false for an unknown salon", async () => {
     expect(await isOrgOwnerOver("bob", "alice", "nowhere")).toBe(false);
     expect(memberships).not.toHaveBeenCalled();
+  });
+});
+
+describe("changesSharedDetails", () => {
+  const now = { firstName: "Sara", lastName: "Khan", email: "sara@example.com", phone: "+1 555 0100", isActive: true };
+  it("counts only the details sent: one left out isn't being changed", () => {
+    expect(changesSharedDetails(now, { firstName: "Sara" })).toBe(false);
+    expect(changesSharedDetails(now, { phone: "+1 555 0100" })).toBe(false);
+    expect(changesSharedDetails(now, { phone: "" })).toBe(true); // cleared
+    expect(changesSharedDetails(now, { lastName: "Ali" })).toBe(true);
+  });
+});
+
+describe("mayManagePersonHere", () => {
+  const bobOwner = { ...bob, roleId: "owner" };
+  beforeEach((): void => {
+    salonFind.mockImplementation(async ({ where }: { where: { id: string } }) => (SALONS[where.id] ? { id: where.id, ...SALONS[where.id] } : null));
+    userFind.mockResolvedValue({ isSuperAdmin: false });
+    memberships.mockResolvedValue([]);
+  });
+
+  it("never someone else's co-owner, even with a lower role at this branch: decided before roles are compared", async () => {
+    membershipFind.mockResolvedValue({ id: "alice@main" }); // Alice is an Owner of the main salon
+    expect(await mayManagePersonHere(bobOwner, "alice", "staff")).toBe(false);
+    expect(membershipFind).toHaveBeenCalledWith(expect.objectContaining({ where: expect.objectContaining({ userId: "alice", salonId: "main" }) }));
+  });
+
+  it("otherwise a higher role here will do", async () => {
+    membershipFind.mockResolvedValue(null);
+    expect(await mayManagePersonHere(bobOwner, "alice", "staff")).toBe(true);
+    expect(await mayManagePersonHere({ ...bob, roleId: "staff" }, "alice", "admin")).toBe(false);
   });
 });

@@ -12,6 +12,7 @@ const { db, mockCheckAuth, mockHasPermission, mockLogAudit } = vi.hoisted(() => 
     timeOff: { findMany: vi.fn(async () => []) },
     settings: { findFirst: vi.fn() },
     user: { findUnique: vi.fn() },
+    $queryRaw: vi.fn(async () => [{ userId: "held" }]), // the person picked still works here (one row per person)
   },
 }));
 vi.mock("server-only", () => ({}));
@@ -87,15 +88,33 @@ describe("getUpcomingBookings", () => {
     // Zoe has a booking 10:15–10:45 (overlaps Sara's 10:00–10:30 Haircut); Liam is only busy at 10:30 (in this one)
     db.appointment.findMany
       .mockResolvedValueOnce([row("a1")])
-      .mockResolvedValueOnce([{ startTime: new Date("2027-01-05T10:15:00Z"), services: [{ staffId: "zoe", duration: 30 }] }]);
+      .mockResolvedValueOnce([
+        { id: "a1", startTime: AT, services: [{ staffId: "sara", duration: 30 }, { staffId: "liam", duration: 30 }] }, // itself
+        { id: "z1", startTime: new Date("2027-01-05T10:15:00Z"), services: [{ staffId: "zoe", duration: 30 }] },
+      ]);
     const result = await getUpcomingBookings({ userId: "sara", salonId: "main", after: null });
     expect(result.success && result.data.reassignTo).toEqual([{ id: "liam", name: "Liam Smith" }, { id: "zoe", name: "Zoe Smith" }]);
     expect(result.success && result.data.items[0].busyIds).toEqual(["zoe"]);
-    // Others: the page's own bookings excluded, and only ones overlapping Sara's slice are read
+    // Only ones overlapping Sara's slice are read; the page's other bookings aren't left out of the query
     const others = db.appointment.findMany.mock.calls[1][0].where;
-    expect(others.id).toEqual({ notIn: ["a1"] });
+    expect(others.id).toBeUndefined();
     expect(others.OR).toEqual([{ startTime: { lt: new Date("2027-01-05T10:30:00Z") }, endTime: { gt: AT } }]);
     expect(db.userSalon.findMany.mock.calls[0][0].where.userId).toEqual({ not: "sara" });
+  });
+
+  it("counts another booking on the same page: Liam, busy on one of Sara's bookings, is busy for her next one at that time", async () => {
+    mockHasPermission.mockResolvedValue(true);
+    const HALF_PAST = new Date(AT.getTime() + 1_800_000);
+    // a1: Sara 10:00–10:30, then Liam 10:30–11:00. a2: Sara alone 10:30–11:00
+    const a2 = { ...(row("a2") as object), startTime: HALF_PAST, services: [{ staffId: "sara", duration: 30, active: true, service: { name: "Nails" } }] };
+    db.appointment.findMany
+      .mockResolvedValueOnce([row("a1"), a2])
+      .mockResolvedValueOnce([
+        { id: "a1", startTime: AT, services: [{ staffId: "sara", duration: 30 }, { staffId: "liam", duration: 30 }] },
+        { id: "a2", startTime: HALF_PAST, services: [{ staffId: "sara", duration: 30 }] },
+      ]);
+    const result = await getUpcomingBookings({ userId: "sara", salonId: "main", after: null });
+    expect(result.success && result.data.items.map((i) => i.busyIds)).toEqual([[], ["liam"]]);
   });
 
   it("a branch you don't work at: only how many, no clients or times", async () => {
@@ -171,10 +190,27 @@ describe("reassignBooking", () => {
     expect(mockLogAudit).toHaveBeenCalledWith(expect.objectContaining({ action: "APPOINTMENT_REASSIGNED", salonId: "main", details: { fromStaffId: "sara", toStaffId: "zoe", services: 1 } }));
   });
 
+  it("says so, and moves nothing, when the person picked was removed from the branch just before it saved", async () => {
+    db.$queryRaw.mockResolvedValueOnce([]); // their place here is gone by the time it's held
+    expect(await reassignBooking(input)).toEqual({ success: false, error: "The person you picked no longer works at this branch. Refresh the list and pick someone else." });
+    expect(db.appointmentService.updateMany).not.toHaveBeenCalled();
+  });
+
   it("refuses when the new person is already booked then", async () => {
     db.appointment.findMany.mockResolvedValue([{ startTime: new Date("2027-01-05T10:15:00Z"), services: [{ staffId: "zoe", duration: 30 }] }]);
     expect(await reassignBooking(input)).toEqual({ success: false, error: "Zoe Smith is already booked at that time." });
     expect(db.appointmentService.updateMany).not.toHaveBeenCalled();
+  });
+
+  it("counts a repeat booking's buffer as busy time, both its own and the new person's other booking's", async () => {
+    // Sara's part is 10:00–10:30 with a buffer to 10:45; Zoe has another booking at 10:35
+    db.appointment.findFirst.mockResolvedValue({ startTime: AT, pastStaffIds: [], services: [{ id: "s1", staffId: "sara", duration: 30, active: true, segmentEnd: new Date("2027-01-05T10:45:00Z") }] });
+    db.appointment.findMany.mockResolvedValue([{ startTime: new Date("2027-01-05T10:35:00Z"), services: [{ staffId: "zoe", duration: 30 }] }]);
+    expect(await reassignBooking(input)).toEqual({ success: false, error: "Zoe Smith is already booked at that time." });
+    // ...and Zoe's 09:30 booking with a buffer to 10:05 clashes too
+    db.appointment.findFirst.mockResolvedValue({ startTime: AT, pastStaffIds: [], services: [{ id: "s1", staffId: "sara", duration: 30, active: true }] });
+    db.appointment.findMany.mockResolvedValue([{ startTime: new Date("2027-01-05T09:30:00Z"), services: [{ staffId: "zoe", duration: 30, segmentEnd: new Date("2027-01-05T10:05:00Z") }] }]);
+    expect(await reassignBooking(input)).toEqual({ success: false, error: "Zoe Smith is already booked at that time." });
   });
 
   it("checks only the part being taken over, at every branch, and leaves a removed service with whoever did it", async () => {

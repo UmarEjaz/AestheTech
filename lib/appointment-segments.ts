@@ -22,6 +22,14 @@ export function computeSegments(startMs: number, lines: { staffId: string; durat
   return segs;
 }
 
+/**
+ * Each part's busy time: its service, stretched to its stored busy window's end when that's later (a repeat
+ * booking's buffer, which the database's double-booking rule also counts).
+ */
+export function busySegments(startMs: number, lines: { staffId: string; duration: number; segmentEnd?: Date | null }[]): Segment[] {
+  return computeSegments(startMs, lines).map((s, i) => ({ ...s, endMs: Math.max(s.endMs, lines[i].segmentEnd?.getTime() ?? 0) }));
+}
+
 // True if any provider in `segments` is already booked during their slice by another appointment.
 // Each provider is checked ONLY for the time they actually work, compared against the other
 // appointments' per-service segments — so multi-provider bookings never over-reserve, and no
@@ -52,12 +60,12 @@ export async function hasSegmentConflict(
     },
     select: {
       startTime: true,
-      services: { orderBy: { order: "asc" }, select: { staffId: true, duration: true } },
+      services: { orderBy: { order: "asc" }, select: { staffId: true, duration: true, segmentEnd: true } },
     },
   });
 
   for (const c of candidates) {
-    const otherSegs = computeSegments(c.startTime.getTime(), c.services);
+    const otherSegs = busySegments(c.startTime.getTime(), c.services);
     for (const a of segments) {
       for (const b of otherSegs) {
         // Same provider AND overlapping time slice → real conflict.

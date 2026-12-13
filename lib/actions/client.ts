@@ -91,8 +91,8 @@ export async function getClients(params: ClientSearchParams = {}): Promise<Actio
   }
 }
 
-// Function to get client include with fresh date filter (avoids stale date issue)
-const getClientInclude = (() => ({
+// The client's related records; "upcoming" gets today's date from getClientInclude on each call (never a stale one)
+const clientIncludeShape = {
   loyaltyPoints: true,
   // "Total visits" = completed appointments only (not scheduled/cancelled/no-show).
   _count: {
@@ -116,14 +116,7 @@ const getClientInclude = (() => ({
   sales: {
     orderBy: { createdAt: "desc" as const },
     take: 10,
-    include: {
-      items: {
-        include: {
-          service: true,
-          product: true,
-        },
-      },
-    },
+    include: { items: { include: { service: true, product: true } } },
   },
   loyaltyTransactions: {
     orderBy: { createdAt: "desc" as const },
@@ -147,7 +140,7 @@ const getClientInclude = (() => ({
       },
       appointments: {
         where: {
-          startTime: { gte: new Date() }, // Evaluated fresh on each call
+          startTime: { gte: new Date(0) }, // replaced with now by getClientInclude
           status: { notIn: ["CANCELLED", "NO_SHOW"] as const },
         },
         orderBy: { startTime: "asc" as const },
@@ -159,7 +152,12 @@ const getClientInclude = (() => ({
       },
     },
   },
-})) satisfies () => Prisma.ClientInclude;
+} satisfies Prisma.ClientInclude;
+
+function getClientInclude(): typeof clientIncludeShape {
+  const s = clientIncludeShape.recurringSeries, a = s.include.appointments;
+  return { ...clientIncludeShape, recurringSeries: { ...s, include: { ...s.include, appointments: { ...a, where: { ...a.where, startTime: { gte: new Date() } } } } } };
+}
 
 export type ClientWithRelations = Prisma.ClientGetPayload<{
   include: ReturnType<typeof getClientInclude>;
@@ -443,7 +441,8 @@ export async function updateClient(data: { id: string } & Partial<ClientFormData
 
   revalidatePath("/dashboard/clients");
   revalidatePath(`/dashboard/clients/${id}`);
-  await invalidateDashboardCache(existingClient.salonId);
+  await invalidateDashboardCache(existingClient.salonId); // the client's branch, and yours when that's another
+  if (authResult.salonId !== existingClient.salonId) await invalidateDashboardCache(authResult.salonId);
   return { success: true, data: undefined };
 }
 

@@ -59,6 +59,8 @@ export function UpcomingBookingsList({ userId, salonId, timezone, within, onStat
   const [starts, setStarts] = useState<(BookingsCursor | null)[]>([null]);
   const [data, setData] = useState<UpcomingBookingsPage | null>(null);
   const [failed, setFailed] = useState(false);
+  // Bumped by "Try again" to load the same page once more
+  const [attempt, setAttempt] = useState(0);
   // Reassigned while this page has been showing: booking id → who it went to
   const [done, setDone] = useState<Map<string, string>>(new Map());
   const [isPending, startTransition] = useTransition();
@@ -80,7 +82,7 @@ export function UpcomingBookingsList({ userId, salonId, timezone, within, onStat
     return () => {
       live = false;
     };
-  }, [userId, salonId, after, within?.from, within?.to, onStatus]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [userId, salonId, after, within?.from, within?.to, onStatus, attempt]); // eslint-disable-line react-hooks/exhaustive-deps
 
   function reassign(b: UpcomingBooking, toStaffId: string): void {
     startTransition(async () => {
@@ -96,7 +98,16 @@ export function UpcomingBookingsList({ userId, salonId, timezone, within, onStat
     });
   }
 
-  if (failed) return <p className="text-sm text-destructive">Couldn&apos;t load the bookings. Try again in a moment.</p>;
+  if (failed) {
+    return (
+      <p className="flex flex-wrap items-center gap-2 text-sm text-destructive">
+        Couldn&apos;t load the bookings.
+        <Button variant="outline" size="sm" className="h-7" disabled={isPending} onClick={() => setAttempt((n) => n + 1)}>
+          {isPending && <Loader2 className="mr-1 h-3.5 w-3.5 animate-spin" />} Try again
+        </Button>
+      </p>
+    );
+  }
   if (!data) {
     return (
       <p className="flex items-center gap-2 text-sm text-muted-foreground">

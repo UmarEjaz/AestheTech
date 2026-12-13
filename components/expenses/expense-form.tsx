@@ -229,7 +229,7 @@ export function ExpenseForm({ expense, mode, categories, currencyCode = "USD" }:
         </CardContent>
       </Card>
 
-      <div className="flex gap-4">
+      <div className="flex justify-end gap-4">
         <Button
           type="button"
           variant="outline"

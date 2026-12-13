@@ -18,10 +18,11 @@ const { mockLogAudit, mockAccountRefusal, mockOrgOwnerOver, mockCanManageRole, m
     settings: { create: vi.fn() },
     appointment: { count: vi.fn(async () => 0) }, // no bookings to come, so a branch removal goes ahead
     schedule: { deleteMany: vi.fn() },
-    user: { findUnique: vi.fn(), update: vi.fn(), delete: vi.fn() },
+    user: { findUnique: vi.fn(), update: vi.fn(), updateMany: vi.fn(async () => ({ count: 1 })), delete: vi.fn() },
     userSalon: { findFirst: vi.fn(), findUnique: vi.fn(), findMany: vi.fn(), create: vi.fn(), createMany: vi.fn(), update: vi.fn(), upsert: vi.fn() },
     $transaction: vi.fn(),
     $executeRaw: vi.fn(), // the per-person branch lock
+    $queryRaw: vi.fn(async () => [{ roleDefinitionId: "role1", isActive: true }]), // their place, held and read again on removal
   },
 }));
 vi.mock("server-only", () => ({}));
@@ -53,6 +54,7 @@ vi.mock("@/lib/branch-authority", () => ({
   mayManageMember: vi.fn(async () => true),
   maySwitchOwnBookings: vi.fn(() => true),
   isCoOwner: vi.fn(async () => false),
+  lockStaffPlaces: vi.fn(),
 }));
 // createBranch seeds the new branch's roles and permissions; not what these tests are about.
 vi.mock("@/lib/actions/role", () => ({ seedDefaultSalonRoles: vi.fn() }));
@@ -62,7 +64,7 @@ vi.mock("@/lib/redis", () => ({ invalidateDashboardCache: vi.fn() }));
 vi.mock("next/cache", () => ({ revalidatePath: vi.fn() }));
 vi.mock("bcryptjs", () => ({ default: { hash: vi.fn(async () => "hashed") } }));
 
-import { createClient, updateClient, deleteClient, restoreClient } from "./client";
+import { createClient, getClient, updateClient, deleteClient, restoreClient } from "./client";
 import { createServiceCategory } from "./service-category";
 import { assignStaffToBranch, removeStaffFromBranch } from "./staff-transfer";
 import { createBranch } from "./branch";
@@ -109,6 +111,18 @@ describe("audit rows land in the salon whose data changed", () => {
     const result = await updateClient({ id: "c1", firstName: "Jennifer" });
     expect(result.success).toBe(true);
     expect(loggedSalon()).toBe("branch_a");
+    // Both dashboards drop the old name: the client's branch, and the one you're using
+    const { invalidateDashboardCache } = await import("@/lib/redis");
+    expect(vi.mocked(invalidateDashboardCache).mock.calls.map((c) => c[0]).sort()).toEqual(["branch_a", "branch_b"]);
+  });
+
+  it("opening a client: looked for across the organization, with upcoming bookings counted from now, not a stale date", async () => {
+    db.client.findFirst.mockResolvedValue({ id: "c1", salonId: "branch_a" });
+    const before = Date.now();
+    expect((await getClient("c1")).success).toBe(true);
+    const args = db.client.findFirst.mock.calls[0][0];
+    expect(args.where).toMatchObject({ id: "c1", salonId: { in: expect.arrayContaining(["branch_a", "branch_b"]) } });
+    expect(args.include.recurringSeries.include.appointments.where.startTime.gte.getTime()).toBeGreaterThanOrEqual(before);
   });
 
   it("deleting another branch's client: that client's own branch", async () => {
@@ -163,6 +177,14 @@ describe("audit rows land in the salon whose data changed", () => {
       expect(ownersOfNewBranch()).toEqual(["owner1", "owner2", "u1"]);
     });
 
+    it("leaves out someone removed as owner while it was being created, checked under each owner's lock", async () => {
+      db.userSalon.findMany.mockResolvedValueOnce([{ userId: "owner1" }, { userId: "owner2" }]).mockResolvedValueOnce([{ userId: "owner1" }]); // owner2 removed meanwhile
+      expect((await createBranch({ name: "North", slug: "north" })).success).toBe(true);
+      expect(ownersOfNewBranch()).toEqual(["owner1", "u1"]); // and whoever created it
+      const { lockStaffPlaces } = await import("@/lib/branch-authority");
+      expect(vi.mocked(lockStaffPlaces).mock.calls.map((c) => c[1])).toEqual(["owner1", "owner2", "u1"]);
+    });
+
     it("an owner who creates it is added once, not twice", async () => {
       db.userSalon.findMany.mockResolvedValue([{ userId: "u1" }, { userId: "owner2" }]);
       expect((await createBranch({ name: "North", slug: "north" })).success).toBe(true);
@@ -186,7 +208,6 @@ describe("audit rows land in the salon whose data changed", () => {
     });
 
     it("added to a branch for the first time", async () => {
-      db.userSalon.findFirst.mockResolvedValueOnce(null); // not there yet
       db.userSalon.findUnique.mockResolvedValue(null);
       db.userSalon.create.mockResolvedValue({ id: "us1" });
       expect((await assignStaffToBranch("s1", "branch_a", "role1")).success).toBe(true);
@@ -194,7 +215,6 @@ describe("audit rows land in the salon whose data changed", () => {
     });
 
     it("added back to a branch they used to work at", async () => {
-      db.userSalon.findFirst.mockResolvedValueOnce(null); // not there now
       db.userSalon.findUnique.mockResolvedValue({ id: "us0", isActive: false });
       db.userSalon.update.mockResolvedValue({ id: "us0" });
       expect((await assignStaffToBranch("s1", "branch_a", "role1")).success).toBe(true);
@@ -219,7 +239,19 @@ describe("audit rows land in the salon whose data changed", () => {
     expect(db.userSalon.findFirst).toHaveBeenCalledWith(expect.objectContaining({ where: { userId: "s1", salonId: "branch_b", isActive: true, user: { isSuperAdmin: false } } })); // never a super admin
     expect(mockAccountRefusal).toHaveBeenCalledWith(expect.objectContaining({ userId: "u1", isSuperAdmin: false }), expect.objectContaining({ id: "s1" }));
     expect(db.user.update).toHaveBeenCalledWith(expect.objectContaining({ where: { id: "s1" } }));
-    expect(loggedSalon()).toBe("branch_b");
+    expect(loggedSalon()).toBe("root"); // an account-wide change: the organization's, logged at its main salon
+    expect(mockLogAudit.mock.calls[0][0]).toMatchObject({ userId: "u1" }); // by whoever made it
+    expect(mockLogAudit.mock.calls[0][0].details).toEqual({ targetUser: staffMember.email, doneFrom: "branch_b" }); // and from which branch (its name)
+  });
+
+  it("made at the main salon (or a salon with no branches), the entry needs no branch named", async () => {
+    mockCheckAuth.mockResolvedValue({ userId: "u1", role: "OWNER", roleId: "r1", salonId: "root", isSuperAdmin: false });
+    db.salon.findUnique.mockResolvedValueOnce({ name: "Main", parentSalonId: null });
+    db.user.findUnique.mockResolvedValue(staffMember);
+    db.userSalon.findFirst.mockResolvedValue({ roleDefinitionId: "role1" });
+    expect((await changePassword({ userId: "s1", newPassword: "Passw0rdOK", confirmPassword: "Passw0rdOK" })).success).toBe(true);
+    expect(loggedSalon()).toBe("root");
+    expect(mockLogAudit.mock.calls[0][0].details).toEqual({ targetUser: staffMember.email });
   });
 });
 
@@ -233,11 +265,21 @@ describe("staff who last worked at another branch can still be managed here", ()
     expect(loggedSalon()).toBe("branch_b");
   });
 
+  it("a page loaded earlier that sees them off, while someone switched them back on: switched off, and logged at the main salon", async () => {
+    db.user.findUnique.mockResolvedValue({ ...staffMember, isActive: false }); // read as off...
+    db.userSalon.findFirst.mockResolvedValue({ roleDefinitionId: "role1" });
+    expect(await toggleUserActive("s1", false)).toEqual({ success: true, data: { isActive: false } }); // ...but the write still sets off
+    expect(db.user.updateMany).toHaveBeenCalledWith({ where: { id: "s1", isActive: true }, data: { isActive: false } });
+    expect(loggedSalon()).toBe("root");
+  });
+
   it("deactivating sets the state asked for, so a page loaded earlier can't switch them back on", async () => {
     db.user.findUnique.mockResolvedValue({ ...staffMember, isActive: false }); // already switched off in another tab
     db.userSalon.findFirst.mockResolvedValue({ roleDefinitionId: "role1" });
+    db.user.updateMany.mockResolvedValueOnce({ count: 0 }); // the write itself finds nothing to change
     expect(await toggleUserActive("s1", false)).toEqual({ success: true, data: { isActive: false } });
-    expect(db.user.update).not.toHaveBeenCalled();
+    expect(db.user.updateMany).toHaveBeenCalledWith({ where: { id: "s1", isActive: true }, data: { isActive: false } });
+    expect(mockLogAudit).not.toHaveBeenCalled(); // nothing changed, so nothing is logged
     expect(await toggleUserActive("s1", "false" as unknown as boolean)).toEqual({ success: false, error: "Invalid request" });
   });
 
@@ -313,6 +355,15 @@ describe("account-wide changes need the actor to outrank the person at every bra
     expect(db.user.delete).not.toHaveBeenCalled();
   });
 
+  it("counts a booking handed to someone else as history: it still remembers them, to give it back", async () => {
+    mockAccountRefusal.mockResolvedValue(null);
+    db.user.findUnique.mockResolvedValue({ ...staffMember, _count: { appointmentServices: 0, sales: 0, recurringSeries: 0 } });
+    db.appointment.count.mockResolvedValueOnce(1);
+    expect(await deleteUser("s1")).toEqual({ success: false, error: keepHistory });
+    expect(db.appointment.count).toHaveBeenCalledWith({ where: { pastStaffIds: { has: "s1" } } });
+    expect(db.user.delete).not.toHaveBeenCalled();
+  });
+
   it("says to deactivate instead when other records (e.g. refunds they made) keep the account", async () => {
     mockAccountRefusal.mockResolvedValue(null);
     db.user.delete.mockRejectedValue(new Prisma.PrismaClientKnownRequestError("FK", { code: "P2003", clientVersion: "6" }));
@@ -348,6 +399,7 @@ describe("the organization's owner and someone who is Owner of a branch", () => 
   it.each(actions)("another branch Owner can't %s", async (_label, run, refusal) => {
     expect(await run()).toEqual({ success: false, error: refusal });
     expect(db.user.update).not.toHaveBeenCalled();
+    expect(db.user.updateMany).not.toHaveBeenCalled();
     expect(db.user.delete).not.toHaveBeenCalled();
   });
 });

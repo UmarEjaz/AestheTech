@@ -39,7 +39,7 @@ vi.mock("./modules", () => ({ isModuleEnabled: vi.fn(async () => true) }));
 vi.mock("next/cache", () => ({ revalidatePath: vi.fn() }));
 vi.mock("bcryptjs", () => ({ default: { hash: vi.fn(async () => "hashed") } }));
 
-import { updateUser } from "./user";
+import { updateStaffDetails, updateUser } from "./user";
 
 const OTHER_BRANCH = "Sara has a higher role at another branch. Ask the owner to make this change.";
 const sara = { id: "s1", firstName: "Sara", lastName: "Khan", email: "sara@example.com", phone: null, isActive: true, isSuperAdmin: false, salonId: "north" };
@@ -146,5 +146,28 @@ describe("switching your own bookings here", () => {
     expect((await updateUser({ ...unchanged, phone: "0300 7654321" })).success).toBe(true);
     expect(mockSamePhone).toHaveBeenCalledWith(["north"], "0300 7654321", "s1", db);
     expect(db.user.update).toHaveBeenCalledWith(expect.objectContaining({ data: expect.objectContaining({ phone: "0300 7654321" }) }));
+  });
+});
+
+describe("the profile's editors save only what they changed", () => {
+  it("a name change writes only the name (so a contact change saved at the same moment isn't undone)", async () => {
+    mockRefusal.mockResolvedValue(null);
+    db.user.findUnique.mockImplementation(async ({ where }: { where: { id?: string } }) => (where.id ? { ...sara, phone: "+1 555 0100" } : null));
+    expect(await updateStaffDetails({ id: "s1", firstName: "Sarah", lastName: "Khan" })).toEqual({ success: true, data: { id: "s1" } });
+    expect(db.user.update.mock.calls[0][0].data).toEqual({ firstName: "Sarah", lastName: "Khan" }); // email and phone left alone
+  });
+
+  it("checks the details sent like the full form does", async () => {
+    expect(await updateStaffDetails({ id: "s1", email: "not-an-email" })).toEqual({ success: false, error: "Invalid email address" });
+    expect(db.user.update).not.toHaveBeenCalled();
+  });
+
+  it("ignores anything but the four details (a role or active flag can't slip in), and refuses an unknown person", async () => {
+    mockRefusal.mockResolvedValue(null);
+    await updateStaffDetails({ id: "s1", email: "new@example.com", ...({ role: "r_owner", isActive: false } as object) });
+    expect(db.userSalon.update).not.toHaveBeenCalled();
+    expect(db.user.update.mock.calls[0][0].data).not.toHaveProperty("isActive");
+    db.user.findUnique.mockResolvedValue(null);
+    expect(await updateStaffDetails({ id: "nobody", firstName: "X" })).toEqual({ success: false, error: "User not found" });
   });
 });

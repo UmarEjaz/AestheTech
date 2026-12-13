@@ -90,3 +90,8 @@ export function formatClockTime(hhmm: string): string {
   const hour12 = h % 12 === 0 ? 12 : h % 12;
   return `${hour12}:${String(m).padStart(2, "0")} ${h >= 12 ? "PM" : "AM"}`;
 }
+
+/** A walk-in starts now, to the whole minute (seconds dropped), like any time picked for a booking. */
+export function walkInStart(now: Date = new Date()): Date {
+  return new Date(Math.floor(now.getTime() / 60_000) * 60_000);
+}

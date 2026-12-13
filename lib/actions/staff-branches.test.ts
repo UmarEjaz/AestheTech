@@ -81,6 +81,10 @@ beforeEach((): void => {
   db.userSalon.update.mockResolvedValue({ id: "upd" });
   db.$transaction.mockImplementation(async (fn: (tx: typeof db) => Promise<unknown>) => fn(db));
   db.appointment.count.mockResolvedValue(0);
+  // Removal holds their place and reads it again: as it is in `memberships` at that moment
+  db.$queryRaw.mockImplementation(async (sql: TemplateStringsArray, ...values: unknown[]) =>
+    sql.join("").includes("FOR UPDATE") ? memberships.filter((m) => `${m.userId}@${m.salonId}` === values[0]).map((m) => ({ roleDefinitionId: m.roleDefinitionId, isActive: m.isActive ?? true })) : []
+  );
 });
 
 describe("getStaffBranches", () => {
@@ -163,6 +167,15 @@ describe("saveStaffBranch", () => {
     expect(db.userSalon.update).not.toHaveBeenCalled();
   });
 
+  it("says they already work there when the same add was made a moment before (e.g. Add pressed twice)", async () => {
+    db.userSalon.findUnique
+      .mockResolvedValueOnce(null) // not there when the page asked
+      .mockResolvedValueOnce({ id: "us9", isActive: true, roleDefinitionId: "staff", isServiceProvider: true }); // added meanwhile
+    expect(await saveStaffBranch({ userId: "sara", salonId: "south", roleId: "staff", addOnly: true })).toEqual({ success: false, error: "This person already works there." });
+    expect(db.userSalon.create).not.toHaveBeenCalled();
+    expect(db.userSalon.update).not.toHaveBeenCalled();
+  });
+
   it("re-uses their old row when adding them back, even one left by a removal made meanwhile", async () => {
     db.userSalon.findUnique
       .mockResolvedValueOnce(null) // the page saw no place at South
@@ -229,6 +242,14 @@ describe("adding someone to a branch, and removing them", () => {
     expect(db.userSalon.update).not.toHaveBeenCalled();
   });
 
+  it("judges the removal again when their role there changed meanwhile, and removes nothing", async () => {
+    memberships.push({ userId: "me", salonId: "north", roleDefinitionId: "owner" });
+    db.$queryRaw.mockImplementation(async (sql: TemplateStringsArray) => (sql.join("").includes("FOR UPDATE") ? [{ roleDefinitionId: "owner", isActive: true }] : [])); // promoted since
+    expect(await removeStaffFromBranch("sara", "north")).toEqual({ success: false, error: "Their role here changed in the meantime. Refresh the page and try again." });
+    expect(db.userSalon.update).not.toHaveBeenCalled();
+    expect(db.appointment.count).not.toHaveBeenCalled(); // their place is held before bookings are counted
+  });
+
   it("you can't remove yourself from a branch", async () => {
     expect(await removeStaffFromBranch("me", "south")).toEqual({ success: false, error: "You can't change your own branches or role. Ask the owner to change them for you." });
   });
@@ -252,20 +273,45 @@ describe("removeStaffFromBranch with bookings still to come", () => {
   });
 });
 
-describe("Add Staff: is this someone already in the organization?", () => {
-  const sara = { id: "sara", firstName: "Sara", lastName: "Khan", isActive: true, userSalons: [{ salonId: "main", salon: { name: "Main" } }, { salonId: "north", salon: { name: "North" } }] };
+describe("adding someone to a branch", () => {
+  it("says they already work there from inside the save, not before it, so a second add can't overwrite the first", async () => {
+    memberships.push({ userId: "sara", salonId: "south", roleDefinitionId: "staff" });
+    expect(await assignStaffToBranch("sara", "south", "staff")).toEqual({ success: false, error: "This person already works there." });
+    expect(db.userSalon.create).not.toHaveBeenCalled();
+    expect(db.userSalon.update).not.toHaveBeenCalled();
+  });
 
-  it("finds them by email, only in your organization, and says where they work and that they don't work here", async () => {
+  it("says nothing about a branch outside your organization", async () => {
+    expect(await assignStaffToBranch("sara", "rival", "staff")).toEqual({ success: false, error: "That branch is not in your organization" });
+    expect(db.userSalon.findUnique).not.toHaveBeenCalled();
+  });
+});
+
+describe("Add Staff: is this someone already in the organization?", () => {
+  const sara = { id: "sara", firstName: "Sara", lastName: "Khan", isActive: true, userSalons: [{ salonId: "main" }, { salonId: "north" }] };
+
+  it("finds them by email, only in your organization, and never says where they work: only that they don't work here", async () => {
     db.user.findFirst.mockResolvedValue({ id: "sara" });
     db.user.findUniqueOrThrow.mockResolvedValue(sara);
     const result = await findExistingStaff({ email: " Sara@Example.com " });
-    expect(result).toEqual({ success: true, data: { id: "sara", name: "Sara Khan", firstName: "Sara", matchedBy: "email", branches: ["Main", "North"], branchIds: ["main", "north"], worksHere: false, isActive: true, here: { id: "south", name: "South" } } });
+    // Already at every other branch, so there's nowhere else to add her afterwards
+    expect(result).toEqual({ success: true, data: { id: "sara", name: "Sara Khan", firstName: "Sara", matchedBy: "email", worksHere: false, canAddElsewhere: false, isActive: true, here: { id: "south", name: "South" } } });
     expect(db.user.findFirst.mock.calls[0][0].where).toEqual({
       isSuperAdmin: false,
       userSalons: { some: { salonId: { in: ["main", "north", "south"] }, isActive: true } },
       email: { equals: "sara@example.com", mode: "insensitive" },
     });
     expect(db.$queryRaw).not.toHaveBeenCalled();
+  });
+
+  it("says yes or no to adding them to another branch afterwards: one you may add staff at, where they aren't yet", async () => {
+    db.user.findFirst.mockResolvedValue({ id: "sara" });
+    db.user.findUniqueOrThrow.mockResolvedValue({ ...sara, userSalons: [{ salonId: "main" }] });
+    const asBranchOwner = await findExistingStaff({ email: "sara@example.com" }); // owner of South only: no say at North
+    expect(asBranchOwner.success && asBranchOwner.data?.canAddElsewhere).toBe(false);
+    memberships.push({ userId: "me", salonId: "main", roleDefinitionId: "owner" }); // now the organization's owner
+    const asOrgOwner = await findExistingStaff({ email: "sara@example.com" });
+    expect(asOrgOwner.success && asOrgOwner.data?.canAddElsewhere).toBe(true); // North, where she isn't yet
   });
 
   it("else by phone, comparing the last 10 digits however it was typed", async () => {

@@ -1,7 +1,9 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
 
-const { db, mockCheckAuth, mockHasPermission, mockLogAudit, mockModuleOn, mockLock, mockRefusal } = vi.hoisted(() => ({
+const { db, mockCheckAuth, mockHasPermission, mockLogAudit, mockModuleOn, mockLock, mockRefusal, mockPlaces, mockPlacesLock } = vi.hoisted(() => ({
   mockLock: vi.fn(),
+  mockPlaces: vi.fn(async (..._a: unknown[]) => "main:staff,north:staff"), // where they work, read before the decision and again under the lock
+  mockPlacesLock: vi.fn(),
   mockRefusal: vi.fn(),
   mockCheckAuth: vi.fn(),
   mockHasPermission: vi.fn(),
@@ -10,7 +12,7 @@ const { db, mockCheckAuth, mockHasPermission, mockLogAudit, mockModuleOn, mockLo
   db: {
     userSalon: { findFirst: vi.fn() },
     settings: { findFirst: vi.fn() },
-    timeOff: { findMany: vi.fn(), findFirst: vi.fn(), findUnique: vi.fn(), create: vi.fn(), delete: vi.fn() },
+    timeOff: { findMany: vi.fn(), findFirst: vi.fn(), findUnique: vi.fn(), create: vi.fn(), deleteMany: vi.fn(async () => ({ count: 1 })) },
     $transaction: vi.fn(),
   },
 }));
@@ -23,7 +25,12 @@ vi.mock("@/lib/actions/modules", () => ({ isModuleEnabled: (...a: unknown[]) => 
 vi.mock("next/cache", () => ({ revalidatePath: vi.fn() }));
 vi.mock("@/lib/staff-identity", () => ({ everyBranchRefusal: (...a: unknown[]) => mockRefusal(...a) }));
 vi.mock("./audit", () => ({ logAudit: (...a: unknown[]) => mockLogAudit(...a) }));
-vi.mock("@/lib/branch-authority", () => ({ loadOrg: vi.fn(async () => ({ rootId: "main", branches: [{ id: "main" }, { id: "north" }] })) }));
+vi.mock("@/lib/branch-authority", () => ({
+  loadOrg: vi.fn(async () => ({ rootId: "main", branches: [{ id: "main" }, { id: "north" }] })),
+  lockStaffPlaces: (...a: unknown[]) => mockPlacesLock(...a),
+  placesOf: (...a: unknown[]) => mockPlaces(...a),
+  PLACES_CHANGED: "Their branches or roles changed in the meantime. Refresh the page and try again.",
+}));
 
 import { addTimeOff, getTimeOff, removeTimeOff, timeOffPermissions } from "./time-off";
 
@@ -76,7 +83,7 @@ describe("addTimeOff", () => {
     db.timeOff.findFirst.mockResolvedValue({ staffId: "emma", startDate: d("2026-12-24"), endDate: d("2026-12-26") });
     expect(await removeTimeOff("t1")).toEqual({ success: false, error: why });
     expect(db.timeOff.create).not.toHaveBeenCalled();
-    expect(db.timeOff.delete).not.toHaveBeenCalled();
+    expect(db.timeOff.deleteMany).not.toHaveBeenCalled();
   });
 
   it("needs the Schedules module and sign-in", async () => {
@@ -90,16 +97,40 @@ describe("addTimeOff", () => {
 describe("getTimeOff and removeTimeOff", () => {
   it("lists time off from today on, for someone in your organization", async () => {
     db.timeOff.findMany.mockResolvedValue([{ id: "t1", startDate: d("2026-12-24"), endDate: d("2026-12-26"), reason: null, createdAt: new Date("2026-12-01T09:00:00Z"), createdBy: null }]);
-    expect(await getTimeOff("emma")).toEqual({ success: true, data: [{ id: "t1", from: "2026-12-24", to: "2026-12-26", reason: null, addedBy: null, addedAt: "2026-12-01T09:00:00.000Z" }] });
+    expect(await getTimeOff("emma")).toEqual({ success: true, data: { items: [{ id: "t1", from: "2026-12-24", to: "2026-12-26", reason: null, addedBy: null, addedAt: "2026-12-01T09:00:00.000Z" }], hasMore: false } });
     expect(db.timeOff.findMany.mock.calls[0][0].where).toMatchObject({ staffId: "emma", salon: { OR: expect.arrayContaining([{ id: "main" }]) }, endDate: { gte: d("2026-12-09") } });
     db.userSalon.findFirst.mockResolvedValueOnce(null);
     expect(await getTimeOff("stranger")).toEqual({ success: false, error: "Staff member not found" });
   });
 
+  it("lists a page at a time: says when there's more, and goes on after the last one shown", async () => {
+    const row = (i: number): object => ({ id: `t${String(i).padStart(3, "0")}`, startDate: d("2027-01-01"), endDate: d("2027-01-01"), reason: null, createdAt: new Date("2026-12-01T09:00:00Z"), createdBy: null });
+    db.timeOff.findMany.mockResolvedValue(Array.from({ length: 21 }, (_, i) => row(i))); // one more than a page
+    const first = await getTimeOff("emma");
+    expect(first.success && first.data.items.length).toBe(20);
+    expect(first.success && first.data.hasMore).toBe(true);
+    expect(db.timeOff.findMany.mock.calls[0][0]).toMatchObject({ take: 21, orderBy: [{ startDate: "asc" }, { id: "asc" }] });
+    db.timeOff.findMany.mockResolvedValue([row(21)]);
+    const next = await getTimeOff("emma", { from: "2027-01-01", id: "t019" });
+    expect(next.success && next.data).toMatchObject({ hasMore: false, items: [{ id: "t021" }] });
+    expect(db.timeOff.findMany.mock.calls[1][0].where.OR).toEqual([{ startDate: { gt: d("2027-01-01") } }, { startDate: d("2027-01-01"), id: { gt: "t019" } }]);
+    expect(await getTimeOff("emma", { from: "nope", id: "t1" })).toEqual({ success: false, error: "Invalid request" });
+  });
+
+  it("says it's removed, without a fault or a second audit row, when someone else removed it a moment before", async () => {
+    db.timeOff.findFirst.mockResolvedValue({ staffId: "emma", startDate: d("2026-12-24"), endDate: d("2026-12-26") });
+    db.timeOff.deleteMany.mockResolvedValueOnce({ count: 0 });
+    const errorLog = vi.spyOn(console, "error").mockImplementation(() => {});
+    expect(await removeTimeOff("t1")).toEqual({ success: true, data: undefined });
+    expect(mockLogAudit).not.toHaveBeenCalled();
+    expect(errorLog).not.toHaveBeenCalled();
+    errorLog.mockRestore();
+  });
+
   it("removes time off for someone working here, and nothing else", async () => {
     db.timeOff.findFirst.mockResolvedValue({ staffId: "emma", startDate: d("2026-12-24"), endDate: d("2026-12-26") });
     expect(await removeTimeOff("t1")).toEqual({ success: true, data: undefined });
-    expect(db.timeOff.delete).toHaveBeenCalledWith({ where: { id: "t1" } });
+    expect(db.timeOff.deleteMany).toHaveBeenCalledWith({ where: { id: "t1" } });
     // Only time off recorded in your organization is looked up
     expect(db.timeOff.findFirst.mock.calls[0][0].where).toMatchObject({ id: "t1", salon: { OR: expect.arrayContaining([{ id: "main" }, { parentSalonId: "main" }]) } });
     expect(mockLogAudit).toHaveBeenCalledWith(expect.objectContaining({ action: "TIME_OFF_REMOVED", details: { staffId: "emma", from: "2026-12-24", to: "2026-12-26" } }));
@@ -107,6 +138,17 @@ describe("getTimeOff and removeTimeOff", () => {
     expect(await removeTimeOff("t1")).toEqual({ success: false, error: "Time off not found" });
     mockModuleOn.mockResolvedValueOnce(false);
     expect(await removeTimeOff("t1")).toEqual({ success: false, error: "Schedules is not enabled for this salon." });
+  });
+
+  it("adds or removes nothing when where they work changed after it was judged (checked again under their lock)", async () => {
+    mockPlaces.mockResolvedValueOnce("main:staff,north:staff").mockResolvedValueOnce("main:staff,north:staff,south:staff"); // joined South meanwhile
+    expect(await addTimeOff({ staffId: "s1", from: "2099-01-05", to: "2099-01-06" })).toEqual({ success: false, error: "Their branches or roles changed in the meantime. Refresh the page and try again." });
+    expect(db.timeOff.create).not.toHaveBeenCalled();
+    expect(mockPlacesLock.mock.invocationCallOrder[0]).toBeLessThan(mockLock.mock.invocationCallOrder[0] ?? Infinity);
+    db.timeOff.findFirst.mockResolvedValue({ staffId: "s1", startDate: new Date("2099-01-05"), endDate: new Date("2099-01-06") });
+    mockPlaces.mockResolvedValueOnce("main:staff,north:staff").mockResolvedValueOnce("main:staff");
+    expect(await removeTimeOff("t1")).toEqual({ success: false, error: "Their branches or roles changed in the meantime. Refresh the page and try again." });
+    expect(db.timeOff.deleteMany).not.toHaveBeenCalled();
   });
 
   it("says who may add and remove", async () => {

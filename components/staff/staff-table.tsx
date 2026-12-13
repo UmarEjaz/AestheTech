@@ -151,8 +151,8 @@ export function StaffTable({
       ?? SYSTEM_ROLE_HIERARCHY[u.role] ?? 0;
     return viewerLevel > rowLevel;
   };
-  // Deactivate / delete: people ranked below you — never yourself.
-  const canManageRow = (u: UserListItem): boolean => outranks(u) && !isSelfRow(u);
+  // Deactivate / delete: people ranked below you, or anyone but a co-owner for the organization's owner; never yourself
+  const canManageRow = (u: UserListItem): boolean => (outranks(u) || u.orgOwnerOver) && !isSelfRow(u);
   const [searchTerm, setSearchTerm] = useState("");
   const [roleFilter, setRoleFilter] = useState<string>("ALL");
   const [statusFilter, setStatusFilter] = useState<"ALL" | "ACTIVE" | "INACTIVE">("ALL");
@@ -232,7 +232,7 @@ export function StaffTable({
 
   // Cleanup debounce timer
   useEffect(() => {
-    return () => {
+    return (): void => {
       if (debounceTimerRef.current) {
         clearTimeout(debounceTimerRef.current);
       }
