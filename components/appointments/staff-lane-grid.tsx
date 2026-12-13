@@ -18,7 +18,7 @@ import {
   type AppointmentSegment,
 } from "./appointment-visuals";
 import { CalendarEmptyState } from "./calendar-empty-state";
-import { offOn, type LaneStaff } from "./lane-staff";
+import { offOn, turnBackOnHint, type LaneStaff } from "./lane-staff";
 import { ClosedLaneLabel, DayOffLaneLabel } from "./closed-lane-label";
 
 const SLOT_MIN = 30; // one row = 30 minutes (matches the FullCalendar views)
@@ -147,8 +147,8 @@ export function StaffLaneGrid({
     origin: { dayKey: string; staffId: string; min: number };
     target: { dayKey: string; staffId: string; min: number } | null;
   } | null>(null);
-  // Keyboard cursor: which (column, slot) is highlighted for arrow-key navigation + Enter-to-book.
-  const [cursor, setCursor] = useState<{ col: number; slot: number } | null>(null);
+  // Keyboard cursor (arrow keys, Enter books). `kbd`: moved by keyboard and still focused, so that lane's note explains itself.
+  const [cursor, setCursor] = useState<{ col: number; slot: number; kbd?: boolean } | null>(null);
   // "+N more" overlap popover, positioned relative to the (non-clipping) outer wrapper.
   const wrapperRef = useRef<HTMLDivElement>(null);
   const [overlapPopover, setOverlapPopover] = useState<
@@ -226,7 +226,7 @@ export function StaffLaneGrid({
       const col = Math.min(c.col, columns.length - 1);
       const slot = Math.min(c.slot, numSlots - 1);
       if (col === c.col && slot === c.slot) return c;
-      return { col: Math.max(0, col), slot: Math.max(0, slot) };
+      return { ...c, col: Math.max(0, col), slot: Math.max(0, slot) };
     });
   }, [columns.length, numSlots]);
 
@@ -283,7 +283,7 @@ export function StaffLaneGrid({
     const abs = startMin + cursor.slot * SLOT_MIN;
     const [y, m, d] = c.dayKey.split("-").map(Number);
     const cd = new TZDate(y, m - 1, d, Math.floor(abs / 60), abs % 60, timezone);
-    return `${c.staff.firstName} ${c.staff.lastName}, ${formatInTz(cd, "EEE MMM d, h:mm a", timezone)}${c.staff.closed ? ", doesn't take bookings" : c.off ? `, day off${c.off.reason ? ` (${c.off.reason})` : ""}${c.off.addedBy ? `, added by ${c.off.addedBy}` : ""}` : ""}`;
+    return `${c.staff.firstName} ${c.staff.lastName}, ${formatInTz(cd, "EEE MMM d, h:mm a", timezone)}${c.staff.closed ? `, doesn't take bookings${staffYouManage.includes(c.staff.id) ? `. ${turnBackOnHint(c.staff.firstName)}` : ""}` : c.off ? `, day off${c.off.reason ? ` (${c.off.reason})` : ""}${c.off.addedBy ? `, added by ${c.off.addedBy}` : ""}` : ""}`;
   })();
 
   const hourLabels = useMemo(() => {
@@ -494,7 +494,7 @@ export function StaffLaneGrid({
     const cur = cursor ?? { col: 0, slot: 0 };
     if (e.key === "Enter" || e.key === " ") {
       const c = columns[cur.col];
-      setCursor(cur); // shows, and says, which slot Enter was for (and why it can't be booked, if it can't)
+      setCursor({ ...cur, kbd: true }); // shows, and says, which slot Enter was for (and why it can't be booked, if it can't)
       return void (c && bookSlot(c.dayKey, c.staff, cur.slot));
     }
     let { col, slot } = cur;
@@ -502,7 +502,7 @@ export function StaffLaneGrid({
     else if (e.key === "ArrowUp") slot = Math.max(slot - 1, 0);
     else if (e.key === "ArrowRight") col = Math.min(col + 1, columns.length - 1);
     else if (e.key === "ArrowLeft") col = Math.max(col - 1, 0);
-    setCursor({ col, slot });
+    setCursor({ col, slot, kbd: true });
   };
 
   if (staff.length === 0) {
@@ -541,16 +541,16 @@ export function StaffLaneGrid({
       </div>
       <div
         ref={gridRef}
-        // `group` lets the aria-label actually be announced (a plain div's generic role can't carry a
-        // name); keyboard/focus/mouse behavior is unchanged.
+        // `group` lets the aria-label be announced (a plain div's generic role can't carry a name).
         role="group"
         aria-label="Staff schedule. Use arrow keys to move between time slots and Enter to book."
         tabIndex={0}
         onKeyDown={handleKeyDown}
         onFocus={() => setCursor((c) => c ?? { col: 0, slot: 0 })}
+        onBlur={(e) => { if (!e.currentTarget.contains(e.relatedTarget)) setCursor((c) => c && { ...c, kbd: false }); }}
         // Pre-focus without scrolling: a plain click otherwise focuses this tall grid and the browser
         // scrolls it into view, shifting the page mid-double-click. (See appointment-calendar.tsx.)
-        onMouseDown={(e) => e.currentTarget.focus({ preventScroll: true })}
+        onMouseDown={(e) => { e.currentTarget.focus({ preventScroll: true }); setCursor((c) => c && { ...c, kbd: false }); }}
         className="overflow-x-auto overflow-y-hidden rounded-lg border outline-none"
       >
       <div className="w-max min-w-full">
@@ -592,7 +592,7 @@ export function StaffLaneGrid({
                   <span className="block truncate">
                     {c.staff.firstName} {span === "day" ? c.staff.lastName : ""}
                   </span>
-                  {c.staff.closed ? <ClosedLaneLabel firstName={c.staff.firstName} canManageStaff={staffYouManage.includes(c.staff.id)} /> : c.off && <DayOffLaneLabel firstName={c.staff.firstName} off={c.off} />}
+                  {c.staff.closed ? <ClosedLaneLabel firstName={c.staff.firstName} canManageStaff={staffYouManage.includes(c.staff.id)} open={cursor?.kbd && cursor.col === ci} /> : c.off && <DayOffLaneLabel firstName={c.staff.firstName} off={c.off} open={cursor?.kbd && cursor.col === ci} />}
                 </div>
               );
             })}

@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { describe, it, expect, vi, beforeEach } from "vitest";
+import { describe, it, expect, vi, beforeAll, beforeEach } from "vitest";
 import { render, screen, fireEvent, waitFor, within } from "@testing-library/react";
 
 const mockSave = vi.fn();
@@ -41,6 +41,13 @@ async function clickRemove(): Promise<void> {
   fireEvent.click(button);
 }
 
+// What jsdom lacks for the role pickers (Radix Select), set once for the whole file
+beforeAll((): void => {
+  Element.prototype.hasPointerCapture = (): boolean => false;
+  Element.prototype.releasePointerCapture = (): void => {};
+  Element.prototype.scrollIntoView = (): void => {};
+});
+
 describe("StaffBranchesEditor", () => {
   it("shows a branch the viewer can't change as locked, with their place there", () => {
     render(<StaffBranchesEditor userId="sara" personName="Sara" rows={rows} timezone="UTC" />);
@@ -60,10 +67,18 @@ describe("StaffBranchesEditor", () => {
     expect(mockToastSuccess).toHaveBeenCalledWith("Sara is Staff at South, and can't be booked there.");
   });
 
-  it("adds them at a branch with Staff and bookings on by default", async () => {
+  it("adds them at a branch once a role is picked (none is picked for you), with bookings on by default", async () => {
     render(<StaffBranchesEditor userId="sara" personName="Sara" rows={rows} timezone="UTC" />);
     const north = within(card("North"));
     fireEvent.click(north.getByRole("checkbox"));
+    expect(north.queryByText("Pick a role.")).toBeNull(); // nothing said before Save is pressed
+    fireEvent.click(north.getByRole("button", { name: "Save" })); // no role yet: refused, said under the box, and moved there
+    expect(north.getByText("Pick a role.")).toBeTruthy();
+    expect(document.activeElement).toBe(north.getByRole("combobox"));
+    expect(mockSave).not.toHaveBeenCalled();
+    fireEvent.pointerDown(north.getByRole("combobox"), { button: 0, ctrlKey: false, pointerType: "mouse" });
+    fireEvent.click(screen.getByRole("option", { name: "Staff" }));
+    expect(north.queryByText("Pick a role.")).toBeNull(); // gone once one is picked
     fireEvent.click(north.getByRole("button", { name: "Save" }));
     await waitFor(() => expect(mockSave).toHaveBeenCalledWith({ userId: "sara", salonId: "north", roleId: "r_staff", isServiceProvider: true }));
     expect(mockToastSuccess).toHaveBeenCalledWith("Sara now works at North as Staff and can be booked there.");
@@ -134,9 +149,6 @@ describe("StaffBranchesEditor", () => {
   });
 
   it("won't remove them while they have bookings to come there, counts down as those are reassigned, then allows it", async () => {
-    Element.prototype.hasPointerCapture = (): boolean => false;
-    Element.prototype.releasePointerCapture = (): void => {};
-    Element.prototype.scrollIntoView = (): void => {};
     mockUpcoming.mockResolvedValue({ success: true, data: { total: 2, hasMore: false, items: [booking("a1", "Maria Garcia"), booking("a2", "Ana Ruiz")], reassignTo: [{ id: "liam", name: "Liam Brown" }] } });
     mockReassign.mockResolvedValue({ success: true, data: { toName: "Liam Brown" } });
     render(<StaffBranchesEditor userId="sara" personName="Sara" rows={rows} timezone="UTC" />);

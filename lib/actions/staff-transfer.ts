@@ -5,10 +5,11 @@ import { z } from "zod";
 import { prisma } from "@/lib/prisma";
 import { checkAuth } from "@/lib/auth-helpers";
 import { ActionResult } from "@/lib/types";
-import { branchAuthorities, branchPlaceRefusal, isCoOwner, loadOrg, mayAssignRole, mayManageMember, maySwitchOwnBookings } from "@/lib/branch-authority";
+import { branchAuthorities, branchPlaceRefusal, isCoOwner, loadOrg, lockStaffPlaces, mayAssignRole, mayManageMember, maySwitchOwnBookings } from "@/lib/branch-authority";
 import { upcomingBookingsWhere } from "@/lib/upcoming-bookings";
 import { orgUserWithPhone, phoneKey } from "@/lib/staff-identity";
 import { logAudit } from "./audit";
+import { getOrganizationSalonIds } from "./branch";
 import { lockStaffSchedule } from "@/lib/schedule-conflicts";
 
 /** One branch of the organization, as the staff profile's Branches section shows it for one person. */
@@ -96,7 +97,8 @@ export async function getStaffBranches(userId?: string): Promise<ActionResult<St
 }
 
 const idSchema = z.string().min(1);
-const branchPlaceSchema = z.object({ userId: idSchema, salonId: idSchema, roleId: idSchema.optional(), isServiceProvider: z.boolean().optional() });
+// addOnly: only a new place, never an edit of one (so two adds at once can't turn the second into an edit of the first)
+const branchPlaceSchema = z.object({ userId: idSchema, salonId: idSchema, roleId: idSchema.optional(), isServiceProvider: z.boolean().optional(), addOnly: z.boolean().optional() });
 
 /**
  * Add someone to a branch of your organization, or change their role or "Takes bookings" there. When
@@ -108,6 +110,7 @@ export async function saveStaffBranch(raw: {
   salonId: string;
   roleId?: string;
   isServiceProvider?: boolean;
+  addOnly?: boolean;
 }): Promise<ActionResult<{ id: string }>> {
   const authResult = await checkAuth("staff:view");
   if (!authResult) return { success: false, error: "Unauthorized" };
@@ -119,20 +122,24 @@ export async function saveStaffBranch(raw: {
     const org = await loadOrg(authResult.salonId);
     if (!org) return { success: false, error: "Salon not found" };
     const ids = org.branches.map((b) => b.id);
+    const everyBranch = await getOrganizationSalonIds(authResult.salonId); // someone only at a closed branch is still yours
     const user = await prisma.user.findUnique({
       where: { id: asked.userId },
       select: { id: true, firstName: true, lastName: true, email: true, isSuperAdmin: true, isActive: true },
     });
     const inOrg = user && !user.isSuperAdmin
-      ? await prisma.userSalon.findFirst({ where: { userId: asked.userId, salonId: { in: ids }, isActive: true, user: { isSuperAdmin: false } }, select: { id: true } })
+      ? await prisma.userSalon.findFirst({ where: { userId: asked.userId, salonId: { in: everyBranch }, isActive: true, user: { isSuperAdmin: false } }, select: { id: true } })
       : null;
     if (!user || !inOrg) return { success: false, error: "User is not a member of your organization" };
+    if (!ids.includes(asked.salonId)) return { success: false, error: "That branch is not in your organization" }; // before anything is read there
 
     const existing = await prisma.userSalon.findUnique({
       where: { userId_salonId: { userId: asked.userId, salonId: asked.salonId } },
       select: { id: true, isActive: true, roleDefinitionId: true, isServiceProvider: true, roleDefinition: { select: { slug: true, isSystem: true } } },
     });
     const current = existing?.isActive ? existing : null;
+    // A place made meanwhile is caught here or, after this read, by the check under the lock below
+    if (asked.addOnly && current) return { success: false, error: "This person already works there." };
     const roleId = asked.roleId ?? current?.roleDefinitionId;
     if (!roleId) return { success: false, error: "Pick a role." };
     const input = { ...asked, roleId, isServiceProvider: asked.isServiceProvider ?? current?.isServiceProvider ?? true };
@@ -143,15 +150,16 @@ export async function saveStaffBranch(raw: {
     const data = { roleDefinitionId: input.roleId, isServiceProvider: input.isServiceProvider, isActive: true };
     // Under the same per-person lock as removing, and only if their place is as we read it: a removal made
     // meanwhile must not be undone by this save
-    const saved = await prisma.$transaction(async (tx): Promise<{ id: string } | null> => {
-      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${"staff-branches"}), hashtext(${input.userId}))`;
+    const saved = await prisma.$transaction(async (tx): Promise<{ id: string } | "added meanwhile" | null> => {
+      await lockStaffPlaces(tx, input.userId);
       const now = await tx.userSalon.findUnique({ where: { userId_salonId: { userId: input.userId, salonId: input.salonId } }, select: { id: true, isActive: true, roleDefinitionId: true, isServiceProvider: true } });
       const was = (r: typeof now): string => (r?.isActive ? `${r.roleDefinitionId}|${r.isServiceProvider}` : "none");
-      if (was(now) !== was(current)) return null;
+      if (was(now) !== was(current)) return asked.addOnly && now?.isActive ? "added meanwhile" : null; // e.g. "Add" pressed twice
       return now // a row may exist even when no place does (removed earlier, maybe meanwhile): reuse it
         ? tx.userSalon.update({ where: { id: now.id }, data, select: { id: true } })
         : tx.userSalon.create({ data: { userId: input.userId, salonId: input.salonId, ...data }, select: { id: true } });
     });
+    if (saved === "added meanwhile") return { success: false, error: "This person already works there." };
     if (!saved) return { success: false, error: "Their role or bookings setting changed in the meantime. Refresh the page and try again." };
 
     const branchName = org.branches.find((b) => b.id === input.salonId)!.name;
@@ -189,14 +197,32 @@ export interface ExistingPerson {
   firstName: string;
   /** Which detail matched. Either means they already have an account: an email or phone belongs to one person. */
   matchedBy: "email" | "phone";
-  /** The branches they work at, by name. */
-  branches: string[];
-  /** The same branches, by id: "Add" skips the ones they already work at. */
-  branchIds: string[];
   worksHere: boolean;
+  /**
+   * Whether you could also add them to another branch afterwards: one where you may add staff and they don't work yet.
+   * Only this yes or no is sent, never where they work: you may not manage those branches.
+   */
+  canAddElsewhere: boolean;
   isActive: boolean;
   /** The branch you're using, to add them to. */
   here: { id: string; name: string };
+}
+
+/** Is there a branch, other than `hereId` and those they work at, where you may give someone a role? */
+async function mayAddElsewhere(
+  authResult: NonNullable<Awaited<ReturnType<typeof checkAuth>>>,
+  org: NonNullable<Awaited<ReturnType<typeof loadOrg>>>,
+  hereId: string,
+  worksAt: Set<string>
+): Promise<boolean> {
+  const others = org.branches.filter((b) => b.id !== hereId && !worksAt.has(b.id)).map((b) => b.id);
+  if (others.length === 0) return false;
+  const [authorities, rolesAt] = await Promise.all([branchAuthorities(authResult, org.rootId, others), rolesAtBranches(others)]);
+  for (const id of others) {
+    // Lowest roles first: the likeliest to be yours to give, so this usually stops at the first one
+    for (const r of [...rolesAt(id)].reverse()) if (await mayAssignRole(authorities.get(id)!, r.id)) return true;
+  }
+  return false;
 }
 
 /**
@@ -216,7 +242,8 @@ export async function findExistingStaff(raw: { email?: string; phone?: string })
   try {
     const org = await loadOrg(authResult.salonId);
     if (!org) return { success: false, error: "Salon not found" };
-    const ids = org.branches.map((b) => b.id);
+    // Searched across every branch, closed ones too: the same people "Add Staff" refuses a second account for
+    const ids = await getOrganizationSalonIds(authResult.salonId);
     const inOrg = { isSuperAdmin: false, userSalons: { some: { salonId: { in: ids }, isActive: true } } };
     let matchedBy: ExistingPerson["matchedBy"] = "email";
     let found = email ? await prisma.user.findFirst({ where: { ...inOrg, email: { equals: email, mode: "insensitive" } }, select: { id: true } }) : null;
@@ -227,9 +254,12 @@ export async function findExistingStaff(raw: { email?: string; phone?: string })
     if (!found) return { success: true, data: null };
     const person = await prisma.user.findUniqueOrThrow({
       where: { id: found.id },
-      select: { id: true, firstName: true, lastName: true, isActive: true, userSalons: { where: { salonId: { in: ids }, isActive: true }, select: { salonId: true, salon: { select: { name: true } } } } },
+      select: { id: true, firstName: true, lastName: true, isActive: true, userSalons: { where: { salonId: { in: ids }, isActive: true }, select: { salonId: true } } },
     });
     const here = org.branches.find((b) => b.id === authResult.salonId)!;
+    const worksAt = new Set(person.userSalons.map((m) => m.salonId));
+    // Only asked when it's shown: someone who can be added here (not already here, account active)
+    const canAddElsewhere = !worksAt.has(here.id) && person.isActive && (await mayAddElsewhere(authResult, org, here.id, worksAt));
     return {
       success: true,
       data: {
@@ -237,9 +267,8 @@ export async function findExistingStaff(raw: { email?: string; phone?: string })
         name: `${person.firstName} ${person.lastName}`,
         firstName: person.firstName,
         matchedBy,
-        branches: person.userSalons.map((m) => m.salon.name),
-        branchIds: person.userSalons.map((m) => m.salonId),
-        worksHere: person.userSalons.some((m) => m.salonId === authResult.salonId),
+        worksHere: worksAt.has(here.id),
+        canAddElsewhere,
         isActive: person.isActive,
         here: { id: here.id, name: here.name },
       },
@@ -260,9 +289,9 @@ export async function assignStaffToBranch(
   const authResult = await checkAuth("staff:view");
   if (!authResult) return { success: false, error: "Unauthorized" };
   if (![userId, targetSalonId, roleDefinitionId].every((v) => idSchema.safeParse(v).success) || typeof isServiceProvider !== "boolean") return { success: false, error: "Invalid request" };
-  const already = await prisma.userSalon.findFirst({ where: { userId, salonId: targetSalonId, isActive: true, user: { isSuperAdmin: false } }, select: { id: true } });
-  if (already) return { success: false, error: "This person already works there." };
-  return saveStaffBranch({ userId, salonId: targetSalonId, roleId: roleDefinitionId, isServiceProvider });
+  // "Already works there" is decided inside the save, after it has checked the branch is in your organization
+  // (so nothing is said about branches outside it) and under its lock (so a second add can't overwrite the first)
+  return saveStaffBranch({ userId, salonId: targetSalonId, roleId: roleDefinitionId, isServiceProvider, addOnly: true });
 }
 
 /**
@@ -318,7 +347,7 @@ export async function removeStaffFromBranch(
     const ONLY_SALON = "Cannot remove user from their only salon. They must belong to at least one salon.";
     const refusal = await prisma.$transaction(async (tx): Promise<string | null> => {
       // One branch change for this person at a time, so two removals can't each count the other's branch
-      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${"staff-branches"}), hashtext(${userId}))`;
+      await lockStaffPlaces(tx, userId);
       // Ensure user has at least one other active salon, counted under the lock
       const otherSalons = await tx.userSalon.findMany({
         where: {
@@ -332,6 +361,10 @@ export async function removeStaffFromBranch(
         take: 1,
       });
       if (otherSalons.length === 0) return ONLY_SALON;
+      // Their place here, held before bookings are counted: a booking being saved for them holds it too, so it's
+      // counted below, or it sees they've gone. And still as judged above: a role change meanwhile is judged again.
+      const [place] = await tx.$queryRaw<{ roleDefinitionId: string; isActive: boolean }[]>`SELECT "roleDefinitionId", "isActive" FROM user_salons WHERE id = ${userSalon.id} FOR UPDATE`;
+      if (!place?.isActive || place.roleDefinitionId !== userSalon.roleDefinitionId) return "Their role here changed in the meantime. Refresh the page and try again.";
       // Bookings already made with them there would be left with nobody to see them through
       const upcoming = await tx.appointment.count({ where: upcomingBookingsWhere(userId, salonId, new Date()) });
       if (upcoming > 0) {

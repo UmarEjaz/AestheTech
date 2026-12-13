@@ -161,7 +161,7 @@ export default async function StaffDetailPage({
         </div>
 
         {timeOff.success && (
-          <StaffTimeOffCard staffId={user.id} personName={user.firstName} items={timeOff.data} canAdd={timeOffCan.canAdd} canRemove={timeOffCan.canRemove} timezone={tz} />
+          <StaffTimeOffCard staffId={user.id} personName={user.firstName} items={timeOff.data.items} hasMore={timeOff.data.hasMore} canAdd={timeOffCan.canAdd} canRemove={timeOffCan.canRemove} timezone={tz} />
         )}
 
         {/* Recent Appointments */}

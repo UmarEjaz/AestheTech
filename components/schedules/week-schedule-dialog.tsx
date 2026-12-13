@@ -34,6 +34,9 @@ export function WeekScheduleDialog({ target, onClose, onSaved }: WeekScheduleDia
   const { week } = editor;
   const [saving, setSaving] = useState(false);
   const problems = dayProblems(week);
+  const allOff = shiftsFromWeek(week).length === 0; // can't be saved: see weekScheduleSchema
+  // No hours yet (bookable any time): a plain prompt to start, not a warning about something they haven't done
+  const startedEmpty = !target.shifts.some((s) => s.isAvailable);
 
   async function save(): Promise<void> {
     setSaving(true);
@@ -120,10 +123,17 @@ export function WeekScheduleDialog({ target, onClose, onSaved }: WeekScheduleDia
               </div>
             );
           })}
+          {/* "w-0 min-w-full": a note wraps to the width the days' rows give the dialog, and never widens it */}
+          {allOff && startedEmpty && <p className="w-0 min-w-full text-sm text-muted-foreground">Turn on the days {target.name} works to set their availability.</p>}
+          {allOff && !startedEmpty && (
+            <p role="alert" className="w-0 min-w-full text-sm text-destructive">
+              Every day is currently off, so {target.name} can&apos;t receive any bookings. Turn on at least one day. To stop {target.name}&apos;s bookings at this branch, turn off &quot;Takes bookings&quot; on their profile under Staff. For a holiday, add time off.
+            </p>
+          )}
         </div>
         <DialogFooter>
           <Button variant="ghost" onClick={onClose} disabled={saving}>Cancel</Button>
-          <Button onClick={save} disabled={saving || problems.some((p) => p !== null)}>{saving ? "Saving..." : "Save Week Schedule"}</Button>
+          <Button onClick={save} disabled={saving || allOff || problems.some((p) => p !== null)}>{saving ? "Saving..." : "Save Week Schedule"}</Button>
         </DialogFooter>
       </DialogContent>
     </Dialog>

@@ -1,22 +1,25 @@
-import { describe, it, expect, vi, beforeEach } from "vitest";
+import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 
 // Repeat bookings follow the same "who can be booked here" rule as single bookings: the person must work at
 // this branch and take bookings here (verifyStaffProviders), for a new series, a change of staff, and extending.
-const { db, mockVerify, mockWorks } = vi.hoisted(() => ({
+const { db, mockVerify, mockWorks, mockHold } = vi.hoisted(() => ({
   mockVerify: vi.fn(),
+  mockHold: vi.fn(async () => undefined), // each date's save holds its provider's place at the branch
   mockWorks: Object.assign(vi.fn(async () => true), { why: vi.fn(async (): Promise<string | null> => null) }),
   db: {
     client: { findFirst: vi.fn() },
     service: { findFirst: vi.fn() },
-    recurringAppointmentSeries: { findFirst: vi.fn(), create: vi.fn(), update: vi.fn() },
+    recurringAppointmentSeries: { findFirst: vi.fn(), findUnique: vi.fn(), create: vi.fn(), update: vi.fn(), delete: vi.fn() },
     user: { findUnique: vi.fn() },
     recurringSeriesAuditLog: { create: vi.fn() },
     settings: { findFirst: vi.fn() },
-    appointment: { findFirst: vi.fn(async () => null), findMany: vi.fn(async () => []), update: vi.fn() },
+    appointment: { findFirst: vi.fn(async () => null), findMany: vi.fn(async () => []), update: vi.fn(), create: vi.fn(), deleteMany: vi.fn() },
+    // A callback runs against the same fake; a list of writes is all done together
+    $transaction: vi.fn(async (fn: ((tx: unknown) => Promise<unknown>) | Promise<unknown>[]) => (Array.isArray(fn) ? Promise.all(fn) : fn(db))),
   },
 }));
 vi.mock("@/lib/prisma", () => ({ prisma: db }));
-vi.mock("@/lib/staff-providers", () => ({ verifyStaffProviders: (...a: unknown[]) => mockVerify(...a) }));
+vi.mock("@/lib/staff-providers", () => ({ verifyStaffProviders: (...a: unknown[]) => mockVerify(...a), holdStaffAtBranch: (...a: unknown[]) => mockHold(...(a as [])), StaffGone: class extends Error { constructor() { super("Someone on this booking no longer works at this branch. Refresh the page and pick someone else."); } } }));
 vi.mock("@/lib/auth-helpers", () => ({ checkAuth: vi.fn(async () => ({ userId: "me", role: "admin", roleId: "admin", salonId: "main", isSuperAdmin: false })) }));
 vi.mock("@/lib/actions/settings", () => ({ getTimezone: vi.fn(async () => "UTC") }));
 vi.mock("./branch", () => ({ getOrganizationSalonIds: vi.fn(async () => ["main"]) }));
@@ -24,6 +27,7 @@ vi.mock("@/lib/staff-hours", () => ({ worksCheckFor: vi.fn(() => mockWorks) }));
 vi.mock("next/cache", () => ({ revalidatePath: vi.fn() }));
 vi.mock("./audit", () => ({ logAudit: vi.fn() }));
 
+import { StaffGone } from "@/lib/staff-providers";
 import { createRecurringSeries, extendSeries, previewRecurringConflicts, updateRecurringSeries, updateSeriesAppointments } from "./recurring-series";
 
 const refused = { ok: false, error: "Staff member not found, inactive, or doesn't take bookings" };
@@ -60,6 +64,45 @@ describe("repeat bookings and who can be booked", () => {
   });
 });
 
+describe("a new series whose person is removed from the branch while it's being saved", () => {
+  it("keeps none of it and says so, since every later date would fail too", async () => {
+    mockVerify.mockResolvedValue({ ok: true });
+    db.recurringAppointmentSeries.create.mockResolvedValue({ id: "new" });
+    mockHold.mockResolvedValueOnce(undefined).mockRejectedValueOnce(new (await import("@/lib/staff-providers")).StaffGone());
+    const input = { clientId: "c1", serviceId: "sv1", staffId: "emma", pattern: "WEEKLY", timeOfDay: "10:00", dayOfWeek: 2, startDate: new Date("2027-01-01T00:00:00Z"), endType: "AFTER_COUNT", endAfterCount: 4 };
+    const result = await createRecurringSeries(input as Parameters<typeof createRecurringSeries>[0]);
+    expect(result).toEqual({ success: false, error: expect.stringContaining("was removed from this branch while the series was being saved, so nothing was saved") });
+    expect(db.appointment.create).toHaveBeenCalledTimes(1); // the first date was saved before they were removed...
+    expect(db.appointment.deleteMany).toHaveBeenCalledWith({ where: { seriesId: "new" } }); // ...and is taken away again, with the series
+    expect(db.recurringAppointmentSeries.delete).toHaveBeenCalledWith({ where: { id: "new" } });
+  });
+
+  it("drops it too when the alternative for a date is the series' own person, who was removed", async () => {
+    mockVerify.mockResolvedValue({ ok: true });
+    db.recurringAppointmentSeries.create.mockResolvedValue({ id: "new" });
+    mockHold.mockRejectedValueOnce(new (await import("@/lib/staff-providers")).StaffGone());
+    const alt = { date: new Date("2027-01-05T00:00:00Z"), startTime: new Date("2027-01-05T11:00:00Z"), endTime: new Date("2027-01-05T11:30:00Z"), staffId: "emma", staffName: "Emma Wilson" };
+    const input = { clientId: "c1", serviceId: "sv1", staffId: "emma", pattern: "WEEKLY", timeOfDay: "10:00", dayOfWeek: 2, startDate: new Date("2027-01-01T00:00:00Z"), endType: "AFTER_COUNT", endAfterCount: 1, selectedAlternatives: [{ originalDate: new Date("2027-01-05T10:00:00Z"), alternative: alt }] };
+    expect((await createRecurringSeries(input as Parameters<typeof createRecurringSeries>[0])).success).toBe(false);
+    expect(db.recurringAppointmentSeries.delete).toHaveBeenCalledWith({ where: { id: "new" } });
+  });
+
+  it("when only the person picked as an alternative for one date was removed, skips just that date and keeps the rest", async () => {
+    mockVerify.mockResolvedValue({ ok: true });
+    db.recurringAppointmentSeries.create.mockResolvedValue({ id: "new" });
+    db.recurringAppointmentSeries.update.mockResolvedValue({});
+    db.recurringAppointmentSeries.findUnique.mockResolvedValue({ id: "new" });
+    mockHold.mockRejectedValueOnce(new (await import("@/lib/staff-providers")).StaffGone()); // the first date: Liam, the alternative
+    const alt = { date: new Date("2027-01-05T00:00:00Z"), startTime: new Date("2027-01-05T11:00:00Z"), endTime: new Date("2027-01-05T11:30:00Z"), staffId: "liam", staffName: "Liam Brown" };
+    const input = { clientId: "c1", serviceId: "sv1", staffId: "emma", pattern: "WEEKLY", timeOfDay: "10:00", dayOfWeek: 2, startDate: new Date("2027-01-01T00:00:00Z"), endType: "AFTER_COUNT", endAfterCount: 3, selectedAlternatives: [{ originalDate: new Date("2027-01-05T10:00:00Z"), alternative: alt }] };
+    const result = await createRecurringSeries(input as Parameters<typeof createRecurringSeries>[0]);
+    if (!result.success) throw new Error(result.error);
+    expect(result.data.skippedDates).toEqual([{ date: "Jan 5, 2027", reason: "The staff member no longer works at this branch" }]);
+    expect(result.data.createdCount).toBe(2);
+    expect(db.recurringAppointmentSeries.delete).not.toHaveBeenCalled();
+  });
+});
+
 describe("moving a series' coming bookings to someone else", () => {
   it("moves only the ones that change hands, remembering who had each, and leaves the rest unchecked", async () => {
     mockVerify.mockResolvedValue({ ok: true });
@@ -71,20 +114,52 @@ describe("moving a series' coming bookings to someone else", () => {
     expect(db.appointment.update).toHaveBeenCalledTimes(1);
     expect(db.appointment.update).toHaveBeenCalledWith({ where: { id: "a1" }, data: expect.objectContaining({ pastStaffIds: ["emma"] }) });
     // Whether the new person is free is checked at every branch of the organization
-    expect((db.appointment.findFirst.mock.calls as unknown as [{ where: { salon: { OR: object[] } } }][])[0][0].where.salon.OR).toEqual(expect.arrayContaining([{ id: "main" }]));
+    expect((db.appointment.findMany.mock.calls as unknown as [{ where: { salon: { OR: object[] } } }][])[0][0].where.salon.OR).toEqual(expect.arrayContaining([{ id: "main" }]));
   });
 
   it("a time change moves each booking's busy window too, checked for whoever is on that booking now", async () => {
     const at = new Date("2027-01-05T10:00:00Z");
-    db.recurringAppointmentSeries.findFirst.mockResolvedValue({ id: "s1", staffId: "emma", isActive: true, bufferMinutes: 0, appointments: [{ id: "a2", startTime: at, endTime: new Date(at.getTime() + 1_800_000), pastStaffIds: ["emma"], services: [{ staffId: "liam" }] }], exceptions: [], service: { duration: 30, price: 20 } });
+    db.recurringAppointmentSeries.findFirst.mockResolvedValue({ id: "s1", staffId: "emma", isActive: true, bufferMinutes: 0, appointments: [{ id: "a2", startTime: at, endTime: new Date(at.getTime() + 1_800_000), pastStaffIds: ["emma"], services: [{ id: "l1", staffId: "liam" }] }], exceptions: [], service: { duration: 30, price: 20 } });
     db.recurringAppointmentSeries.update.mockResolvedValue({});
     db.settings.findFirst.mockResolvedValue({ timezone: "UTC" });
     expect((await updateSeriesAppointments("s1", { timeOfDay: "14:00" })).success).toBe(true);
     const start = new Date("2027-01-05T14:00:00Z");
     const end = new Date("2027-01-05T14:30:00Z");
-    expect(db.appointment.update).toHaveBeenCalledWith({ where: { id: "a2" }, data: { startTime: start, endTime: end, services: { updateMany: { where: {}, data: { segmentStart: start, segmentEnd: end } } } } });
+    expect(db.appointment.update).toHaveBeenCalledWith({ where: { id: "a2" }, data: { startTime: start, endTime: end, services: { update: [{ where: { id: "l1" }, data: { segmentStart: start, segmentEnd: end } }] } } });
     // Liam has it now, so Liam (not the series' Emma) is the one checked at 14:00
     expect(mockWorks).toHaveBeenCalledWith("liam", start.getTime(), end.getTime());
+  });
+
+  it("counts someone busy only during their own part of another booking, not the whole of it", async () => {
+    const at = new Date("2027-01-05T10:00:00Z");
+    const occurrence = (): object => ({ id: "s1", staffId: "emma", isActive: true, bufferMinutes: 0, appointments: [{ id: "a2", startTime: at, endTime: new Date(at.getTime() + 1_800_000), pastStaffIds: [], services: [{ id: "l1", staffId: "liam" }] }], exceptions: [], service: { duration: 30, price: 20 } });
+    db.recurringAppointmentSeries.findFirst.mockResolvedValue(occurrence());
+    db.recurringAppointmentSeries.update.mockResolvedValue({});
+    db.settings.findFirst.mockResolvedValue({ timezone: "UTC" });
+    // Another booking 13:30–14:30: Liam does its first half only, so 14:00 is free for him
+    const other = (first: string, second: string): never[] => [{ startTime: new Date("2027-01-05T13:30:00Z"), services: [{ staffId: first, duration: 30 }, { staffId: second, duration: 30 }] }] as never[];
+    db.appointment.findMany.mockResolvedValueOnce(other("liam", "zoe"));
+    expect(await updateSeriesAppointments("s1", { timeOfDay: "14:00" })).toMatchObject({ success: true, data: { skippedDueToConflict: [] } });
+    // ...but when he does its second half, he's busy then
+    db.appointment.findMany.mockResolvedValueOnce(other("zoe", "liam"));
+    expect(await updateSeriesAppointments("s1", { timeOfDay: "14:00" })).toMatchObject({ success: true, data: { skippedDueToConflict: ["Jan 5, 2027"] } });
+  });
+
+  it("a booking with two parts keeps each part's own window when the time moves, and each person is checked for theirs", async () => {
+    const at = new Date("2027-01-05T10:00:00Z");
+    const t = (h: number, m = 0): Date => new Date(Date.UTC(2027, 0, 5, h, m));
+    const services = [{ id: "p1", staffId: "emma", segmentStart: t(10), segmentEnd: t(10, 30) }, { id: "p2", staffId: "liam", segmentStart: t(10, 30), segmentEnd: t(11) }];
+    db.recurringAppointmentSeries.findFirst.mockResolvedValue({ id: "s1", staffId: "emma", isActive: true, bufferMinutes: 0, appointments: [{ id: "a3", startTime: at, endTime: t(11), pastStaffIds: [], services }], exceptions: [], service: { duration: 30, price: 20 } });
+    db.recurringAppointmentSeries.update.mockResolvedValue({});
+    db.settings.findFirst.mockResolvedValue({ timezone: "UTC" });
+    expect((await updateSeriesAppointments("s1", { timeOfDay: "14:00" })).success).toBe(true);
+    expect(db.appointment.update.mock.calls[0][0].data).toMatchObject({ startTime: t(14), endTime: t(15) });
+    expect(db.appointment.update.mock.calls[0][0].data.services).toEqual({ update: [
+      { where: { id: "p1" }, data: { segmentStart: t(14), segmentEnd: t(14, 30) } },
+      { where: { id: "p2" }, data: { segmentStart: t(14, 30), segmentEnd: t(15) } },
+    ] });
+    expect(mockWorks).toHaveBeenCalledWith("emma", t(14).getTime(), t(14, 30).getTime());
+    expect(mockWorks).toHaveBeenCalledWith("liam", t(14, 30).getTime(), t(15).getTime());
   });
 
   it("skips a date the database refuses as a double-booking made meanwhile, and carries on", async () => {
@@ -99,9 +174,30 @@ describe("moving a series' coming bookings to someone else", () => {
     expect(db.appointment.update).toHaveBeenCalledTimes(2); // the second date still moved
     expect(JSON.stringify(result)).toContain("Jan 5, 2027");
   });
+
+  it("says so, and moves nothing, when the person picked was removed from the branch while it was saving", async () => {
+    mockVerify.mockResolvedValue({ ok: true });
+    const at = new Date("2027-01-05T10:00:00Z");
+    db.recurringAppointmentSeries.findFirst.mockResolvedValue({ id: "s1", staffId: "emma", isActive: true, bufferMinutes: 0, appointments: [{ id: "a1", startTime: at, endTime: new Date(at.getTime() + 1_800_000), pastStaffIds: [], services: [{ staffId: "emma" }] }], exceptions: [], service: { duration: 30, price: 20 } });
+    mockHold.mockRejectedValueOnce(new StaffGone());
+    const result = await updateSeriesAppointments("s1", { staffId: "liam" });
+    expect(result).toEqual({ success: false, error: "Someone on this booking no longer works at this branch. Refresh the page and pick someone else." });
+    expect(mockHold).toHaveBeenCalledWith(expect.anything(), ["liam"], "main");
+    // The series itself goes back to Emma, as its bookings stayed with her
+    expect(db.recurringAppointmentSeries.update).toHaveBeenLastCalledWith({ where: { id: "s1" }, data: { staffId: "emma" } });
+  });
 });
 
 describe("repeat bookings on a day the person isn't working", () => {
+  // Its dates are fixed, so "now" is too: a date already past would make no bookings at all
+  beforeEach((): void => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2026-12-01T08:00:00Z"));
+  });
+  afterEach((): void => {
+    vi.useRealTimers();
+  });
+
   it("says why in the same words as a single booking: their name, and their time off or hours", async () => {
     db.user.findUnique.mockResolvedValue({ firstName: "Emma", lastName: "Wilson" });
     db.settings.findFirst.mockResolvedValue({ timezone: "UTC", businessHoursStart: "09:00", businessHoursEnd: "17:00" });
@@ -110,5 +206,17 @@ describe("repeat bookings on a day the person isn't working", () => {
     const result = await previewRecurringConflicts({ clientId: "c1", serviceId: "sv1", staffId: "emma", pattern: "WEEKLY", timeOfDay: "10:00", dayOfWeek: 6, endType: "AFTER_COUNT", endAfterCount: 1, startDate: new Date("2026-12-12T00:00:00Z") } as Parameters<typeof previewRecurringConflicts>[0]);
     if (!result.success) throw new Error(result.error);
     expect(result.data.conflicts[0].reason).toBe("Emma Wilson is off on Sat 12 Dec (Holiday).");
+  });
+
+  it("suggests a time whose buffer runs past closing, as long as the service itself ends by then", async () => {
+    db.user.findUnique.mockResolvedValue({ firstName: "Emma", lastName: "Wilson" });
+    db.settings.findFirst.mockResolvedValue({ timezone: "UTC", businessHoursStart: "09:00", businessHoursEnd: "17:00" });
+    mockWorks.mockResolvedValueOnce(false).mockResolvedValue(true); // 16:00 is taken; the rest is free
+    // A 30-minute service plus a 30-minute buffer: at 16:30 the service ends at 17:00 (closing) and the buffer after it
+    const result = await previewRecurringConflicts({ clientId: "c1", serviceId: "sv1", staffId: "emma", pattern: "WEEKLY", timeOfDay: "16:00", dayOfWeek: 6, endType: "AFTER_COUNT", endAfterCount: 1, bufferMinutes: 30, startDate: new Date("2026-12-12T00:00:00Z") } as Parameters<typeof previewRecurringConflicts>[0]);
+    if (!result.success) throw new Error(result.error);
+    const times = result.data.conflicts[0].alternatives.map((a) => a.startTime.toISOString().slice(11, 16));
+    expect(times).toContain("16:30");
+    expect(times).not.toContain("17:00"); // the service itself would run past closing
   });
 });

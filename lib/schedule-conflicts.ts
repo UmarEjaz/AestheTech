@@ -1,5 +1,6 @@
 import "server-only";
 import type { Prisma } from "@prisma/client";
+import { TZDate } from "@date-fns/tz";
 
 // Overlap rules for staff shifts. One person can't work two shifts at once, at any branch, so these look
 // at all of the person's shifts, not only the current branch's.
@@ -21,38 +22,74 @@ export async function lockStaffSchedule(tx: Prisma.TransactionClient, staffId: s
   await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${"staff-schedule"}), hashtext(${staffId}))`;
 }
 
-/** Check for schedule time overlap — accepts a Prisma transaction client for atomic operations. Takes the
- *  person's lock (above) too, in case the caller hasn't. */
+interface WeeklyShift {
+  dayOfWeek: number;
+  startTime: string;
+  endTime: string;
+  tz: string; // its branch's timezone: shifts are set in local time
+}
+
+const DAY_MS = 86_400_000;
+/** When this weekly shift really happens, on each of its days in the year from `from` (a day either side too). */
+function occurrences(shift: WeeklyShift, from: Date): [number, number][] {
+  const [sh, sm] = shift.startTime.split(":").map(Number);
+  const [eh, em] = shift.endTime.split(":").map(Number);
+  const out: [number, number][] = [];
+  for (let d = -1; d <= 372; d++) {
+    const day = new Date(from.getTime() + d * DAY_MS);
+    if (day.getUTCDay() !== shift.dayOfWeek) continue;
+    const [y, m, date] = [day.getUTCFullYear(), day.getUTCMonth(), day.getUTCDate()];
+    out.push([new TZDate(y, m, date, sh, sm, shift.tz).getTime(), new TZDate(y, m, date, eh, em, shift.tz).getTime()]);
+  }
+  return out;
+}
+
+/**
+ * Do two weekly shifts overlap? At branches in one timezone, by their clock times. Across timezones (Monday
+ * 09:00 in Karachi is 04:00 in London), by when they really happen, week by week through the coming year, so
+ * clock changes on different dates in the two places are counted.
+ */
+export function weeklyShiftsOverlap(a: WeeklyShift, b: WeeklyShift, from: Date = new Date()): boolean {
+  if (a.tz === b.tz) return a.dayOfWeek === b.dayOfWeek && timeToMinutes(a.startTime) < timeToMinutes(b.endTime) && timeToMinutes(a.endTime) > timeToMinutes(b.startTime);
+  const bs = occurrences(b, from);
+  return occurrences(a, from).some(([s, e]) => bs.some(([os, oe]) => s < oe && e > os));
+}
+
+/**
+ * Check for schedule time overlap — accepts a Prisma transaction client for atomic operations. Takes the
+ * person's lock (above) too, in case the caller hasn't. `salonId`: the branch of the shift being saved;
+ * `isAvailable`: whether it's a working shift. At the same branch no two shifts may overlap at all; across
+ * branches only two working shifts clash (a shift marked "Off" isn't work). Turning an "Off" shift back on is a
+ * save with `isAvailable` true, so it's checked then.
+ */
 export async function checkScheduleConflictTx(
   tx: Prisma.TransactionClient,
+  salonId: string,
   staffId: string,
   dayOfWeek: number,
   startTime: string,
   endTime: string,
-  excludeId?: string
+  excludeId?: string,
+  isAvailable = true
 ): Promise<{ hasConflict: boolean; conflictWith?: string }> {
   await lockStaffSchedule(tx, staffId);
-  const startMinutes = timeToMinutes(startTime);
-  const endMinutes = timeToMinutes(endTime);
+  const here = await tx.settings.findUnique({ where: { salonId }, select: { timezone: true } });
+  const saving = { dayOfWeek, startTime, endTime, tz: here?.timezone || "UTC" };
 
+  // Every day of the week: in another timezone, a shift on another day can still be at the same moment
   const existing = await tx.schedule.findMany({
-    where: {
-      staffId,
-      dayOfWeek,
-      ...(excludeId && { id: { not: excludeId } }),
-    },
-    include: { salon: { select: { name: true } } },
+    where: { staffId, ...(excludeId && { id: { not: excludeId } }) },
+    include: { salon: { select: { name: true, settings: { select: { timezone: true } } } } },
   });
 
   for (const schedule of existing) {
-    const existStart = timeToMinutes(schedule.startTime);
-    const existEnd = timeToMinutes(schedule.endTime);
-
-    // Check overlap: two ranges overlap if start < otherEnd AND end > otherStart
-    if (startMinutes < existEnd && endMinutes > existStart) {
+    if (schedule.salonId !== salonId && !(isAvailable && schedule.isAvailable)) continue;
+    const tz = schedule.salon.settings?.timezone || "UTC";
+    if (weeklyShiftsOverlap(saving, { ...schedule, tz })) {
+      const clock = tz === saving.tz ? "" : ` (${schedule.salon.name} time)`;
       return {
         hasConflict: true,
-        conflictWith: `${schedule.startTime} - ${schedule.endTime} on ${DAY_NAMES[dayOfWeek]} at ${schedule.salon.name}`,
+        conflictWith: `${schedule.startTime} - ${schedule.endTime}${clock} on ${DAY_NAMES[schedule.dayOfWeek]} at ${schedule.salon.name}`,
       };
     }
   }
@@ -69,11 +106,12 @@ export class ScheduleRefusal extends Error {}
  */
 export async function assertNoClashElsewhere(
   tx: Prisma.TransactionClient,
+  salonId: string,
   staffId: string,
-  shifts: ReadonlyArray<{ dayOfWeek: number; startTime: string; endTime: string }>
+  shifts: ReadonlyArray<{ dayOfWeek: number; startTime: string; endTime: string; isAvailable?: boolean }>
 ): Promise<void> {
   for (const shift of shifts) {
-    const conflict = await checkScheduleConflictTx(tx, staffId, shift.dayOfWeek, shift.startTime, shift.endTime);
+    const conflict = await checkScheduleConflictTx(tx, salonId, staffId, shift.dayOfWeek, shift.startTime, shift.endTime, undefined, shift.isAvailable ?? true);
     if (conflict.hasConflict) {
       throw new ScheduleRefusal(`This overlaps a shift they already have (${conflict.conflictWith}).`);
     }

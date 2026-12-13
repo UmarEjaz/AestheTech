@@ -54,12 +54,32 @@ describe("StaffScheduleCard", () => {
     await waitFor(() => expect(mockToast.error).toHaveBeenCalledWith("You don't have permission to delete schedules"));
   });
 
+  it("won't save a week with every day off, and says what to do instead", async () => {
+    render(<StaffScheduleCard staffId="emma" fullName="Emma Wilson" shifts={[monday]} canEdit />);
+    fireEvent.click(screen.getByRole("button", { name: "Edit" }));
+    fireEvent.click(await screen.findByRole("switch", { name: "Enable Monday" })); // the only working day
+    expect(screen.getByRole("alert").textContent).toContain("Every day is currently off, so Emma Wilson can't receive any bookings.");
+    expect(screen.getByRole("alert").textContent).toContain('turn off "Takes bookings"');
+    expect(screen.getByRole("button", { name: "Save Week Schedule" }).hasAttribute("disabled")).toBe(true);
+    fireEvent.click(screen.getByRole("switch", { name: "Enable Monday" }));
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(screen.getByRole("button", { name: "Save Week Schedule" }).hasAttribute("disabled")).toBe(false);
+  });
+
+  it("for someone with no hours yet, asks for working days instead of warning about something not done", async () => {
+    render(<StaffScheduleCard staffId="emma" fullName="Emma Wilson" shifts={[]} canEdit />);
+    fireEvent.click(screen.getByRole("button", { name: "Edit" }));
+    expect(await screen.findByText("Turn on the days Emma Wilson works to set their availability.")).toBeTruthy();
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(screen.getByRole("button", { name: "Save Week Schedule" }).hasAttribute("disabled")).toBe(true);
+  });
+
   it("explains an empty schedule, and has no Edit for someone who can't change schedules", () => {
     const { unmount } = render(<StaffScheduleCard staffId="emma" fullName="Emma Wilson" shifts={[]} canEdit={false} />);
-    expect(screen.getByText("No hours set, so Emma Wilson can be booked any time the salon is open.")).toBeTruthy();
+    expect(screen.getByText("No working hours are set, so Emma Wilson can be booked any time the salon is open.")).toBeTruthy();
     expect(screen.queryByRole("button", { name: "Edit" })).toBeNull();
     unmount();
     render(<StaffScheduleCard staffId="emma" fullName="Emma Wilson" shifts={[{ ...monday, isAvailable: false }]} canEdit={false} />);
     expect(screen.getByText("Not working on any day.")).toBeTruthy();
   });
-});
+}, 30000); // many Radix pickers and form steps: slow when every test file runs at once

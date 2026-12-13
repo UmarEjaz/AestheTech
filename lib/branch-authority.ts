@@ -1,4 +1,5 @@
 import "server-only";
+import type { Prisma } from "@prisma/client";
 import { prisma } from "@/lib/prisma";
 import { canManageRole, hasPermission } from "@/lib/permissions";
 import { SYSTEM_ROLES } from "@/lib/roles";
@@ -77,6 +78,21 @@ export async function isCoOwner(userId: string, rootId: string): Promise<boolean
   return owner !== null;
 }
 
+/**
+ * One change to someone's branches at a time: adding them to a branch, removing them, changing their role there,
+ * and anything decided by where they work (time off, new branches' owners) take this first, until their save ends.
+ */
+export async function lockStaffPlaces(tx: Prisma.TransactionClient, userId: string): Promise<void> {
+  await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${"staff-branches"}), hashtext(${userId}))`;
+}
+
+/** Where someone works and as what, as one comparable value: read before a decision, and again under lockStaffPlaces. */
+export async function placesOf(db: Prisma.TransactionClient, userId: string): Promise<string> {
+  const rows = await db.userSalon.findMany({ where: { userId, isActive: true }, select: { salonId: true, roleDefinitionId: true }, orderBy: { salonId: "asc" } });
+  return rows.map((r) => `${r.salonId}:${r.roleDefinitionId}`).join(",");
+}
+export const PLACES_CHANGED = "Their branches or roles changed in the meantime. Refresh the page and try again.";
+
 export interface Org {
   rootId: string;
   branches: { id: string; name: string; parentSalonId: string | null }[];
@@ -119,10 +135,11 @@ export async function bookingsSwitchableAt(actor: Actor, salonId: string): Promi
   if (!salon) return [];
   const rootId = salon.parentSalonId ?? salon.id;
   const authority = (await branchAuthorities(actor, rootId, [salonId])).get(salonId)!;
-  if (!authority.manages && !authority.orgOwner) return [];
+  // Without a say over staff here, only their own row can remain (an Owner switches their own, even with "manage staff" taken away)
+  const ownOnly = !authority.manages && !authority.orgOwner;
   // Active accounts only: for someone deactivated, ticking "Can take bookings here" wouldn't bring them back
   const members = await prisma.userSalon.findMany({
-    where: { salonId, isActive: true, user: { isSuperAdmin: false, isActive: true } },
+    where: { salonId, isActive: true, user: { isSuperAdmin: false, isActive: true }, ...(ownOnly && { userId: actor.userId }) },
     select: { userId: true, roleDefinitionId: true, roleDefinition: { select: { slug: true, isSystem: true } } },
   });
   const coOwners = new Set(

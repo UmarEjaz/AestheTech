@@ -7,7 +7,7 @@ import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
-import { updateUser } from "@/lib/actions/user";
+import { updateStaffDetails } from "@/lib/actions/user";
 // Shown to touch screens always; on a mouse, when the box is hovered or the button is focused
 import { REVEAL_ON_HOVER } from "./reveal-on-hover";
 import { orOffline } from "@/lib/types";
@@ -27,17 +27,10 @@ type Details = Pick<EditablePerson, "firstName" | "lastName" | "email" | "phone"
 function useSaveDetails(person: EditablePerson): { save: (changes: Partial<Details>, done: string, onSaved: () => void) => void; isPending: boolean } {
   const [isPending, startTransition] = useTransition();
   function save(changes: Partial<Details>, done: string, onSaved: () => void): void {
-    const next = { ...person, ...changes };
     startTransition(async () => {
-      const result = await orOffline(
-        updateUser({
-          id: person.id,
-          firstName: next.firstName,
-          lastName: next.lastName,
-          email: next.email,
-          phone: next.phone ?? "",
-        })
-      );
+      // Only what this editor changed, so a save from the other editor at the same time isn't undone
+      const { phone, ...rest } = changes;
+      const result = await orOffline(updateStaffDetails({ id: person.id, ...rest, ...(phone !== undefined && { phone: phone ?? "" }) }));
       if (!result.success) {
         toast.error(result.error);
         return;

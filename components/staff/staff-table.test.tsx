@@ -25,7 +25,7 @@ import type { UserListItem } from "@/lib/actions/staff-list";
 
 const person = (id: string, firstName: string): UserListItem => ({
   id, firstName, lastName: "Test", email: `${id}@example.test`, phone: null, role: "staff", roleName: "Staff", roleColor: "#7c3aed",
-  isActive: true, createdAt: new Date("2026-11-07T10:00:00Z"), updatedAt: new Date("2026-11-07T10:00:00Z"), _count: { appointments: 0, sales: 0 },
+  isActive: true, createdAt: new Date("2026-11-07T10:00:00Z"), updatedAt: new Date("2026-11-07T10:00:00Z"), orgOwnerOver: false, _count: { appointments: 0, sales: 0 },
 });
 
 describe("the staff list", () => {
@@ -54,6 +54,21 @@ describe("the staff list", () => {
     expect(mockToast).toHaveBeenCalledWith("Emma Test is now inactive and can no longer sign in.");
   });
 
+  it("lets the organization's owner act on a branch's Owner (not a co-owner), as the server allows", () => {
+    const branchOwner = { ...person("omar", "Omar"), role: "owner", roleName: "Owner" };
+    const { unmount } = render(
+      <StaffTable initialUsers={[{ ...branchOwner, orgOwnerOver: true }]} initialTotal={1} initialPage={1} initialTotalPages={1}
+        canEdit currentUserId="sarah" currentUserRole="admin" timezone="UTC" fetchUsers={vi.fn()} />
+    );
+    expect((screen.getByTitle("Deactivate") as HTMLButtonElement).disabled).toBe(false);
+    unmount();
+    render(
+      <StaffTable initialUsers={[branchOwner]} initialTotal={1} initialPage={1} initialTotalPages={1}
+        canEdit currentUserId="sarah" currentUserRole="admin" timezone="UTC" fetchUsers={vi.fn()} />
+    );
+    expect((screen.getByTitle("Deactivate") as HTMLButtonElement).disabled).toBe(true); // outranked, and not the org owner
+  });
+
   it("activating asks with their name, then does it", async () => {
     mockToggle.mockResolvedValue({ success: true, data: { isActive: true } });
     render(
@@ -79,8 +94,16 @@ describe("the staff list", () => {
     expect(await screen.findByText(/Lisa Test/)).toBeTruthy();
     fireEvent.change(screen.getByPlaceholderText(/Search by name/), { target: { value: "" } });
     expect(fetchUsers).toHaveBeenLastCalledWith({ query: undefined, role: undefined, isActive: undefined, page: 1, limit: 15 });
-    fireEvent.click(screen.getByRole("button", { name: /Previous/ }));
-    await waitFor(() => expect(fetchUsers).toHaveBeenLastCalledWith({ query: undefined, role: undefined, isActive: undefined, page: 1, limit: 15 }));
+    // On page 2 (the reply above), Previous asks for page 1 once more and shows it
+    const previous = screen.getByRole("button", { name: /Previous/ });
+    await waitFor(() => expect((previous as HTMLButtonElement).disabled).toBe(false));
+    const before = fetchUsers.mock.calls.length;
+    fetchUsers.mockResolvedValueOnce({ success: true, data: { users: [person("emma", "Emma")], total: 16, page: 1, totalPages: 2 } });
+    fireEvent.click(previous);
+    await waitFor(() => expect(fetchUsers).toHaveBeenCalledTimes(before + 1));
+    expect(fetchUsers).toHaveBeenLastCalledWith({ query: undefined, role: undefined, isActive: undefined, page: 1, limit: 15 });
+    expect(await screen.findByText(/Emma Test/)).toBeTruthy();
+    expect(screen.getAllByText(/Page 1 of 2/).length).toBeGreaterThan(0);
   });
 
   it("deletes someone after asking, then reloads the list", async () => {

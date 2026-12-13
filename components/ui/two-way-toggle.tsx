@@ -32,7 +32,7 @@ export function TwoWayToggle({ label, left, right, value, onChange }: { label: s
   const onKeyDown = (e: KeyboardEvent<HTMLDivElement>): void => {
     if (!["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown"].includes(e.key)) return;
     e.preventDefault();
-    const next = e.key === "ArrowLeft" || e.key === "ArrowUp" ? "left" : "right";
+    const next = value === "left" ? "right" : "left"; // two options: every arrow moves to the other one
     onChange(next);
     e.currentTarget.querySelector<HTMLButtonElement>(`[data-side="${next}"]`)?.focus();
   };

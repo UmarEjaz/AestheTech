@@ -3,11 +3,11 @@
 import { useEffect, useState, useTransition, type ReactElement } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { Loader2, UserCheck } from "lucide-react";
+import { ArrowRight, Loader2 } from "lucide-react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { assignStaffToBranch, findExistingStaff, type ExistingPerson } from "@/lib/actions/staff-transfer";
-import type { NewStaffBranch } from "./new-staff-branches";
+import { BranchPlaceFields } from "./branch-place-fields";
 import { orOffline } from "@/lib/types";
 
 /**
@@ -35,68 +35,123 @@ export function useExistingPerson(email: string, phone: string): ExistingPerson 
   return found.key === key ? found.person : null;
 }
 
-interface ExistingPersonNoticeProps {
-  person: ExistingPerson;
-  /** Their role and bookings here, and any other branches ticked, from the form. */
-  roleId: string;
-  /** That role's name, to say what they'd be here. */
-  roleName: string;
-  isServiceProvider: boolean;
-  otherBranches: NewStaffBranch[];
+/** Who they are ("This email belongs to James Brown, who already works at another branch"), and what to do next. */
+function describe(person: ExistingPerson): { by: string; where: string; next: string | null } {
+  const first = person.firstName;
+  return {
+    by: person.matchedBy === "email" ? "This email" : "This phone number",
+    // Never which branch: you may not manage it, and you don't need to know to add them here
+    where: person.worksHere ? "already works here" : "already works at another branch",
+    next: person.worksHere
+      ? person.isActive ? null : `${first}'s account is inactive.`
+      : person.isActive
+        ? `To add ${first} to ${person.here.name}, pick a role and click Add.`
+        : `${first}'s account is inactive: someone who manages ${first} at every branch must make it active again before ${first} can be added.`,
+  };
 }
 
-/** "This is James Brown, who already has an account": add them here instead of making a second account. */
-export function ExistingPersonNotice({ person, roleId, roleName, isServiceProvider, otherBranches }: ExistingPersonNoticeProps): ReactElement {
+/**
+ * The same words in one line, for a screen reader: put into a status area that's always on the page, since one that
+ * appears already filled in often isn't read out.
+ */
+export function existingPersonAnnouncement(person: ExistingPerson): string {
+  const { by, where, next } = describe(person);
+  return `${by} belongs to ${person.name}, who ${where}.${next ? ` ${next}` : ""}`;
+}
+
+/** Beside the email or phone that matched. Someone already working here gets a link to their profile instead. */
+export function ExistingPersonMessage({ person }: { person: ExistingPerson }): ReactElement {
+  const first = person.firstName;
+  const { by, where, next } = describe(person);
+  const initials = person.name.split(" ").map((w) => w[0]).join("").slice(0, 2).toUpperCase();
+  return (
+    // No box: their initials in a purple circle, like a person in a list, with two lines beside it, set level with
+    // the field (under its label's height), so it reads as part of the row
+    <div className="flex items-center gap-3 text-sm sm:pt-6">
+      <span aria-hidden className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-primary/10 text-sm font-semibold text-primary ring-2 ring-primary/20">
+        {initials}
+      </span>
+      <span className="min-w-0">
+        {/* Who they are on one line, what to do next on the other */}
+        <span className="block">{by} belongs to <span className="font-semibold">{person.name}</span>, who {where}.</span>
+        {next && <span className="block text-muted-foreground">{next}</span>}
+        {person.worksHere && (
+          <Link href={`/dashboard/staff/${person.id}`} className="inline-flex items-center gap-1 font-medium text-primary underline-offset-4 hover:underline">
+            Open {first}&apos;s profile <ArrowRight className="h-3.5 w-3.5" aria-hidden />
+          </Link>
+        )}
+      </span>
+    </div>
+  );
+}
+
+interface ExistingPersonNoticeProps {
+  person: ExistingPerson;
+  /** The roles you may give here; none is picked for you. */
+  roles: { id: string; name: string }[];
+  roleId: string;
+  onRoleChange: (roleId: string) => void;
+  isServiceProvider: boolean;
+  onBookableChange: (bookable: boolean) => void;
+}
+
+/**
+ * Everything needed to add someone who already has an account to this branch, in one box (shown only when they can be).
+ * Only this branch: more branches are added afterwards from their profile, which opens next.
+ */
+export function ExistingPersonNotice({ person, roles, roleId, onRoleChange, isServiceProvider, onBookableChange }: ExistingPersonNoticeProps): ReactElement | null {
   const router = useRouter();
   const [isPending, startTransition] = useTransition();
+  const [triedAdd, setTriedAdd] = useState(false);
   const first = person.firstName;
-  const by = person.matchedBy === "email" ? "This email" : "This phone number";
-  const where = person.branches.length > 0 ? ` (works at ${person.branches.join(", ")})` : "";
+  const canAddElsewhere = person.canAddElsewhere;
+  if (person.worksHere || !person.isActive) return null;
 
   function addHere(): void {
+    if (!roleId) {
+      setTriedAdd(true);
+      document.getElementById("existing-here-role")?.focus();
+      return;
+    }
     startTransition(async () => {
-      // This branch first, then any other branches ticked on the form, skipping ones they already work at
-      const places = [{ salonId: person.here.id, roleId, isServiceProvider }, ...otherBranches.filter((b) => b.salonId !== person.here.id)]
-        .filter((b) => !person.branchIds.includes(b.salonId));
-      for (const [i, place] of places.entries()) {
-        const result = await orOffline(assignStaffToBranch(person.id, place.salonId, place.roleId, place.isServiceProvider));
-        if (!result.success) {
-          toast.error(result.error);
-          if (i === 0) return; // not added here: stay on the form
-          break;
-        }
+      const result = await orOffline(assignStaffToBranch(person.id, person.here.id, roleId, isServiceProvider));
+      if (!result.success) {
+        toast.error(result.error);
+        return; // not added: stay on the form
       }
-      toast.success(`${person.name} now works at ${person.here.name} too. No new account was made.`);
+      toast.success(`${person.name} now works at ${person.here.name} too.${canAddElsewhere ? ` To add ${first} to more branches, use Branches on this profile.` : ""}`);
       router.push(`/dashboard/staff/${person.id}`);
     });
   }
 
   return (
-    <div className="space-y-3 rounded-lg border border-primary/40 bg-primary/5 p-4 text-sm">
-      {/* Only the message is announced, not the buttons below it */}
-      <p role="status" className="flex items-start gap-2">
-        <UserCheck className="mt-0.5 h-4 w-4 flex-shrink-0 text-primary" />
-        <span>
-          {by} belongs to <span className="font-medium">{person.name}</span>{where}, who already has an account.
-          {person.worksHere
-            ? `${person.isActive ? "" : ` ${first}'s account is inactive.`} ${first} already works at ${person.here.name}.`
-            : person.isActive
-              ? ` Add ${first} to ${person.here.name} as ${roleName || "the role picked below"} instead of making a second account? (Change the role below first if needed.)`
-              : ` ${first}'s account is inactive: someone who manages ${first} at every branch must make it active again before ${first} can be added.`}
-        </span>
-      </p>
-      <div className="flex flex-wrap gap-2">
-        {person.worksHere ? (
-          <Button asChild size="sm" variant="outline">
-            <Link href={`/dashboard/staff/${person.id}`}>Open {first}&apos;s profile</Link>
-          </Button>
-        ) : (
-          person.isActive && <Button type="button" size="sm" onClick={addHere} disabled={isPending || !roleId}>
+    <section aria-labelledby="existing-add-title" className="space-y-4 rounded-lg border border-primary/40 bg-primary/5 p-4 text-sm">
+      <div>
+        <h2 id="existing-add-title" className="text-base font-semibold">Add {first} to {person.here.name}</h2>
+        <p className="text-muted-foreground">{first} keeps the same account and password.</p>
+      </div>
+      <BranchPlaceFields
+        idPrefix="existing-here"
+        branchName={person.here.name}
+        roles={roles}
+        roleId={roleId}
+        onRoleChange={onRoleChange}
+        bookable={isServiceProvider}
+        onBookableChange={onBookableChange}
+        missingRole={triedAdd}
+      />
+      {/* One row: the note on the left, the buttons on the right (Cancel first, like every form); stacked on a phone */}
+      <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+        {/* Only for someone who could: otherwise it points at something they can't do */}
+        {canAddElsewhere ? <p className="text-muted-foreground">To add {first} to more branches, use Branches on {first}&apos;s profile afterwards.</p> : <span />}
+        <div className="flex flex-wrap items-center justify-end gap-2">
+          <Button type="button" size="sm" variant="outline" onClick={() => router.back()} disabled={isPending}>Cancel</Button>
+          <Button type="button" size="sm" onClick={addHere} disabled={isPending}>
             {isPending && <Loader2 className="mr-2 h-4 w-4 animate-spin" />}
             Add {first} to {person.here.name}
           </Button>
-        )}
+        </div>
       </div>
-    </div>
+    </section>
   );
 }

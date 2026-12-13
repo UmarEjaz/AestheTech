@@ -20,7 +20,7 @@ vi.mock("@/lib/prisma", () => ({ prisma: db }));
 vi.mock("@/lib/auth-helpers", () => ({ checkAuth: () => mockCheckAuth() }));
 vi.mock("@/lib/redis", () => ({ invalidatePermissionCache: vi.fn(), invalidateUserPermissionCache: vi.fn() }));
 vi.mock("@/lib/actions/audit", () => ({ logAudit: vi.fn() }));
-vi.mock("@/lib/user-account-guard", () => ({ isOrgOwnerOver: (...a: unknown[]) => mockOrgOwnerOver(...a) }));
+vi.mock("@/lib/user-account-guard", () => ({ mayManagePersonHere: (...a: unknown[]) => mockOrgOwnerOver(...a) })); // co-owner first, then rank or org owner
 vi.mock("@/lib/permissions", () => ({
   canManageRole: (...a: unknown[]) => mockCanManageRole(...a),
   getPermissionSet: vi.fn(async () => ["appointments:view"]),
@@ -44,7 +44,7 @@ describe("permission overrides for a branch's Owner", () => {
   it("the organization's owner may set them", async () => {
     mockOrgOwnerOver.mockResolvedValue(true);
     expect(await updateUserPermissions(revokeReports)).toEqual({ success: true, data: null });
-    expect(mockOrgOwnerOver).toHaveBeenCalledWith("orgOwner", "branchOwner", "north");
+    expect(mockOrgOwnerOver).toHaveBeenCalledWith(expect.objectContaining({ userId: "orgOwner", salonId: "north" }), "branchOwner", "owner");
     expect(db.userPermission.createMany).toHaveBeenCalled();
   });
 

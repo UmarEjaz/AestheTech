@@ -37,7 +37,7 @@ const toMin = (hhmm: string): number => {
  * Two queries for everyone asked about: weekly hours here (days marked unavailable count as not working), and
  * time off from two days back on. Time off belongs to the person, so it counts at every branch they work at.
  */
-export async function loadStaffHours(salonId: string, staffIds: string[]): Promise<StaffHours> {
+export async function loadStaffHours(salonId: string, staffIds: string[], fromMs = Date.now()): Promise<StaffHours> {
   const hours: StaffHours = { shifts: new Map(), off: new Map() };
   if (staffIds.length === 0) return hours;
   const ids = [...new Set(staffIds)];
@@ -46,10 +46,11 @@ export async function loadStaffHours(salonId: string, staffIds: string[]): Promi
       where: { salonId, staffId: { in: ids } },
       select: { staffId: true, dayOfWeek: true, startTime: true, endTime: true, isAvailable: true },
     }),
-    // From two days back: a day off is stored as midnight UTC, so this keeps the salon's "today" in every
-    // timezone (from UTC−12 to UTC+14), even late in the evening west of UTC
+    // From two days before today (or before the earliest moment asked about, when that's earlier: editing a
+    // past booking). A day off is stored as midnight UTC, so this keeps that salon day in every timezone (from
+    // UTC−12 to UTC+14), even late in the evening west of UTC
     prisma.timeOff.findMany({
-      where: { staffId: { in: ids }, endDate: { gte: new Date(Date.now() - 2 * 86_400_000) }, salon: sameOrganizationAs(salonId) },
+      where: { staffId: { in: ids }, endDate: { gte: new Date(Math.min(fromMs, Date.now()) - 2 * 86_400_000) }, salon: sameOrganizationAs(salonId) },
       select: { staffId: true, startDate: true, endDate: true, reason: true },
     }),
   ]);
@@ -78,15 +79,16 @@ export function worksDuring(hours: StaffHours, seg: Segment, tz: string): boolea
   if (dayOff(hours, seg, tz)) return false;
   const shifts = hours.shifts.get(seg.staffId);
   if (!shifts) return true;
+  // Compared as real moments, not clock readings: on a night the clocks change, a 01:30 start for two hours
+  // really ends at 04:30 (or 02:30); and seconds count (a walk-in at 11:30:45 for 30 minutes ends after 12:00)
   const start = new TZDate(seg.startMs, tz);
-  const day = start.getDay();
-  const from = start.getHours() * 60 + start.getMinutes();
-  const to = from + Math.ceil((seg.endMs - seg.startMs) / 60_000);
-  let covered = from;
+  const [y, m, d, day] = [start.getFullYear(), start.getMonth(), start.getDate(), start.getDay()];
+  const at = (min: number): number => new TZDate(y, m, d, Math.floor(min / 60), min % 60, tz).getTime();
+  let covered = seg.startMs;
   for (const s of shifts) {
-    if (s.dayOfWeek !== day || s.startMin > covered || s.endMin <= covered) continue;
-    covered = s.endMin;
-    if (covered >= to) return true;
+    if (s.dayOfWeek !== day || at(s.startMin) > covered || at(s.endMin) <= covered) continue;
+    covered = at(s.endMin);
+    if (covered >= seg.endMs) return true;
   }
   return false;
 }
@@ -143,9 +145,24 @@ export async function staffHoursRefusal(salonId: string, segs: Segment[], unchan
   if (fresh.length === 0) return null;
   const [settings, hours] = await Promise.all([
     prisma.settings.findFirst({ where: { salonId }, select: { timezone: true } }),
-    loadStaffHours(salonId, fresh.map((s) => s.staffId)),
+    loadStaffHours(salonId, fresh.map((s) => s.staffId), Math.min(...fresh.map((s) => s.startMs))),
   ]);
   return offHoursRefusal(hours, fresh, settings?.timezone || "UTC");
+}
+
+/**
+ * Reopening a cancelled or no-show booking: refused if someone on it is off that day. Their weekly hours aren't
+ * checked again: the booking was already theirs, like an edit that keeps them at the same time.
+ */
+export async function timeOffRefusal(salonId: string, segs: Segment[]): Promise<string | null> {
+  if (segs.length === 0) return null;
+  const [settings, hours] = await Promise.all([
+    prisma.settings.findFirst({ where: { salonId }, select: { timezone: true } }),
+    loadStaffHours(salonId, segs.map((s) => s.staffId), Math.min(...segs.map((s) => s.startMs))),
+  ]);
+  const tz = settings?.timezone || "UTC";
+  const away = segs.find((s) => dayOff(hours, s, tz));
+  return away ? offHoursMessage(await fullName(away.staffId), hours, away, tz) : null;
 }
 
 /** Is `staffId` working for the whole of [startMs, endMs)? */
@@ -158,9 +175,12 @@ export interface WorksCheck {
 
 /**
  * A working-hours check for one branch that loads its timezone and each person's hours once, on first use,
- * for the rest of one action — a recurring series checks many dates against the same people.
+ * for the rest of one action — a recurring series checks many dates against the same people. `bufferMinutes`:
+ * the tidy-up time at the end of each window checked, which may run past the end of their shift (only the
+ * service itself must fit their hours; the buffer still keeps other bookings away).
  */
-export function worksCheckFor(salonId: string): WorksCheck {
+export function worksCheckFor(salonId: string, bufferMinutes = 0): WorksCheck {
+  const served = (startMs: number, endMs: number): number => Math.max(startMs, endMs - bufferMinutes * 60_000);
   let tz: Promise<string> | null = null;
   const byStaff = new Map<string, Promise<StaffHours>>();
   const names = new Map<string, Promise<string>>();
@@ -171,11 +191,11 @@ export function worksCheckFor(salonId: string): WorksCheck {
   };
   const works = (async (staffId, startMs, endMs) => {
     const [hours, zone] = await load(staffId);
-    return worksDuring(hours, { staffId, startMs, endMs }, zone);
+    return worksDuring(hours, { staffId, startMs, endMs: served(startMs, endMs) }, zone);
   }) as WorksCheck;
-  works.why = async (staffId, startMs, endMs) => {
+  works.why = async (staffId, startMs, endMs): Promise<string | null> => {
     const [hours, zone] = await load(staffId);
-    const seg = { staffId, startMs, endMs };
+    const seg = { staffId, startMs, endMs: served(startMs, endMs) };
     if (worksDuring(hours, seg, zone)) return null;
     if (!names.has(staffId)) names.set(staffId, fullName(staffId));
     return offHoursMessage(await names.get(staffId)!, hours, seg, zone);

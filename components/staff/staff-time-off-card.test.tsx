@@ -4,8 +4,9 @@ import { render, screen, fireEvent, waitFor } from "@testing-library/react";
 
 const mockAdd = vi.fn();
 const mockRemove = vi.fn();
+const mockGet = vi.fn();
 const mockToast = { success: vi.fn(), error: vi.fn() };
-vi.mock("@/lib/actions/time-off", () => ({ addTimeOff: (...a: unknown[]) => mockAdd(...a), removeTimeOff: (...a: unknown[]) => mockRemove(...a) }));
+vi.mock("@/lib/actions/time-off", () => ({ addTimeOff: (...a: unknown[]) => mockAdd(...a), removeTimeOff: (...a: unknown[]) => mockRemove(...a), getTimeOff: (...a: unknown[]) => mockGet(...a) }));
 const mockRefusal = vi.fn(async (..._a: unknown[]) => ({ success: true, data: null as string | null }));
 vi.mock("@/lib/actions/user", () => ({ getEveryBranchRefusal: (...a: unknown[]) => mockRefusal(...a) }));
 vi.mock("sonner", () => ({ toast: { success: (...a: unknown[]) => mockToast.success(...a), error: (...a: unknown[]) => mockToast.error(...a) } }));
@@ -35,6 +36,37 @@ afterEach((): void => {
 });
 
 describe("StaffTimeOffCard", () => {
+  it("shows more time off when there's more than one page, going on after the last one loaded, never showing one twice", async () => {
+    const item = (id: string, from: string): object => ({ id, from, to: from, reason: null, addedBy: null, addedAt: "2026-12-01T09:00:00.000Z" });
+    mockGet.mockResolvedValue({ success: true, data: { items: [item("t2", "2027-02-01"), item("t3", "2027-03-01")], hasMore: false } });
+    render(<StaffTimeOffCard {...props} items={[item("t1", "2027-01-01")] as never} hasMore />);
+    fireEvent.click(screen.getByRole("button", { name: /Show more time off/ }));
+    await waitFor(() => expect(screen.getAllByRole("listitem")).toHaveLength(3));
+    expect(mockGet).toHaveBeenCalledWith("emma", { from: "2027-01-01", id: "t1" });
+    expect(screen.queryByRole("button", { name: /Show more time off/ })).toBeNull(); // nothing more to load
+  });
+
+  it("keeps the list in date order when more is loaded after one was added further out", async () => {
+    const item = (id: string, from: string): object => ({ id, from, to: from, reason: null, addedBy: null, addedAt: "2026-12-01T09:00:00.000Z" });
+    mockGet.mockResolvedValue({ success: true, data: { items: [item("t2", "2027-02-01")], hasMore: false } });
+    // January was loaded; December was just added (it's further out than the next page)
+    render(<StaffTimeOffCard {...props} items={[item("t1", "2027-01-01"), item("t9", "2027-12-01")] as never} hasMore />);
+    fireEvent.click(screen.getByRole("button", { name: /Show more time off/ }));
+    await waitFor(() => expect(screen.getAllByRole("listitem")).toHaveLength(3));
+    expect(screen.getAllByRole("listitem").map((li) => li.textContent?.match(/\w{3} \d+ \w{3}/)?.[0])).toEqual(["Fri 1 Jan", "Mon 1 Feb", "Wed 1 Dec"]);
+  });
+
+  it("doesn't say there's none coming up when every shown one was removed but more are still to load", async () => {
+    mockRemove.mockResolvedValue({ success: true, data: undefined });
+    const item = { id: "t1", from: "2026-12-25", to: "2026-12-25", reason: null, addedBy: null, addedAt: "2026-12-09T10:00:00Z" };
+    render(<StaffTimeOffCard {...props} items={[item]} hasMore />);
+    fireEvent.click(screen.getByRole("button", { name: "Remove time off on Fri 25 Dec 2026" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Remove" }));
+    await waitFor(() => expect(screen.queryByRole("listitem")).toBeNull());
+    expect(screen.queryByText("No time off coming up.")).toBeNull();
+    expect(screen.getByRole("button", { name: /Show more time off/ })).toBeTruthy();
+  });
+
   it("adds time off, listing bookings already on those days, and shows it straight away", async () => {
     mockAdd.mockResolvedValue({ success: true, data: { id: "t1", from: "2026-12-24", to: "2026-12-26", reason: "Holiday", addedBy: "Sarah Johnson", addedAt: "2026-12-09T10:00:00Z" } });
     render(<StaffTimeOffCard {...props} items={[]} />);
@@ -111,6 +143,15 @@ describe("StaffTimeOffCard", () => {
     expect(screen.queryByRole("button", { name: /Add time off|Remove time off/ })).toBeNull();
   });
 
+  it("shows the fresh list when the profile is refreshed with someone else's change", () => {
+    const item = { id: "t1", from: "2026-12-25", to: "2026-12-25", reason: null, addedBy: null, addedAt: "2026-12-09T10:00:00Z" };
+    const { rerender } = render(<StaffTimeOffCard {...props} items={[]} />);
+    rerender(<StaffTimeOffCard {...props} items={[item]} />);
+    expect(screen.getByText("Fri 25 Dec 2026")).toBeTruthy();
+    rerender(<StaffTimeOffCard {...props} items={[]} />);
+    expect(screen.queryByText("Fri 25 Dec 2026")).toBeNull();
+  });
+
   it("says so when the connection drops while removing, and keeps the time off listed", async () => {
     mockRemove.mockRejectedValue(new TypeError("Failed to fetch"));
     const item = { id: "t1", from: "2026-12-25", to: "2026-12-25", reason: null, addedBy: null, addedAt: "2026-12-09T10:00:00Z" };
@@ -140,5 +181,9 @@ describe("TwoWayToggle", () => {
     expect(multiple.getAttribute("aria-checked")).toBe("true");
     fireEvent.keyDown(multiple, { key: "ArrowUp" });
     expect(onChange).toHaveBeenLastCalledWith("left");
+    // Every arrow moves to the other choice, wrapping round: Right from the last one goes back to the first
+    fireEvent.keyDown(multiple, { key: "ArrowRight" });
+    expect(onChange).toHaveBeenLastCalledWith("left");
+    expect(document.activeElement).toBe(single);
   });
 });

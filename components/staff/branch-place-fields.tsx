@@ -19,11 +19,14 @@ interface BranchPlaceFieldsProps {
   lockedRoleName?: string;
   bookable: boolean;
   onBookableChange: (bookable: boolean) => void;
+  /** Save was pressed with no role picked: say so under the role box (it goes away once one is picked). */
+  missingRole?: boolean;
 }
 
 /** A person's role and "Takes bookings" at one branch. Both belong to that branch only. */
 export function BranchPlaceFields(props: BranchPlaceFieldsProps): ReactElement {
-  const { idPrefix, branchName, roles, roleId, onRoleChange, roleLocked, lockedRoleName, bookable, onBookableChange } = props;
+  const { idPrefix, branchName, roles, roleId, onRoleChange, roleLocked, lockedRoleName, bookable, onBookableChange, missingRole } = props;
+  const invalid = !!missingRole && !roleId; // asked for and still missing: gone (and no longer announced) once one is picked
   // Hidden words, after a space, so a screen reader hears e.g. "Role at Downtown"
   const at = (
     <>
@@ -32,7 +35,8 @@ export function BranchPlaceFields(props: BranchPlaceFieldsProps): ReactElement {
     </>
   );
   return (
-    // items-end lines the switch box up with the role box (both 40px tall) under its label
+    <div className="space-y-1.5">
+    {/* items-end lines the switch box up with the role box (both 40px tall) under its label */}
     <div className="grid gap-3 sm:grid-cols-2 sm:items-end">
       <div className="space-y-1.5">
         <Label htmlFor={`${idPrefix}-role`} className="text-xs text-muted-foreground">Role{at}</Label>
@@ -40,7 +44,7 @@ export function BranchPlaceFields(props: BranchPlaceFieldsProps): ReactElement {
           <Input id={`${idPrefix}-role`} readOnly value={lockedRoleName ?? "—"} className="bg-muted/40" />
         ) : (
           <Select value={roleId} onValueChange={onRoleChange}>
-            <SelectTrigger id={`${idPrefix}-role`}>
+            <SelectTrigger id={`${idPrefix}-role`} aria-invalid={invalid} aria-describedby={invalid ? `${idPrefix}-role-error` : undefined}>
               <SelectValue placeholder="Select a role" />
             </SelectTrigger>
             <SelectContent>
@@ -55,6 +59,9 @@ export function BranchPlaceFields(props: BranchPlaceFieldsProps): ReactElement {
         <Label htmlFor={`${idPrefix}-bookable`} className="text-sm font-normal">Takes bookings{at}</Label>
         <Switch id={`${idPrefix}-bookable`} checked={bookable} onCheckedChange={onBookableChange} />
       </div>
+    </div>
+    {/* Under the row, not inside it, so the switch stays lined up with the role box */}
+    {invalid && <p id={`${idPrefix}-role-error`} className="text-sm text-destructive">Pick a role.</p>}
     </div>
   );
 }

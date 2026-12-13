@@ -8,6 +8,8 @@ import { hasPermission } from "@/lib/permissions";
 import {
   scheduleSchema,
   weekScheduleSchema,
+  ALL_DAYS_OFF_MESSAGE,
+  LAST_SHIFT_MESSAGE,
   ScheduleFormData,
   WeekScheduleFormData,
 } from "@/lib/validations/schedule";
@@ -142,13 +144,13 @@ export async function createSchedule(data: ScheduleFormData): Promise<ActionResu
 
     // Atomic conflict check + create inside a transaction
     const schedule = await prisma.$transaction(async (tx) => {
-      const conflict = await checkScheduleConflictTx(tx, staffId, dayOfWeek, startTime, endTime); // takes their lock
+      const conflict = await checkScheduleConflictTx(tx, authResult.salonId, staffId, dayOfWeek, startTime, endTime, undefined, isAvailable); // takes their lock
       if (conflict.hasConflict) {
         throw new ScheduleRefusal(`Schedule overlaps with existing shift (${conflict.conflictWith})`);
       }
       await assertStillHere(tx, staffId, authResult.salonId);
 
-      return tx.schedule.create({
+      const created = await tx.schedule.create({
         data: {
           salonId: authResult.salonId,
           staffId,
@@ -160,6 +162,8 @@ export async function createSchedule(data: ScheduleFormData): Promise<ActionResu
         },
         include: scheduleListInclude,
       });
+      await assertWorkingWeekLeft(tx, staffId, authResult.salonId, false); // a lone day off would leave them never bookable
+      return created;
     });
 
     await logAudit({
@@ -210,12 +214,12 @@ export async function updateSchedule(
         throw new ScheduleRefusal("Schedule not found");
       }
 
-      const conflict = await checkScheduleConflictTx(tx, existing.staffId, existing.dayOfWeek, startTime, endTime, id);
+      const conflict = await checkScheduleConflictTx(tx, authResult.salonId, existing.staffId, existing.dayOfWeek, startTime, endTime, id, isAvailable); // turning it back on is checked here
       if (conflict.hasConflict) {
         throw new ScheduleRefusal(`Schedule overlaps with existing shift (${conflict.conflictWith})`);
       }
 
-      return tx.schedule.update({
+      const updated = await tx.schedule.update({
         where: { id, salonId: authResult.salonId },
         data: {
           startTime,
@@ -225,6 +229,8 @@ export async function updateSchedule(
         },
         include: scheduleListInclude,
       });
+      await assertWorkingWeekLeft(tx, existing.staffId, authResult.salonId); // e.g. "Mark Off" on their last working day
+      return updated;
     });
 
     await logAudit({
@@ -245,6 +251,21 @@ export async function updateSchedule(
   }
 }
 
+/**
+ * The one rule every shift save ends with: checked on their week here as it will be saved (inside the save, after
+ * the change), so it holds however the change was made, today's buttons or a new one. Someone with hours here
+ * keeps a working day: no shifts at all would mean "no hours set" (bookable any time the salon is open), and only
+ * days off would mean never bookable. `hadShifts`: they had shifts here before this save.
+ */
+async function assertWorkingWeekLeft(tx: Prisma.TransactionClient, staffId: string, salonId: string, hadShifts = true): Promise<void> {
+  const left = await tx.schedule.findMany({ where: { staffId, salonId }, select: { isAvailable: true } });
+  if (left.length === 0) {
+    if (hadShifts) throw new ScheduleRefusal(LAST_SHIFT_MESSAGE);
+    return;
+  }
+  if (!left.some((x) => x.isAvailable)) throw new ScheduleRefusal(ALL_DAYS_OFF_MESSAGE);
+}
+
 // Delete a schedule entry
 export async function deleteSchedule(id: string): Promise<ActionResult<void>> {
   const authResult = await checkAuth("schedules:delete");
@@ -253,9 +274,15 @@ export async function deleteSchedule(id: string): Promise<ActionResult<void>> {
   }
 
   try {
-    const schedule = await prisma.schedule.delete({
-      where: { id, salonId: authResult.salonId },
-      select: { staffId: true, dayOfWeek: true, startTime: true, endTime: true },
+    const schedule = await prisma.$transaction(async (tx) => {
+      const row = await tx.schedule.findUniqueOrThrow({ where: { id, salonId: authResult.salonId }, select: { id: true, staffId: true, isAvailable: true } });
+      await lockStaffSchedule(tx, row.staffId); // two removals at once can't both pass the check below
+      const deleted = await tx.schedule.delete({
+        where: { id, salonId: authResult.salonId },
+        select: { staffId: true, dayOfWeek: true, startTime: true, endTime: true },
+      });
+      await assertWorkingWeekLeft(tx, row.staffId, authResult.salonId);
+      return deleted;
     });
 
     await logAudit({
@@ -270,48 +297,9 @@ export async function deleteSchedule(id: string): Promise<ActionResult<void>> {
     return { success: true, data: undefined };
   } catch (error) {
     if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === "P2025") return { success: false, error: "Schedule not found" };
+    if (error instanceof ScheduleRefusal) return { success: false, error: error.message }; // a normal refusal, not a fault
     console.error("Error deleting schedule:", error);
     return { success: false, error: "Failed to delete schedule" };
-  }
-}
-
-// Toggle availability for a schedule
-export async function toggleScheduleAvailability(id: string): Promise<ActionResult<ScheduleListItem>> {
-  const authResult = await checkAuth("schedules:update");
-  if (!authResult) {
-    return { success: false, error: "Unauthorized" };
-  }
-
-  try {
-    const existing = await prisma.schedule.findUnique({
-      where: { id, salonId: authResult.salonId },
-      select: { isAvailable: true },
-    });
-
-    if (!existing) {
-      return { success: false, error: "Schedule not found" };
-    }
-
-    const rawSchedule = await prisma.schedule.update({
-      where: { id, salonId: authResult.salonId },
-      data: { isAvailable: !existing.isAvailable },
-      include: scheduleListInclude,
-    });
-
-    await logAudit({
-      action: "SCHEDULE_AVAILABILITY_TOGGLED",
-      entityType: "Schedule",
-      entityId: id,
-      ...auditActor(authResult),
-      details: { isAvailable: !existing.isAvailable },
-    });
-
-    revalidatePath("/dashboard/schedules");
-    return { success: true, data: rawSchedule };
-  } catch (error) {
-    if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === "P2025") return { success: false, error: "Schedule not found" }; // deleted meanwhile
-    console.error("Error toggling availability:", error);
-    return { success: false, error: "Failed to toggle availability" };
   }
 }
 
@@ -404,20 +392,29 @@ async function mayChangeSchedules(auth: AuthResult): Promise<boolean> {
  * and "delete" for days that lose their shifts. Which days those are is read inside the save, after their
  * lock, so a save that finished while this one waited counts. Throws a ScheduleRefusal naming what's missing.
  */
-async function assertWeekSavePermitted(
-  tx: Prisma.TransactionClient,
-  auth: AuthResult,
-  staffId: string,
-  shifts: ReadonlyArray<{ dayOfWeek: number }>
-): Promise<void> {
-  const current = await tx.schedule.findMany({ where: { staffId, salonId: auth.salonId }, select: { dayOfWeek: true } });
-  const haveDays = new Set(current.map((s) => s.dayOfWeek));
+type SchedulePermissions = { update: boolean; create: boolean; delete: boolean };
+
+/**
+ * Asked before the save opens: the permission check reads the database on its own connection, and waiting for one
+ * from inside the save could stall it when only one connection is free.
+ */
+async function schedulePermissions(auth: AuthResult): Promise<SchedulePermissions> {
   const can = (permission: string): Promise<boolean> => hasPermission(auth.roleId || null, permission, auth.isSuperAdmin, auth.salonId, auth.userId);
+  const [update, create, del] = await Promise.all([can("schedules:update"), can("schedules:create"), can("schedules:delete")]);
+  return { update, create, delete: del };
+}
+
+function assertWeekSavePermitted(
+  current: ReadonlyArray<{ dayOfWeek: number }>,
+  perms: SchedulePermissions,
+  shifts: ReadonlyArray<{ dayOfWeek: number }>
+): void {
+  const haveDays = new Set(current.map((s) => s.dayOfWeek));
   const missing: string[] = [];
-  if (shifts.some((s) => haveDays.has(s.dayOfWeek)) && !(await can("schedules:update"))) missing.push("update schedules");
-  if (shifts.some((s) => !haveDays.has(s.dayOfWeek)) && !(await can("schedules:create"))) missing.push("create schedules");
+  if (shifts.some((s) => haveDays.has(s.dayOfWeek)) && !perms.update) missing.push("update schedules");
+  if (shifts.some((s) => !haveDays.has(s.dayOfWeek)) && !perms.create) missing.push("create schedules");
   const dropped = [...haveDays].some((day) => !shifts.some((s) => s.dayOfWeek === day));
-  if (dropped && !(await can("schedules:delete"))) missing.push("delete schedules");
+  if (dropped && !perms.delete) missing.push("delete schedules");
   if (missing.length > 0) throw new ScheduleRefusal(`You don't have permission to ${missing.join(", ").replace(/, ([^,]*)$/, " and $1")}`);
 }
 
@@ -462,14 +459,16 @@ export async function setWeekSchedule(data: WeekScheduleFormData): Promise<Actio
       return { success: false, error: "Staff member not found or inactive" };
     }
 
+    const perms = await schedulePermissions(authResult);
     const createdSchedules = await prisma.$transaction(async (tx) => {
       await lockStaffSchedule(tx, staffId); // first, before touching their shifts
       await assertStillHere(tx, staffId, authResult.salonId);
-      await assertWeekSavePermitted(tx, authResult, staffId, schedules);
+      // Which days they have now is read under the lock, so the check matches what's replaced
+      assertWeekSavePermitted(await tx.schedule.findMany({ where: { staffId, salonId: authResult.salonId }, select: { dayOfWeek: true } }), perms, schedules);
       await tx.schedule.deleteMany({
         where: { staffId, salonId: authResult.salonId },
       });
-      await assertNoClashElsewhere(tx, staffId, schedules);
+      await assertNoClashElsewhere(tx, authResult.salonId, staffId, schedules);
 
       const results: ScheduleListItem[] = [];
       for (const schedule of schedules) {
@@ -487,6 +486,7 @@ export async function setWeekSchedule(data: WeekScheduleFormData): Promise<Actio
         });
         results.push(created);
       }
+      await assertWorkingWeekLeft(tx, staffId, authResult.salonId);
       return results;
     });
 
@@ -537,16 +537,17 @@ export async function copySchedule(
     }
 
     // Atomic delete + copy inside a transaction
+    const perms = await schedulePermissions(authResult);
     const copiedSchedules = await prisma.$transaction(async (tx) => {
       await lockStaffSchedule(tx, toStaffId); // first, before touching their shifts
       await assertStillHere(tx, toStaffId, authResult.salonId);
-      await assertWeekSavePermitted(tx, authResult, toStaffId, sourceSchedules);
+      assertWeekSavePermitted(await tx.schedule.findMany({ where: { staffId: toStaffId, salonId: authResult.salonId }, select: { dayOfWeek: true } }), perms, sourceSchedules);
       await tx.schedule.deleteMany({
         where: { staffId: toStaffId, salonId: authResult.salonId },
       });
-      await assertNoClashElsewhere(tx, toStaffId, sourceSchedules);
+      await assertNoClashElsewhere(tx, authResult.salonId, toStaffId, sourceSchedules);
 
-      return Promise.all(
+      const copied = await Promise.all(
         sourceSchedules.map((schedule) =>
           tx.schedule.create({
             data: {
@@ -562,6 +563,8 @@ export async function copySchedule(
           })
         )
       );
+      await assertWorkingWeekLeft(tx, toStaffId, authResult.salonId);
+      return copied;
     });
 
     await logAudit({
@@ -610,11 +613,13 @@ export async function reassignSchedule(
 
       const conflict = await checkScheduleConflictTx(
         tx,
+        authResult.salonId,
         existing.staffId,
         newDayOfWeek,
         existing.startTime,
         existing.endTime,
-        id
+        id,
+        existing.isAvailable
       );
       if (conflict.hasConflict) {
         throw new ScheduleRefusal(`Cannot move: overlaps with existing shift (${conflict.conflictWith})`);

@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useState, type ReactElement } from "react";
 import { useRouter } from "next/navigation";
 import { useForm } from "react-hook-form";
 import { zodResolver } from "@hookform/resolvers/zod";
@@ -29,7 +29,7 @@ type PayrollRunFormInput = {
   notes?: string;
 };
 
-export function PayrollRunForm() {
+export function PayrollRunForm(): ReactElement {
   const router = useRouter();
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [preview, setPreview] = useState<PayrollPreview | null>(null);
@@ -39,7 +39,7 @@ export function PayrollRunForm() {
   const now = new Date();
   const monthStart = new Date(now.getFullYear(), now.getMonth(), 1);
   const monthEnd = new Date(now.getFullYear(), now.getMonth() + 1, 0);
-  const pad = (n: number) => String(n).padStart(2, "0");
+  const pad = (n: number): string => String(n).padStart(2, "0");
   const defaultStart = `${monthStart.getFullYear()}-${pad(monthStart.getMonth() + 1)}-${pad(monthStart.getDate())}`;
   const defaultEnd = `${monthEnd.getFullYear()}-${pad(monthEnd.getMonth() + 1)}-${pad(monthEnd.getDate())}`;
 
@@ -58,7 +58,7 @@ export function PayrollRunForm() {
     },
   });
 
-  const onSubmit = async (data: CreatePayrollRunInput) => {
+  const onSubmit = async (data: CreatePayrollRunInput): Promise<void> => {
     setIsSubmitting(true);
 
     try {
@@ -79,7 +79,7 @@ export function PayrollRunForm() {
     }
   };
 
-  const handleConfirmCreate = async () => {
+  const handleConfirmCreate = async (): Promise<void> => {
     if (!pendingData) return;
     setIsSubmitting(true);
 
@@ -159,7 +159,7 @@ export function PayrollRunForm() {
           </CardContent>
         </Card>
 
-        <div className="flex gap-4">
+        <div className="flex justify-end gap-4">
           <Button
             type="button"
             variant="outline"

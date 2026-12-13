@@ -2,6 +2,7 @@
 
 import { revalidatePath } from "next/cache";
 import { prisma } from "@/lib/prisma";
+import { lockStaffPlaces } from "@/lib/branch-authority";
 import { checkAuth } from "@/lib/auth-helpers";
 import { ActionResult } from "@/lib/types";
 import { branchSchema, BranchFormData } from "@/lib/validations/branch";
@@ -200,10 +201,12 @@ export async function createBranch(
       const { seedDefaultSalonRoles } = await import("@/lib/actions/role");
       await seedDefaultSalonRoles(newBranch.id, tx);
 
-      // Give the owners (above) access to the new branch
-      await tx.userSalon.createMany({
-        data: ownerIds.map((userId) => ({ userId, salonId: newBranch.id, roleDefinitionId: ownerRoleDef.id })),
-      });
+      // Give the owners (above) access to the new branch: each under their own lock (in a fixed order), and only if
+      // still an owner then, so someone removed as owner meanwhile isn't made owner here
+      for (const userId of [...ownerIds].sort()) await lockStaffPlaces(tx, userId);
+      const stillOwners = await tx.userSalon.findMany({ where: { userId: { in: ownerIds }, salonId: parentId, isActive: true, roleDefinitionId: ownerRoleDef.id }, select: { userId: true } });
+      const grant = ownerIds.filter((id) => id === authResult.userId || stillOwners.some((o) => o.userId === id));
+      await tx.userSalon.createMany({ data: grant.map((userId) => ({ userId, salonId: newBranch.id, roleDefinitionId: ownerRoleDef.id })) });
 
       // Seed default permissions inside the same transaction so a failure here rolls back
       // everything — no half-built branch with rows but no permissions.

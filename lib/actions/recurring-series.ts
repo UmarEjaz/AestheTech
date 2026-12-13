@@ -3,10 +3,10 @@
 import { revalidatePath } from "next/cache";
 import { prisma } from "@/lib/prisma";
 import { worksCheckFor, type WorksCheck } from "@/lib/staff-hours";
-import { verifyStaffProviders } from "@/lib/staff-providers";
+import { holdStaffAtBranch, StaffGone, verifyStaffProviders } from "@/lib/staff-providers";
 import { pastStaffAfter } from "@/lib/bookable-staff";
 import { sameOrganizationAs } from "@/lib/org-scope";
-import { isOverlapConstraintError } from "@/lib/appointment-segments";
+import { busySegments, hasSegmentConflict, isOverlapConstraintError } from "@/lib/appointment-segments";
 import { checkAuth } from "@/lib/auth-helpers";
 import {
   recurringAppointmentSchema,
@@ -106,21 +106,21 @@ export type RecurringSeriesListItem = Prisma.RecurringAppointmentSeriesGetPayloa
 // "booked" (another booking overlaps); false when they can.
 async function checkConflict(staffId: string, startTime: Date, endTime: Date, excludeId: string | undefined, salonId: string, works: WorksCheck): Promise<false | "off-hours" | "booked"> {
   if (!(await works(staffId, startTime.getTime(), endTime.getTime()))) return "off-hours";
-  const conflict = await prisma.appointment.findFirst({
-    where: {
-      services: { some: { staffId } },
-      salon: sameOrganizationAs(salonId), // busy at any branch of the organization is busy
-      id: excludeId ? { not: excludeId } : undefined,
-      status: { notIn: ["CANCELLED", "NO_SHOW"] },
-      startTime: { lt: endTime },
-      endTime: { gt: startTime },
-    },
-  });
-  return conflict ? "booked" : false;
+  // Busy at any branch of the organization is busy, and only during their own part of another booking (as for single bookings)
+  return (await hasSegmentConflict(prisma, salonId, [{ staffId, startMs: startTime.getTime(), endMs: endTime.getTime() }], excludeId)) ? "booked" : false;
 }
+/** Does this staff member's own part of any of these bookings overlap start–end? (Not the whole booking: others may do the rest.) */
+const busyIn = (rows: { startTime: Date; services: { staffId: string; duration: number; segmentEnd: Date | null }[] }[], staffId: string, start: Date, end: Date): boolean =>
+  rows.some((r) => busySegments(r.startTime.getTime(), r.services).some((g) => g.staffId === staffId && g.startMs < end.getTime() && g.endMs > start.getTime()));
 const OFF_HOURS_REASON = "Staff member isn't working then";
-// Saves one occurrence; false (that date is skipped, like any clash) when the database refuses a double-booking made since the check
-const saved = async (write: Promise<unknown>): Promise<boolean> => Promise.resolve(write).then(() => true, (e: unknown) => (isOverlapConstraintError(e) ? false : Promise.reject(e)));
+const GONE = "The staff member no longer works at this branch";
+// Saves one occurrence, holding its provider's place at the branch meanwhile (see holdStaffAtBranch). Null when saved, else why that
+// date is skipped: the database refused a double-booking made since the check, or the provider was removed from the branch meanwhile
+// The person was removed from the branch while a new series was being saved: every later date would fail too, so none is kept
+const dropNewSeries = (id: string): Promise<{ success: false; error: string }> => prisma.$transaction([prisma.appointment.deleteMany({ where: { seriesId: id } }), prisma.recurringAppointmentSeries.delete({ where: { id } })])
+  .then(() => ({ success: false, error: "The staff member was removed from this branch while the series was being saved, so nothing was saved. Refresh the page and pick someone else." }));
+const saved = (salonId: string, staffIds: string[], write: (tx: Prisma.TransactionClient) => Promise<unknown>): Promise<string | null> =>
+  prisma.$transaction(async (tx) => { await holdStaffAtBranch(tx, staffIds, salonId); await write(tx); }).then(() => null, (e: unknown) => (isOverlapConstraintError(e) ? "Time slot conflict" : e instanceof StaffGone ? GONE : Promise.reject(e)));
 
 // Log audit action
 async function logAuditAction(
@@ -224,7 +224,7 @@ export async function createRecurringSeries(
     const dates = calculateRecurringDates(dateConfig);
 
     // Create appointments for each date (checking working hours too)
-    const works = worksCheckFor(authResult.salonId);
+    const works = worksCheckFor(authResult.salonId, validData.bufferMinutes ?? 0);
     const skippedDates: { date: string; reason: string }[] = [];
     let createdCount = 0;
     const serviceDuration = service.duration + (validData.bufferMinutes ?? 0);
@@ -272,7 +272,7 @@ export async function createRecurringSeries(
           continue;
         }
 
-        if (!(await saved(prisma.appointment.create({
+        const skip = await saved(authResult.salonId, [altStaffId], (tx) => tx.appointment.create({
           data: {
             salonId: authResult.salonId,
             clientId: validData.clientId,
@@ -297,7 +297,8 @@ export async function createRecurringSeries(
               }],
             },
           },
-        })))) { skippedDates.push({ date: formatInTz(date, "MMM d, yyyy", tz), reason: "Time slot conflict" }); continue; }
+        })); if (skip === GONE && altStaffId === validData.staffId) return dropNewSeries(series.id); // the series' own person gone: keep none
+        if (skip) { skippedDates.push({ date: formatInTz(date, "MMM d, yyyy", tz), reason: skip }); continue; } // another person gone: only this date
         createdCount++;
         continue;
       }
@@ -318,7 +319,7 @@ export async function createRecurringSeries(
         continue;
       }
 
-      if (!(await saved(prisma.appointment.create({
+      const skip = await saved(authResult.salonId, [validData.staffId], (tx) => tx.appointment.create({
         data: {
           salonId: authResult.salonId,
           clientId: validData.clientId,
@@ -343,15 +344,12 @@ export async function createRecurringSeries(
             }],
           },
         },
-      })))) { skippedDates.push({ date: formatInTz(date, "MMM d, yyyy", tz), reason: "Time slot conflict" }); continue; }
+      })); if (skip === GONE) return dropNewSeries(series.id); if (skip) { skippedDates.push({ date: formatInTz(date, "MMM d, yyyy", tz), reason: skip }); continue; }
       createdCount++;
     }
 
     // Update occurrences created count
-    await prisma.recurringAppointmentSeries.update({
-      where: { id: series.id },
-      data: { occurrencesCreated: createdCount },
-    });
+    await prisma.recurringAppointmentSeries.update({ where: { id: series.id }, data: { occurrencesCreated: createdCount } });
 
     // Log audit
     await logAuditAction(series.id, "CREATED", authResult.userId, {
@@ -370,14 +368,7 @@ export async function createRecurringSeries(
     revalidatePath("/dashboard/appointments");
     revalidatePath("/dashboard/clients");
 
-    return {
-      success: true,
-      data: {
-        series: updatedSeries!,
-        createdCount,
-        skippedDates,
-      },
-    };
+    return { success: true, data: { series: updatedSeries!, createdCount, skippedDates } };
   } catch (error) {
     console.error("Error creating recurring series:", error);
     return { success: false, error: "Failed to create recurring series" };
@@ -549,7 +540,8 @@ export async function updateSeriesAppointments(
             status: { notIn: ["COMPLETED", "CANCELLED", "NO_SHOW"] },
             isDetachedFromSeries: false,
           },
-          include: { services: { select: { staffId: true } } }, // who does each now (one may have been changed alone)
+          // Who does each part now (one may have been changed alone), and when
+          include: { services: { orderBy: { order: "asc" }, select: { id: true, staffId: true, segmentStart: true, segmentEnd: true } } },
         },
       },
     });
@@ -572,7 +564,7 @@ export async function updateSeriesAppointments(
     // Update future appointments (use new bufferMinutes if provided, otherwise use existing)
     let updatedCount = 0;
     const skippedDueToConflict: string[] = [];
-    const works = worksCheckFor(authResult.salonId);
+    const works = worksCheckFor(authResult.salonId), worksAlone = worksCheckFor(authResult.salonId, bufferMinutes ?? series.bufferMinutes); // a lone part's window ends with the buffer
     const serviceDuration = series.service.duration + (bufferMinutes ?? series.bufferMinutes);
 
     for (const appointment of series.appointments) {
@@ -597,8 +589,14 @@ export async function updateSeriesAppointments(
       // Only an occurrence whose person actually changes counts as a staff change (and is checked for their hours)
       const staffChanging = Boolean(staffId) && before.some((id) => id !== staffId);
       const staffOrTimeChanging = staffChanging || Boolean(timeOfDay);
+      // A lone part spans the booking (its buffer included); with more, each keeps its own busy window, moved as far as the booking moves
+      const shift = targetStart.getTime() - appointment.startTime.getTime(), alone = appointment.services.length === 1;
+      if (!alone) targetEnd = new Date(appointment.endTime.getTime() + shift); // the series' length is for its own single service
+      const parts = appointment.services.map((sv) => ({ id: sv.id, staffId: staffChanging ? targetStaffId : sv.staffId,
+        start: alone ? targetStart : new Date((sv.segmentStart ?? appointment.startTime).getTime() + shift), end: alone ? targetEnd : new Date((sv.segmentEnd ?? appointment.endTime).getTime() + shift) }));
       if (staffOrTimeChanging) {
-        const hasConflict = await checkConflict(targetStaffId, targetStart, targetEnd, appointment.id, authResult.salonId, works);
+        let hasConflict: Awaited<ReturnType<typeof checkConflict>> = false;
+        for (const pt of parts) hasConflict ||= await checkConflict(pt.staffId, pt.start, pt.end, appointment.id, authResult.salonId, alone ? worksAlone : works);
 
         if (hasConflict) {
           // Skip the whole staff+time change for this occurrence (notes may still apply below).
@@ -606,8 +604,7 @@ export async function updateSeriesAppointments(
         } else {
           // The (single) service line: a new provider, and/or its busy window moved with the time, which the
           // database's double-booking rule reads
-          const line = { ...(staffChanging && { staffId: targetStaffId }), ...(timeOfDay && { segmentStart: targetStart, segmentEnd: targetEnd }) };
-          if (Object.keys(line).length > 0) appointmentUpdateData.services = { updateMany: { where: {}, data: line } };
+          appointmentUpdateData.services = { update: parts.map((pt) => ({ where: { id: pt.id }, data: { ...(staffChanging && { staffId: pt.staffId }), ...(timeOfDay && { segmentStart: pt.start, segmentEnd: pt.end }) } })) };
           // Remembering who had it, so it can be given back
           if (staffChanging) appointmentUpdateData.pastStaffIds = pastStaffAfter(appointment.pastStaffIds, before, [targetStaffId]) ?? undefined;
           if (timeOfDay) {
@@ -622,10 +619,11 @@ export async function updateSeriesAppointments(
       }
 
       if (Object.keys(appointmentUpdateData).length > 0) {
-        if (!(await saved(prisma.appointment.update({
+        const skip = await saved(authResult.salonId, staffChanging ? [targetStaffId] : [], (tx) => tx.appointment.update({
           where: { id: appointment.id },
           data: appointmentUpdateData,
-        })))) { skippedDueToConflict.push(formatInTz(appointment.startTime, "MMM d, yyyy", tz)); continue; }
+        })); if (skip === GONE) { if (staffId) await prisma.recurringAppointmentSeries.update({ where: { id: seriesId }, data: { staffId: series.staffId } }); return { success: false, error: new StaffGone().message }; } // the series keeps its person, as its bookings did
+        if (skip) { skippedDueToConflict.push(formatInTz(appointment.startTime, "MMM d, yyyy", tz)); continue; }
         updatedCount++;
       }
     }
@@ -918,7 +916,7 @@ export async function extendSeries(
 
     const skippedDates: string[] = [];
     let createdCount = 0;
-    const works = worksCheckFor(authResult.salonId);
+    const works = worksCheckFor(authResult.salonId, series.bufferMinutes);
     const serviceDuration = series.service.duration + series.bufferMinutes;
 
     for (const date of dates) {
@@ -948,7 +946,7 @@ export async function extendSeries(
         continue;
       }
 
-      if (!(await saved(prisma.appointment.create({
+      const skip = await saved(series.salonId, [series.staffId], (tx) => tx.appointment.create({
         data: {
           salonId: series.salonId,
           clientId: series.clientId,
@@ -973,7 +971,7 @@ export async function extendSeries(
             }],
           },
         },
-      })))) { skippedDates.push(formatInTz(date, "MMM d, yyyy", tz)); continue; }
+      })); if (skip === GONE) return { success: false, error: new StaffGone().message }; if (skip) { skippedDates.push(formatInTz(date, "MMM d, yyyy", tz)); continue; }
       createdCount++;
     }
 
@@ -1476,7 +1474,7 @@ export async function previewRecurringConflicts(
 
     const availableDates: Date[] = [];
     const conflicts: ConflictPreview[] = [];
-    const works = worksCheckFor(authResult.salonId);
+    const works = worksCheckFor(authResult.salonId, validData.bufferMinutes ?? 0);
 
     for (const date of dates) {
       const startTime = date;
@@ -1492,7 +1490,7 @@ export async function previewRecurringConflicts(
           validData.staffId,
           staffMember,
           date,
-          serviceDuration,
+          serviceDuration, validData.bufferMinutes ?? 0,
           validData.timeOfDay,
           businessStart,
           businessEnd,
@@ -1532,7 +1530,7 @@ async function findAlternativeSlotsForDate(
   staffId: string,
   staffMember: { firstName: string; lastName: string },
   date: Date,
-  serviceDuration: number,
+  serviceDuration: number, bufferMinutes: number, // the buffer may run past closing, like past the end of a shift
   preferredTime: string,
   businessStart: string,
   businessEnd: string,
@@ -1558,7 +1556,7 @@ async function findAlternativeSlotsForDate(
       status: { notIn: ["CANCELLED", "NO_SHOW"] },
     },
     orderBy: { startTime: "asc" },
-    select: { startTime: true, endTime: true },
+    select: { startTime: true, services: { orderBy: { order: "asc" }, select: { staffId: true, duration: true, segmentEnd: true } } },
   });
 
   const alternatives: ConflictPreview["alternatives"] = [];
@@ -1573,7 +1571,7 @@ async function findAlternativeSlotsForDate(
     preferredHour * 60 + preferredMin - 90,
     preferredHour * 60 + preferredMin + 120,
     preferredHour * 60 + preferredMin - 120,
-  ].filter((t) => t >= businessStartMinutes && t + serviceDuration <= businessEndMinutes && t > 0);
+  ].filter((t) => t >= businessStartMinutes && t + serviceDuration - bufferMinutes <= businessEndMinutes && t > 0);
 
   for (const timeInMinutes of checkTimes) {
     if (alternatives.length >= 4) break;
@@ -1586,7 +1584,7 @@ async function findAlternativeSlotsForDate(
 
     // Check for conflicts
     // ...and only while they're working (weekly hours)
-    const hasConflict = existingAppointments.some((apt) => slotStart < apt.endTime && slotEnd > apt.startTime);
+    const hasConflict = busyIn(existingAppointments, staffId, slotStart, slotEnd);
     if (!hasConflict && (await works(staffId, slotStart.getTime(), slotEnd.getTime())) && !alternatives.some((a) => a.startTime.getTime() === slotStart.getTime())) {
       alternatives.push({
         startTime: slotStart,
@@ -1655,7 +1653,7 @@ export async function getAlternativeSlots(params: {
         status: { notIn: ["CANCELLED", "NO_SHOW"] },
       },
       orderBy: { startTime: "asc" },
-      select: { startTime: true, endTime: true },
+      select: { startTime: true, services: { orderBy: { order: "asc" }, select: { staffId: true, duration: true, segmentEnd: true } } },
     });
 
     // Find available slots
@@ -1686,7 +1684,7 @@ export async function getAlternativeSlots(params: {
 
       // Check for conflicts
       // ...and only while they're working (weekly hours)
-      const hasConflict = existingAppointments.some((apt) => slotStart < apt.endTime && slotEnd > apt.startTime);
+      const hasConflict = busyIn(existingAppointments, staffId, slotStart, slotEnd);
       if (!hasConflict && (await works(staffId, slotStart.getTime(), slotEnd.getTime())) && !slots.some((s) => s.startTime.getTime() === slotStart.getTime())) {
         slots.push({ startTime: slotStart, endTime: slotEnd });
       }

@@ -30,6 +30,7 @@ const people = [{ id: "liam", name: "Liam Brown" }, { id: "zoe", name: "Zoe Khan
 
 beforeEach((): void => {
   vi.clearAllMocks();
+  mockUpcoming.mockReset(); // drops any one-off answer a test left unused
   mockUpcoming.mockImplementation(async ({ after }: { after: { id: string } | null }) => pageFrom(after ? Number(after.id.slice(1)) + 1 : 1));
 });
 
@@ -80,6 +81,14 @@ describe("UpcomingBookingsList", () => {
     render(<UpcomingBookingsList userId="sara" salonId="south" timezone="UTC" onStatus={onFail} />);
     await waitFor(() => expect(screen.getByText(/Couldn't load the bookings/)).toBeTruthy());
     expect(onFail).toHaveBeenCalledWith(null);
+  });
+
+  it("offers Try again when the bookings didn't load, and loads them again", async () => {
+    mockUpcoming.mockResolvedValueOnce({ success: false, error: "nope" }).mockResolvedValueOnce(pageFrom(1, 3));
+    render(<UpcomingBookingsList userId="sara" salonId="south" timezone="UTC" onStatus={vi.fn()} />);
+    fireEvent.click(await screen.findByRole("button", { name: "Try again" }, { timeout: 5000 }));
+    expect(await screen.findByText(/Client 1 ·/, undefined, { timeout: 5000 })).toBeTruthy();
+    expect(mockUpcoming).toHaveBeenCalledTimes(2);
   });
 
   it("reassigns in the list, greys out anyone busy or not working then, and keeps the row ticked", async () => {

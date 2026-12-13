@@ -168,11 +168,19 @@ describe("bookingsSwitchableAt", () => {
     expect(await bookingsSwitchableAt(actor, "north")).toEqual(["me", "emma"]);
   });
 
-  it("is nobody for someone who can't manage staff there", async () => {
+  it("is nobody for someone who can't manage staff there, and looks only at their own row", async () => {
     db.salon.findUnique.mockResolvedValue({ id: "north", parentSalonId: "main" });
-    db.userSalon.findMany.mockResolvedValueOnce([member("north", "staff")]);
+    db.userSalon.findMany.mockResolvedValueOnce([member("north", "staff")]).mockResolvedValueOnce([person("me", "staff")]).mockResolvedValueOnce([]);
     mockHasPermission.mockResolvedValue(false);
     expect(await bookingsSwitchableAt(actor, "north")).toEqual([]);
+    expect(db.userSalon.findMany.mock.calls[1][0].where).toMatchObject({ salonId: "north", userId: "me" });
+  });
+
+  it('still lists a branch Owner themselves after "manage staff" was taken away from them, and nobody else', async () => {
+    db.salon.findUnique.mockResolvedValue({ id: "north", parentSalonId: "main" });
+    db.userSalon.findMany.mockResolvedValueOnce([member("north", "owner")]).mockResolvedValueOnce([person("me", "owner")]).mockResolvedValueOnce([]);
+    mockHasPermission.mockResolvedValue(false);
+    expect(await bookingsSwitchableAt(actor, "north")).toEqual(["me"]);
   });
 });
 

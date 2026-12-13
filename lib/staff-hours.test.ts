@@ -7,7 +7,7 @@ vi.mock("server-only", () => ({}));
 vi.mock("@/lib/prisma", () => ({ prisma: db }));
 
 import { sameOrganizationAs } from "./org-scope";
-import { hoursThatDay, loadStaffHours, offHoursRefusal, staffHoursRefusal, worksCheckFor, worksDuring } from "./staff-hours";
+import { hoursThatDay, loadStaffHours, offHoursRefusal, staffHoursRefusal, timeOffRefusal, worksCheckFor, worksDuring } from "./staff-hours";
 
 // Karachi is UTC+5 with no DST. Thu 10 Dec 2026: 09:00 local = 04:00Z.
 const TZ = "Asia/Karachi";
@@ -36,6 +36,27 @@ describe("worksDuring", () => {
     expect(worksDuring(hours, seg("emma", "16:30", "17:30"), TZ)).toBe(false);
     expect(worksDuring(hours, seg("emma", "08:30", "09:30"), TZ)).toBe(false);
     expect(worksDuring(hours, { staffId: "emma", startMs: at("10:00") + 86_400_000, endMs: at("11:00") + 86_400_000 }, TZ)).toBe(false); // Friday
+  });
+
+  it("on the nights the clocks change, compares real times: 01:30 + 2 hours ends at 04:30 in spring, 02:30 in autumn", async () => {
+    const NY = "America/New_York";
+    const nyAt = (iso: string): number => new Date(iso).getTime();
+    // Sun 14 Mar 2027: 02:00 becomes 03:00. A 01:30 start (06:30Z) for 120 minutes ends 04:30 local (08:30Z)
+    db.schedule.findMany.mockResolvedValue([{ staffId: "emma", dayOfWeek: 0, startTime: "00:00", endTime: "04:00", isAvailable: true }]);
+    let hours = await loadStaffHours("main", ["emma"]);
+    expect(worksDuring(hours, { staffId: "emma", startMs: nyAt("2027-03-14T06:30:00Z"), endMs: nyAt("2027-03-14T08:30:00Z") }, NY)).toBe(false);
+    // Sun 7 Nov 2027: 02:00 goes back to 01:00. From the first 01:00 (05:00Z), four hours ends 04:00 local (09:00Z)
+    db.schedule.findMany.mockResolvedValue([{ staffId: "emma", dayOfWeek: 0, startTime: "00:00", endTime: "04:00", isAvailable: true }]);
+    hours = await loadStaffHours("main", ["emma"]);
+    expect(worksDuring(hours, { staffId: "emma", startMs: nyAt("2027-11-07T05:00:00Z"), endMs: nyAt("2027-11-07T09:00:00Z") }, NY)).toBe(true);
+  });
+
+  it("counts seconds: a walk-in at 16:30:45 for 30 minutes runs past a 17:00 end, but one ending right on it fits", async () => {
+    db.schedule.findMany.mockResolvedValue([row(4, "09:00", "17:00")]);
+    const hours = await loadStaffHours("main", ["emma"]);
+    const start = at("16:30") + 45_000;
+    expect(worksDuring(hours, { staffId: "emma", startMs: start, endMs: start + 30 * 60_000 }, TZ)).toBe(false);
+    expect(worksDuring(hours, { staffId: "emma", startMs: start, endMs: at("17:00") }, TZ)).toBe(true);
   });
 
   it("treats back-to-back shifts as one, but not a gap between them", async () => {
@@ -93,10 +114,34 @@ describe("worksCheckFor", () => {
     expect(await works.why("emma", at("10:00") + week, at("11:00") + week)).toBe("Emma Wilson is off on Thu 17 Dec (Holiday).");
     expect(db.user.findUnique).toHaveBeenCalledTimes(1);
   });
+  it("lets a repeat booking's buffer run past the end of the shift: only the service itself must fit", async () => {
+    db.schedule.findMany.mockResolvedValue([row(4, "09:00", "17:00")]);
+    // 16:30–17:15: a 30-minute service plus a 15-minute buffer
+    expect(await worksCheckFor("main", 15)("emma", at("16:30"), at("17:15"))).toBe(true);
+    expect(await worksCheckFor("main", 15).why("emma", at("16:30"), at("17:15"))).toBeNull();
+    // ...but the service itself running past the end is refused
+    expect(await worksCheckFor("main", 15)("emma", at("16:45"), at("17:30"))).toBe(false);
+    expect(await worksCheckFor("main")("emma", at("16:30"), at("17:15"))).toBe(false); // no buffer: all of it must fit
+  });
 });
 
 describe("time off", () => {
   const away = (from: string, to: string, reason: string | null = "Holiday"): object => ({ staffId: "emma", startDate: new Date(`${from}T00:00:00Z`), endDate: new Date(`${to}T00:00:00Z`), reason });
+
+  it("reopening a booking checks only time off, not weekly hours: it was already theirs", async () => {
+    db.schedule.findMany.mockResolvedValue([row(4, "09:00", "12:00")]); // a 10:00-13:00 booking now runs past her hours
+    expect(await timeOffRefusal("main", [seg("emma", "10:00", "13:00")])).toBeNull();
+    db.timeOff.findMany.mockResolvedValue([away("2026-12-10", "2026-12-10")]);
+    expect(await timeOffRefusal("main", [seg("emma", "10:00", "13:00")])).toBe("Emma Wilson is off on Thu 10 Dec (Holiday).");
+    expect(await timeOffRefusal("main", [])).toBeNull();
+  });
+
+  it("an edit of an older booking loads time off from that day, not only from today", async () => {
+    db.schedule.findMany.mockResolvedValue([]);
+    const longAgo = Date.parse("2020-03-02T10:00:00Z");
+    await staffHoursRefusal("main", [{ staffId: "emma", startMs: longAgo, endMs: longAgo + 3_600_000 }]);
+    expect(db.timeOff.findMany.mock.calls[0][0].where.endDate.gte.getTime()).toBe(longAgo - 2 * 86_400_000);
+  });
 
   it("blocks whole days off in the salon's calendar, even for someone with no weekly hours, and names the day", async () => {
     db.schedule.findMany.mockResolvedValue([]);

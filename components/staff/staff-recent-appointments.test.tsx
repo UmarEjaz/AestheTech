@@ -7,7 +7,8 @@ const mockRefresh = vi.fn();
 const modalProps = vi.fn();
 vi.mock("@/lib/actions/appointment", () => ({ getAppointment: (...a: unknown[]) => mockGet(...a) }));
 vi.mock("next/navigation", () => ({ useRouter: () => ({ refresh: mockRefresh }) }));
-vi.mock("sonner", () => ({ toast: { error: vi.fn() } }));
+const mockToastError = vi.hoisted(() => vi.fn());
+vi.mock("sonner", () => ({ toast: { error: (...a: unknown[]) => mockToastError(...a) } }));
 vi.mock("@/components/appointments/appointment-detail-modal", () => ({
   AppointmentDetailModal: (props: { onDataChange: () => void; appointment: { id: string; status: string } }): React.ReactElement => {
     modalProps(props);
@@ -41,5 +42,14 @@ describe("StaffRecentAppointments", () => {
     fireEvent.click(screen.getByRole("button", { name: "Open appointment details" }));
     fireEvent.click(await screen.findByRole("button", { name: "changed SCHEDULED" }));
     await waitFor(() => expect(screen.queryByRole("button", { name: /changed/ })).toBeNull());
+  });
+
+  it("keeps the drawer open, and says so, when it can't be reloaded (server or connection trouble)", async () => {
+    mockGet.mockResolvedValueOnce({ success: true, data: { id: "a1", status: "SCHEDULED" } }).mockRejectedValueOnce(new TypeError("Failed to fetch"));
+    render(<StaffRecentAppointments appointments={[row]} timezone="UTC" currencyCode="USD" permissions={{ canUpdate: true, canCancel: true, canDelete: true }} />);
+    fireEvent.click(screen.getByRole("button", { name: "Open appointment details" }));
+    fireEvent.click(await screen.findByRole("button", { name: "changed SCHEDULED" }));
+    await waitFor(() => expect(mockToastError).toHaveBeenCalledWith("The change was saved, but this window might still show outdated details. Close and reopen it to see the latest changes."));
+    expect(screen.getByRole("button", { name: "changed SCHEDULED" })).toBeTruthy();
   });
 });

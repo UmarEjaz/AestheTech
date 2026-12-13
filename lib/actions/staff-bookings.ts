@@ -3,14 +3,16 @@
 import { revalidatePath } from "next/cache";
 import { z } from "zod";
 import { prisma } from "@/lib/prisma";
+import { isRealDay } from "@/lib/utils/real-day";
 import { checkAuth } from "@/lib/auth-helpers";
 import { hasPermission } from "@/lib/permissions";
 import { branchAuthorities, loadOrg } from "@/lib/branch-authority";
 import { activeMemberAt, bookableStaffAt, pastStaffAfter } from "@/lib/bookable-staff";
 import { runSerializable } from "@/lib/db-retry";
+import { holdStaffAtBranch, StaffGone } from "@/lib/staff-providers";
 import { invalidateDashboardCache } from "@/lib/redis";
 import { upcomingBookingsWhere } from "@/lib/upcoming-bookings";
-import { computeSegments, hasSegmentConflict, isOverlapConstraintError, type Segment } from "@/lib/appointment-segments";
+import { busySegments, computeSegments, hasSegmentConflict, isOverlapConstraintError, type Segment } from "@/lib/appointment-segments";
 import { loadStaffHours, staffHoursRefusal, worksDuring } from "@/lib/staff-hours";
 import type { ActionResult } from "@/lib/types";
 import type { Prisma } from "@prisma/client";
@@ -59,7 +61,7 @@ export interface BookingsCursor {
   id: string;
 }
 // A real calendar day ("2026-02-31" isn't one)
-const day = z.string().regex(DAY).refine((d) => new Date(`${d}T00:00:00Z`).toISOString().slice(0, 10) === d);
+const day = z.string().regex(DAY).refine(isRealDay);
 const inputSchema = z.object({
   userId: z.string().min(1),
   salonId: z.string().min(1),
@@ -68,8 +70,8 @@ const inputSchema = z.object({
 });
 
 /** The time slices of a booking that `userId` still does (its live services), from its ordered services. */
-function slicesOf(start: Date, lines: { staffId: string; duration: number; active: boolean }[], userId: string): Segment[] {
-  return computeSegments(start.getTime(), lines).filter((s, i) => s.staffId === userId && lines[i].active);
+function slicesOf(start: Date, lines: { staffId: string; duration: number; active: boolean; segmentEnd?: Date | null }[], userId: string): Segment[] {
+  return busySegments(start.getTime(), lines).filter((s, i) => s.staffId === userId && lines[i].active);
 }
 
 /**
@@ -84,17 +86,17 @@ async function busyByBooking(salonIds: string[], candidates: string[], slices: M
   const others = await prisma.appointment.findMany({
     where: {
       salonId: { in: salonIds },
-      id: { notIn: [...slices.keys()] },
       status: { notIn: [...FREED_STATUSES] },
       services: { some: { staffId: { in: candidates } } },
       OR: all.map((s) => ({ startTime: { lt: new Date(s.endMs) }, endTime: { gt: new Date(s.startMs) } })),
     },
-    select: { startTime: true, services: { orderBy: { order: "asc" }, select: { staffId: true, duration: true } } },
+    select: { id: true, startTime: true, services: { orderBy: { order: "asc" }, select: { staffId: true, duration: true, segmentEnd: true } } },
   });
-  const otherSegs = others.flatMap((o) => computeSegments(o.startTime.getTime(), o.services));
+  // Each booking is compared with every other one, the rest of this page included (two of them can overlap); only itself is left out
+  const otherSegs = others.flatMap((o) => busySegments(o.startTime.getTime(), o.services).map((seg) => ({ ...seg, bookingId: o.id })));
   for (const [id, mine] of slices) {
     const ids = new Set<string>();
-    for (const b of otherSegs) if (candidates.includes(b.staffId) && mine.some((a) => a.startMs < b.endMs && a.endMs > b.startMs)) ids.add(b.staffId);
+    for (const b of otherSegs) if (b.bookingId !== id && candidates.includes(b.staffId) && mine.some((a) => a.startMs < b.endMs && a.endMs > b.startMs)) ids.add(b.staffId);
     busy.set(id, [...ids]);
   }
   return busy;
@@ -155,7 +157,7 @@ export async function getUpcomingBookings(input: { userId: string; salonId: stri
         id: true,
         startTime: true,
         client: { select: { firstName: true, lastName: true } },
-        services: { orderBy: { order: "asc" }, select: { staffId: true, duration: true, active: true, service: { select: { name: true } } } },
+        services: { orderBy: { order: "asc" }, select: { staffId: true, duration: true, active: true, segmentEnd: true, service: { select: { name: true } } } },
       },
     });
     const rows = page.slice(0, PAGE_SIZE);
@@ -211,7 +213,7 @@ export async function reassignBooking(input: { appointmentId: string; fromStaffI
     const [appt, to] = await Promise.all([
       prisma.appointment.findFirst({
         where: { id: appointmentId, ...upcomingBookingsWhere(fromStaffId, salonId, new Date()) },
-        select: { startTime: true, pastStaffIds: true, services: { orderBy: { order: "asc" }, select: { id: true, staffId: true, duration: true, active: true } } },
+        select: { startTime: true, pastStaffIds: true, services: { orderBy: { order: "asc" }, select: { id: true, staffId: true, duration: true, active: true, segmentEnd: true } } },
       }),
       prisma.userSalon.findFirst({ where: { userId: toStaffId, ...activeMemberAt(salonId) }, select: { isServiceProvider: true, user: { select: { firstName: true, lastName: true } } } }),
     ]);
@@ -222,10 +224,12 @@ export async function reassignBooking(input: { appointmentId: string; fromStaffI
 
     // Only the person's live services move (a removed one keeps who it was)
     const movesLine = (s: { staffId: string; active: boolean }): boolean => s.staffId === fromStaffId && s.active;
-    const lines = appt.services.map((s) => ({ staffId: movesLine(s) ? toStaffId : s.staffId, duration: s.duration }));
+    const lines = appt.services.map((s) => ({ staffId: movesLine(s) ? toStaffId : s.staffId, duration: s.duration, segmentEnd: s.segmentEnd }));
     const moved = appt.services.filter(movesLine).map((s) => s.id);
-    // Only the slices they'd take over are checked: their hours now, and below whether they're free then
+    // Only the slices they'd take over are checked: the service itself against their hours (a buffer may run past the
+    // end of their shift), and below the whole busy time, buffer included, against their other bookings
     const theirs = computeSegments(appt.startTime.getTime(), lines).filter((_, i) => movesLine(appt.services[i]));
+    const theirsBusy = busySegments(appt.startTime.getTime(), lines).filter((_, i) => movesLine(appt.services[i]));
     const offHours = await staffHoursRefusal(salonId, theirs);
     if (offHours) return { success: false, error: offHours };
     const outcome = await runSerializable(async (tx): Promise<"moved" | "busy" | "changed"> => {
@@ -233,8 +237,9 @@ export async function reassignBooking(input: { appointmentId: string; fromStaffI
       const now = await tx.appointment.findFirst({ where: { id: appointmentId, ...upcomingBookingsWhere(fromStaffId, salonId, new Date()) }, select: { startTime: true, pastStaffIds: true, services: { orderBy: { order: "asc" }, select: { id: true, staffId: true } } } });
       const same = now && now.startTime.getTime() === appt.startTime.getTime() && now.services.length === appt.services.length && now.services.every((s, i) => s.id === appt.services[i].id && s.staffId === appt.services[i].staffId);
       if (!same) return "changed";
+      await holdStaffAtBranch(tx, [toStaffId], salonId); // still works here, and stays so until it's saved
       // At any branch of the organization: someone booked at another branch is busy too
-      if (await hasSegmentConflict(tx, salonId, theirs, appointmentId)) return "busy";
+      if (await hasSegmentConflict(tx, salonId, theirsBusy, appointmentId)) return "busy";
       await tx.appointmentService.updateMany({ where: { id: { in: moved }, staffId: fromStaffId }, data: { staffId: toStaffId } });
       const past = pastStaffAfter(now.pastStaffIds, [fromStaffId], [toStaffId]);
       if (past) await tx.appointment.update({ where: { id: appointmentId }, data: { pastStaffIds: past } });
@@ -258,6 +263,7 @@ export async function reassignBooking(input: { appointmentId: string; fromStaffI
     return { success: true, data: { toName } };
   } catch (error) {
     if (isOverlapConstraintError(error)) return { success: false, error: "That staff member is already booked at that time." };
+    if (error instanceof StaffGone) return { success: false, error: "The person you picked no longer works at this branch. Refresh the list and pick someone else." };
     console.error("Error reassigning booking:", error);
     return { success: false, error: "Failed to reassign the booking" };
   }

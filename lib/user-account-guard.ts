@@ -90,6 +90,30 @@ export async function isOrgOwnerOver(actorUserId: string, targetUserId: string, 
   return owners.some((o) => o.userId === actorUserId) && !owners.some((o) => o.userId === targetUserId);
 }
 
+/**
+ * May the actor manage this person's settings at the branch they're using (their permission overrides there)?
+ * A co-owner (Owner of the main salon) is never managed by someone else, whatever role they hold at this branch:
+ * that's decided first, before roles are compared. Otherwise: a higher role here, or the organization's owner.
+ */
+export async function mayManagePersonHere(
+  actor: { userId: string; roleId: string | null; isSuperAdmin: boolean; salonId: string },
+  targetUserId: string,
+  targetRoleId: string
+): Promise<boolean> {
+  if (actor.isSuperAdmin) return true;
+  if (targetUserId !== actor.userId) {
+    const salon = await prisma.salon.findUnique({ where: { id: actor.salonId }, select: { id: true, parentSalonId: true } });
+    const coOwner = salon
+      ? await prisma.userSalon.findFirst({
+          where: { userId: targetUserId, salonId: salon.parentSalonId ?? salon.id, isActive: true, roleDefinition: { isSystem: true, slug: SYSTEM_ROLES.OWNER } },
+          select: { id: true },
+        })
+      : null;
+    if (coOwner) return false;
+  }
+  return (await canManageRole(actor.roleId, targetRoleId, false, actor.salonId)) || (await isOrgOwnerOver(actor.userId, targetUserId, actor.salonId));
+}
+
 type SharedDetails = { firstName: string; lastName: string; email: string; phone: string | null; isActive: boolean };
 
 /**
@@ -100,13 +124,14 @@ type SharedDetails = { firstName: string; lastName: string; email: string; phone
  */
 export function changesSharedDetails(
   current: SharedDetails,
-  edit: { firstName: string; lastName: string; email: string; phone?: string | null; isActive?: boolean }
+  edit: { firstName?: string; lastName?: string; email?: string; phone?: string | null; isActive?: boolean }
 ): boolean {
+  // A detail left out isn't being changed
   return (
-    edit.firstName !== current.firstName ||
-    edit.lastName !== current.lastName ||
-    edit.email !== current.email ||
-    (edit.phone || null) !== current.phone ||
+    (edit.firstName !== undefined && edit.firstName !== current.firstName) ||
+    (edit.lastName !== undefined && edit.lastName !== current.lastName) ||
+    (edit.email !== undefined && edit.email !== current.email) ||
+    (edit.phone !== undefined && (edit.phone || null) !== current.phone) ||
     (edit.isActive !== undefined && edit.isActive !== current.isActive)
   );
 }

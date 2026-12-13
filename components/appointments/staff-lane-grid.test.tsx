@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { describe, it, expect, vi, beforeEach, afterEach, type Mock } from "vitest";
-import { render, screen, fireEvent } from "@testing-library/react";
+import { render, screen, fireEvent, waitFor } from "@testing-library/react";
 import { StaffLaneGrid } from "./staff-lane-grid";
 import type { AppointmentListItem } from "@/lib/actions/appointment";
 import type { LaneStaff } from "./lane-staff";
@@ -345,5 +345,22 @@ describe("StaffLaneGrid — drag to reschedule", () => {
     fireEvent.keyDown(grid, { key: "ArrowRight" });
     fireEvent.keyDown(grid, { key: "Enter" });
     expect(onBookSlot).toHaveBeenCalledWith("stf_2", expect.any(String));
+  });
+
+  it("opens a lane note's explanation while the keyboard highlight is in that lane, and only then", async () => {
+    const staff = [{ id: "stf_1", firstName: "Emma", lastName: "Wilson", closed: true }, { id: "stf_2", firstName: "Liam", lastName: "Brown" }];
+    render(<StaffLaneGrid {...baseProps} staff={staff} appointments={[makeAppt()]} staffYouManage={["stf_1"]} />);
+    const grid = screen.getByLabelText(/^Staff schedule\./);
+    fireEvent.mouseDown(grid); // a click doesn't open it
+    expect(screen.queryByText(/Emma doesn't take bookings\./)).toBeNull();
+    fireEvent.keyDown(grid, { key: "ArrowDown" }); // the keyboard does, with how to turn bookings back on read out too
+    expect((await screen.findAllByText(/Emma doesn't take bookings\./)).length).toBeGreaterThan(0);
+    expect(screen.getByRole("status").textContent).toContain(`turn on "Takes bookings"`);
+    fireEvent.keyDown(grid, { key: "ArrowRight" }); // moving to another lane closes it
+    await waitFor(() => expect(screen.queryByText(/Emma doesn't take bookings\./)).toBeNull());
+    fireEvent.keyDown(grid, { key: "ArrowLeft" });
+    expect((await screen.findAllByText(/Emma doesn't take bookings\./)).length).toBeGreaterThan(0);
+    fireEvent.blur(grid); // and so does leaving the calendar
+    await waitFor(() => expect(screen.queryByText(/Emma doesn't take bookings\./)).toBeNull());
   });
 });

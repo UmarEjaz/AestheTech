@@ -5,7 +5,7 @@ import { render, screen, fireEvent, waitFor } from "@testing-library/react";
 const mockUpdate = vi.fn();
 const mockToastSuccess = vi.fn();
 const mockToastError = vi.fn();
-vi.mock("@/lib/actions/user", () => ({ updateUser: (...a: unknown[]) => mockUpdate(...a) }));
+vi.mock("@/lib/actions/user", () => ({ updateStaffDetails: (...a: unknown[]) => mockUpdate(...a) }));
 vi.mock("sonner", () => ({ toast: { success: (...a: unknown[]) => mockToastSuccess(...a), error: (...a: unknown[]) => mockToastError(...a) } }));
 
 import { EditableStaffName, StaffContactCard, type EditablePerson } from "./staff-details-editor";
@@ -24,7 +24,7 @@ describe("renaming someone on their profile", { timeout: 20_000 }, () => {
     fireEvent.click(screen.getByRole("button", { name: "Edit name" }));
     fireEvent.change(screen.getByLabelText("Last name"), { target: { value: " Smith " } });
     fireEvent.click(screen.getByRole("button", { name: "Save" }));
-    await waitFor(() => expect(mockUpdate).toHaveBeenCalledWith({ id: "emma", firstName: "Emma", lastName: "Smith", email: "emma@example.test", phone: "+1234" }));
+    await waitFor(() => expect(mockUpdate).toHaveBeenCalledWith({ id: "emma", firstName: "Emma", lastName: "Smith" }));
     expect(mockToastSuccess).toHaveBeenCalledWith("Name changed to Emma Smith.");
   });
 

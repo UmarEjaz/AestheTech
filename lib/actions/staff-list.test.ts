@@ -2,9 +2,14 @@ import { describe, it, expect, vi, beforeEach } from "vitest";
 
 // The staff list: the people at the branch you're using, with their role there (switch branch to see another).
 
-const { db, mockCheckAuth } = vi.hoisted(() => ({
+const { db, mockCheckAuth, mockAuthorities } = vi.hoisted(() => ({
   mockCheckAuth: vi.fn(),
-  db: { user: { findMany: vi.fn(), count: vi.fn() }, $queryRaw: vi.fn() },
+  mockAuthorities: vi.fn(),
+  db: { user: { findMany: vi.fn(), count: vi.fn() }, userSalon: { findMany: vi.fn() }, $queryRaw: vi.fn() },
+}));
+vi.mock("@/lib/branch-authority", () => ({
+  loadOrg: vi.fn(async () => ({ rootId: "main", branches: [{ id: "main", name: "Main", parentSalonId: null }] })),
+  branchAuthorities: (...a: unknown[]) => mockAuthorities(...a),
 }));
 vi.mock("server-only", () => ({}));
 vi.mock("@/lib/prisma", () => ({ prisma: db }));
@@ -24,6 +29,8 @@ beforeEach((): void => {
   db.user.findMany.mockResolvedValue([]);
   db.user.count.mockResolvedValue(0);
   db.$queryRaw.mockResolvedValue([]);
+  db.userSalon.findMany.mockResolvedValue([]);
+  mockAuthorities.mockResolvedValue(new Map([["main", { orgOwner: false }]]));
 });
 
 describe("the staff list", () => {
@@ -37,6 +44,19 @@ describe("the staff list", () => {
     if (!result.success) throw new Error(result.error);
     expect(result.data.users.map((u) => [u.id, u.roleName, u._count.appointments, u._count.sales])).toEqual([["emma", "Staff", 3, 2], ["nora", "Admin", 0, 2]]);
     expect([result.data.total, result.data.totalPages]).toEqual([2, 1]);
+  });
+
+  it("marks who the organization's owner may change whatever their role here: everyone but a co-owner", async () => {
+    db.user.findMany.mockResolvedValue([user("omar", "Owner"), user("emma", "Staff")]);
+    db.userSalon.findMany.mockResolvedValue([{ userId: "omar" }]); // an Owner of the main salon: a co-owner
+    mockAuthorities.mockResolvedValue(new Map([["main", { orgOwner: true }]]));
+    const asOrgOwner = await getUsers({ page: 1, limit: 15 });
+    if (!asOrgOwner.success) throw new Error(asOrgOwner.error);
+    expect(asOrgOwner.data.users.map((u) => [u.id, u.orgOwnerOver])).toEqual([["omar", false], ["emma", true]]);
+    mockAuthorities.mockResolvedValue(new Map([["main", { orgOwner: false }]]));
+    const asOther = await getUsers({ page: 1, limit: 15 });
+    if (!asOther.success) throw new Error(asOther.error);
+    expect(asOther.data.users.every((u) => !u.orgOwnerOver)).toBe(true);
   });
 
   it("refuses a bad request, and someone not allowed to see staff", async () => {

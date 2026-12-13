@@ -28,3 +28,6 @@ export interface DaysOff {
 export function orOffline<T>(call: Promise<ActionResult<T>>): Promise<ActionResult<T>> {
   return call.catch((): ActionResult<T> => ({ success: false, error: "Couldn't reach the server. Check the connection and try again." }));
 }
+
+/** getAppointment's refusal when the appointment no longer exists (deleted), as opposed to a failed read. */
+export const APPOINTMENT_NOT_FOUND = "Appointment not found";

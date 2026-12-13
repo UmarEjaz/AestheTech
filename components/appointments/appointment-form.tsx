@@ -8,7 +8,7 @@ import { zodResolver } from "@hookform/resolvers/zod";
 import { z } from "zod";
 import { format } from "date-fns";
 import { TZDate } from "@date-fns/tz";
-import { formatInTz } from "@/lib/utils/timezone";
+import { formatInTz, walkInStart } from "@/lib/utils/timezone";
 import { type BookingMode } from "@/lib/constants/booking-modes";
 
 // Anchor a picked calendar day (its Y/M/D as the user saw it) to NOON in the salon
@@ -770,7 +770,7 @@ export function AppointmentForm({
       const result = await createAppointment({
         clientId,
         services,
-        startTime: new Date(),
+        startTime: walkInStart(),
         notes: watch("notes") || undefined,
       });
       if (result.success) {

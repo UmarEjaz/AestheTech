@@ -44,23 +44,27 @@ export const userSchema = z.object({
   path: ["confirmPassword"],
 });
 
+// Only the details sent are saved, so two edits made at once (say a name and a phone) never undo each other
 export const userUpdateSchema = z.object({
   id: z.string().min(1, "User ID is required"),
   firstName: z
     .string()
     .trim()
     .min(1, "First name is required")
-    .max(50, "First name must be less than 50 characters"),
+    .max(50, "First name must be less than 50 characters")
+    .optional(), // left out = unchanged
   lastName: z
     .string()
     .trim()
     .min(1, "Last name is required")
-    .max(50, "Last name must be less than 50 characters"),
+    .max(50, "Last name must be less than 50 characters")
+    .optional(), // left out = unchanged
   email: z
     .string()
     .trim()
     .min(1, "Email is required")
-    .email("Invalid email address"),
+    .email("Invalid email address")
+    .optional(), // left out = unchanged
   phone: z
     .string()
     .trim()

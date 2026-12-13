@@ -36,7 +36,7 @@ export function StaffScheduleCard({ staffId, fullName, shifts, canEdit }: StaffS
       </CardHeader>
       <CardContent>
         {shifts.length === 0 ? (
-          <p className="text-sm text-muted-foreground">No hours set, so {fullName} can be booked any time the salon is open.</p>
+          <p className="text-sm text-muted-foreground">No working hours are set, so {fullName} can be booked any time the salon is open.</p>
         ) : working.length === 0 ? (
           <p className="text-sm text-muted-foreground">Not working on any day.</p>
         ) : (

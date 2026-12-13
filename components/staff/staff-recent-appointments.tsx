@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useRef, useState, type ReactElement } from "react";
+import { useRef, useState, type ReactElement } from "react";
 import { useRouter } from "next/navigation";
 import { toast } from "sonner";
 import { formatInTz } from "@/lib/utils/timezone";
@@ -15,6 +15,7 @@ import {
 import { Badge } from "@/components/ui/badge";
 import { AppointmentDetailModal } from "@/components/appointments/appointment-detail-modal";
 import { getAppointment, type AppointmentListItem } from "@/lib/actions/appointment";
+import { APPOINTMENT_NOT_FOUND, orOffline } from "@/lib/types";
 
 // Limited shape carried in the staff-detail page (see UserDetail.appointments).
 type Row = {
@@ -58,21 +59,27 @@ export function StaffRecentAppointments({
   permissions: AppointmentPermissions;
 }): ReactElement {
   const router = useRouter();
-  const [selected, setSelected] = useState<AppointmentListItem | null>(null);
-  // The appointment open in the drawer right now, so a reload that finishes after it's closed doesn't reopen it
+  const [selected, setSelectedState] = useState<AppointmentListItem | null>(null);
+  // The appointment open in the drawer right now, so a reload that finishes after it's closed doesn't reopen it.
+  // Noted at the same moment it's shown (not a moment later), so a quick click on the drawer is never ignored
   const openId = useRef<string | null>(null);
-  useEffect(() => {
-    openId.current = selected?.id ?? null;
-  }, [selected]);
+  const setSelected = (appointment: AppointmentListItem | null): void => {
+    openId.current = appointment?.id ?? null;
+    setSelectedState(appointment);
+  };
   const [loadingId, setLoadingId] = useState<string | null>(null);
 
-  // After a change in the drawer: refresh the table, and show the appointment as it is now (or close if it's gone)
+  // After a change in the drawer: refresh the table, and show the appointment as it is now. Close only if it's
+  // gone; if it couldn't be read (connection, server), keep it open and say so
   const reload = async (): Promise<void> => {
     router.refresh();
     if (!selected) return;
     const id = selected.id;
-    const result = await getAppointment(id).catch(() => null);
-    if (openId.current === id) setSelected(result?.success ? result.data : null);
+    const result = await orOffline(getAppointment(id));
+    if (openId.current !== id) return;
+    if (result.success) setSelected(result.data);
+    else if (result.error === APPOINTMENT_NOT_FOUND) setSelected(null);
+    else toast.error("The change was saved, but this window might still show outdated details. Close and reopen it to see the latest changes.");
   };
 
   const openAppointment = async (id: string): Promise<void> => {

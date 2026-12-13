@@ -2,7 +2,7 @@
 
 import { useState, type ReactElement } from "react";
 import { useRouter } from "next/navigation";
-import { useForm } from "react-hook-form";
+import { useForm, type FieldErrors } from "react-hook-form";
 import { zodResolver } from "@hookform/resolvers/zod";
 import { Loader2, Scissors } from "lucide-react";
 import { toast } from "sonner";
@@ -22,11 +22,11 @@ import { Switch } from "@/components/ui/switch";
 import { userSchema, UserFormData, UserFormInput } from "@/lib/validations/user";
 import { createUser } from "@/lib/actions/user";
 import { useRoles, type RoleInfo } from "@/lib/roles-context";
-import { SYSTEM_ROLES, SYSTEM_ROLE_HIERARCHY } from "@/lib/roles";
+import { SYSTEM_ROLE_HIERARCHY } from "@/lib/roles";
 import type { StaffBranchRow } from "@/lib/actions/staff-transfer";
 import { PasswordField } from "./password-field";
 import { NewStaffBranches, type NewStaffBranch } from "./new-staff-branches";
-import { ExistingPersonNotice, useExistingPerson } from "./existing-person-notice";
+import { ExistingPersonMessage, ExistingPersonNotice, existingPersonAnnouncement, useExistingPerson } from "./existing-person-notice";
 import { orOffline } from "@/lib/types";
 
 interface StaffFormProps {
@@ -43,9 +43,9 @@ export function StaffForm({ currentUserRole, isSuperAdmin = false, otherBranches
   const roles = useRoles();
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [extraBranches, setExtraBranches] = useState<NewStaffBranch[]>([]);
-  // Roles are identified by their RoleDefinition id; a new person starts as Staff
-  const initialRoleId = roles.find((r) => r.slug === SYSTEM_ROLES.STAFF)?.id ?? "";
-  const [selectedRole, setSelectedRole] = useState<string>(initialRoleId);
+  // Roles are identified by their RoleDefinition id; none is picked for you, so the role given is a deliberate choice
+  const [selectedRole, setSelectedRole] = useState<string>("");
+  const [triedCreate, setTriedCreate] = useState(false); // Create was pressed: mark any branch still without a role
   const [isServiceProvider, setIsServiceProvider] = useState(true); // on by default, like every other branch ticked
 
   // Filter available roles based on current user's role hierarchy
@@ -61,11 +61,16 @@ export function StaffForm({ currentUserRole, isSuperAdmin = false, otherBranches
   };
 
   const availableRoles = getAvailableRoles();
+  const pickRole = (value: string): void => {
+    setSelectedRole(value);
+    setValue("role", value, { shouldValidate: true });
+  };
 
   const {
     register,
     handleSubmit,
     watch,
+    setValue,
     formState: { errors },
   } = useForm<UserFormInput, unknown, UserFormData>({
     resolver: zodResolver(userSchema),
@@ -74,7 +79,7 @@ export function StaffForm({ currentUserRole, isSuperAdmin = false, otherBranches
       lastName: "",
       email: "",
       phone: "",
-      role: initialRoleId,
+      role: "",
       password: "",
       confirmPassword: "",
     },
@@ -84,7 +89,16 @@ export function StaffForm({ currentUserRole, isSuperAdmin = false, otherBranches
   // An email or phone belongs to one person, so a second account can't be made with either
   const existing = useExistingPerson(watch("email") ?? "", watch("phone") ?? "");
 
+  // Something's missing: the role box is a picker the form can't move to itself, so move there when it's the only gap
+  const onInvalid = (errs: FieldErrors<UserFormData>): void => {
+    setTriedCreate(true);
+    if (Object.keys(errs).length === 1 && errs.role) document.getElementById("role")?.focus();
+  };
+
   const onSubmit = async (data: UserFormData): Promise<void> => {
+    const roleless = otherBranches.find((b) => extraBranches.some((x) => x.salonId === b.salonId && !x.roleId));
+    setTriedCreate(true);
+    if (roleless) return void document.getElementById(`new-branch-${roleless.salonId}-role`)?.focus();
     setIsSubmitting(true);
 
     try {
@@ -103,7 +117,7 @@ export function StaffForm({ currentUserRole, isSuperAdmin = false, otherBranches
   };
 
   return (
-    <form onSubmit={handleSubmit(onSubmit)} className="space-y-6">
+    <form onSubmit={handleSubmit(onSubmit, onInvalid)} className="space-y-6">
       <Card>
         <CardHeader>
           <CardTitle>Basic Information</CardTitle>
@@ -112,7 +126,8 @@ export function StaffForm({ currentUserRole, isSuperAdmin = false, otherBranches
           </CardDescription>
         </CardHeader>
         <CardContent className="space-y-4">
-          <div className="grid gap-4 sm:grid-cols-2">
+          {/* Someone who already has an account keeps their name: they're added, not created */}
+          {!existing && <div className="grid gap-4 sm:grid-cols-2">
             <div className="space-y-2">
               <Label htmlFor="firstName">First Name *</Label>
               <Input
@@ -135,10 +150,12 @@ export function StaffForm({ currentUserRole, isSuperAdmin = false, otherBranches
                 <p className="text-sm text-destructive">{errors.lastName.message}</p>
               )}
             </div>
-          </div>
+          </div>}
 
+          {/* Once someone is found, only the detail that found them shows (the other one wouldn't be saved),
+              in its usual half, with the message about them in the other half */}
           <div className="grid gap-4 sm:grid-cols-2">
-            <div className="space-y-2">
+            <div className={`space-y-2 ${existing?.matchedBy === "phone" ? "hidden" : ""}`}>
               <Label htmlFor="email">Email *</Label>
               <Input
                 id="email"
@@ -150,7 +167,9 @@ export function StaffForm({ currentUserRole, isSuperAdmin = false, otherBranches
                 <p className="text-sm text-destructive">{errors.email.message}</p>
               )}
             </div>
-            <div className="space-y-2">
+            {/* Between the two, so it fills whichever half the hidden one leaves */}
+            {existing && <ExistingPersonMessage person={existing} />}
+            <div className={`space-y-2 ${existing?.matchedBy === "email" ? "hidden" : ""}`}>
               <Label htmlFor="phone">Phone</Label>
               <Input
                 id="phone"
@@ -165,10 +184,20 @@ export function StaffForm({ currentUserRole, isSuperAdmin = false, otherBranches
         </CardContent>
       </Card>
 
+      {/* Always on the page, so a screen reader reads out who was found the moment they are */}
+      <p role="status" className="sr-only">{existing ? existingPersonAnnouncement(existing) : ""}</p>
       {existing && (
-        <ExistingPersonNotice person={existing} roleId={selectedRole} roleName={roles.find((r) => r.id === selectedRole)?.name ?? ""} isServiceProvider={isServiceProvider} otherBranches={extraBranches} />
+        <ExistingPersonNotice person={existing} roles={availableRoles} roleId={selectedRole} onRoleChange={pickRole} isServiceProvider={isServiceProvider} onBookableChange={setIsServiceProvider} />
+      )}
+      {/* Nothing to add (already here, or inactive): still a way back */}
+      {existing && (existing.worksHere || !existing.isActive) && (
+        <div className="flex justify-end">
+          <Button type="button" variant="outline" onClick={() => router.back()}>Cancel</Button>
+        </div>
       )}
 
+      {/* An existing person is added to this branch only, from the box above; the rest is for a new account */}
+      {!existing && <>
       <Card>
         <CardHeader>
           <CardTitle>Role & Permissions</CardTitle>
@@ -181,9 +210,9 @@ export function StaffForm({ currentUserRole, isSuperAdmin = false, otherBranches
             <Label htmlFor="role">Role *</Label>
             <Select
               value={selectedRole}
-              onValueChange={(value) => setSelectedRole(value)}
+              onValueChange={pickRole}
             >
-              <SelectTrigger id="role">
+              <SelectTrigger id="role" aria-invalid={!!errors.role} aria-describedby={errors.role ? "role-error" : undefined}>
                 <SelectValue placeholder="Select a role" />
               </SelectTrigger>
               <SelectContent>
@@ -194,6 +223,7 @@ export function StaffForm({ currentUserRole, isSuperAdmin = false, otherBranches
                 ))}
               </SelectContent>
             </Select>
+            {errors.role && <p id="role-error" className="text-sm text-destructive">Pick a role.</p>}
             {availableRoles.length === 0 && (
               <p className="text-sm text-muted-foreground">
                 You can only assign roles lower than your own.
@@ -216,7 +246,7 @@ export function StaffForm({ currentUserRole, isSuperAdmin = false, otherBranches
         </CardContent>
       </Card>
 
-      <NewStaffBranches rows={otherBranches} value={extraBranches} onChange={setExtraBranches} />
+      <NewStaffBranches rows={otherBranches} value={extraBranches} onChange={setExtraBranches} showMissing={triedCreate} />
 
       <Card>
         <CardHeader>
@@ -240,7 +270,7 @@ export function StaffForm({ currentUserRole, isSuperAdmin = false, otherBranches
         </CardContent>
       </Card>
 
-      <div className="flex gap-4">
+      <div className="flex justify-end gap-4">
         <Button
           type="button"
           variant="outline"
@@ -249,11 +279,12 @@ export function StaffForm({ currentUserRole, isSuperAdmin = false, otherBranches
         >
           Cancel
         </Button>
-        <Button type="submit" disabled={isSubmitting || availableRoles.length === 0 || existing !== null}>
+        <Button type="submit" disabled={isSubmitting || availableRoles.length === 0}>
           {isSubmitting && <Loader2 className="mr-2 h-4 w-4 animate-spin" />}
           Create Staff Member
         </Button>
       </div>
+      </>}
     </form>
   );
 }

@@ -18,12 +18,12 @@ interface NewStaffBranchesProps {
   rows: StaffBranchRow[];
   value: NewStaffBranch[];
   onChange: (value: NewStaffBranch[]) => void;
+  /** Create was pressed: mark each ticked branch still without a role. */
+  showMissing?: boolean;
 }
 
-const defaultRole = (row: StaffBranchRow): string => row.roles.find((r) => r.slug === "staff")?.id ?? row.roles[row.roles.length - 1]?.id ?? "";
-
 /** "Add staff": the other branches the new person also starts at, each with its own role and bookings. */
-export function NewStaffBranches({ rows, value, onChange }: NewStaffBranchesProps): ReactElement | null {
+export function NewStaffBranches({ rows, value, onChange, showMissing }: NewStaffBranchesProps): ReactElement | null {
   if (rows.length === 0) return null;
   const set = (salonId: string, next: NewStaffBranch | null): void =>
     onChange([...value.filter((b) => b.salonId !== salonId), ...(next ? [next] : [])]);
@@ -43,7 +43,7 @@ export function NewStaffBranches({ rows, value, onChange }: NewStaffBranchesProp
                 <Checkbox
                   id={`${id}-works`}
                   checked={picked !== undefined}
-                  onCheckedChange={(v) => set(row.salonId, v === true ? { salonId: row.salonId, roleId: defaultRole(row), isServiceProvider: true } : null)}
+                  onCheckedChange={(v) => set(row.salonId, v === true ? { salonId: row.salonId, roleId: "", isServiceProvider: true } : null)}
                 />
                 <Label htmlFor={`${id}-works`} className="font-medium">{row.name}</Label>
               </div>
@@ -53,9 +53,10 @@ export function NewStaffBranches({ rows, value, onChange }: NewStaffBranchesProp
                   branchName={row.name}
                   roles={row.roles}
                   roleId={picked.roleId}
-                  onRoleChange={(roleId) => set(row.salonId, { ...picked, roleId })}
+                  onRoleChange={(roleId) => set(row.salonId, { ...picked, roleId })} // none picked for you: a deliberate choice
                   bookable={picked.isServiceProvider}
                   onBookableChange={(isServiceProvider) => set(row.salonId, { ...picked, isServiceProvider })}
+                  missingRole={showMissing}
                 />
               )}
             </div>

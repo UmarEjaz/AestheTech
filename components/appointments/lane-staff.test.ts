@@ -1,8 +1,8 @@
 import { describe, it, expect } from "vitest";
-import { offOn, lanesFor } from "./lane-staff";
+import { offOn, lanesFor, type DaysOff } from "./lane-staff";
 import type { AppointmentListItem } from "@/lib/actions/appointment";
 
-const appt = (...staff: { id: string; firstName: string; lastName?: string | null }[]): AppointmentListItem =>
+const appt = (...staff: { id: string; firstName: string; lastName?: string | null; daysOff?: DaysOff[] }[]): AppointmentListItem =>
   ({ services: staff.map((s) => ({ staff: s })) }) as unknown as AppointmentListItem;
 const liam = { id: "liam", firstName: "Liam", lastName: "Brown" };
 
@@ -14,6 +14,11 @@ describe("lanesFor", () => {
       { id: "emma", firstName: "Emma", lastName: "Wilson", closed: true },
       { id: "zoe", firstName: "Zoe", lastName: "", closed: true },
     ]);
+  });
+
+  it("keeps a closed lane's time off, so the calendar marks those days and won't take a drop there", () => {
+    const off = [{ from: "2026-12-15", to: "2026-12-15", reason: "Holiday", addedBy: "Sara Khan" }];
+    expect(lanesFor([liam], [appt({ id: "zoe", firstName: "Zoe", daysOff: off })], [])[1]).toEqual({ id: "zoe", firstName: "Zoe", lastName: "", closed: true, daysOff: off });
   });
 
   it("shows only the chosen staff when the view is filtered", () => {

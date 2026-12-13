@@ -35,6 +35,13 @@ export const scheduleSchema = z.object({
 );
 
 // Schema for bulk schedule creation (week template)
+/** Refusing a week with no working day left (the week editor, or the last shift turned off or removed). */
+export const ALL_DAYS_OFF_MESSAGE =
+  'Every day would be off, so this person couldn\'t receive any bookings. Turn on at least one day. To stop bookings at this branch, turn off "Takes bookings" on their staff profile. For a holiday, add time off.';
+/** Refusing to remove someone's last working shift, which would leave "no hours set": bookable any time. */
+export const LAST_SHIFT_MESSAGE =
+  'This is their last working shift at this branch. Removing it would make them bookable whenever the salon is open. Change their working hours instead. To stop bookings at this branch, turn off "Takes bookings" on their staff profile. For a holiday, add time off.';
+
 export const weekScheduleSchema = z.object({
   staffId: z.string().min(1, "Staff member is required"),
   schedules: z.array(
@@ -46,6 +53,10 @@ export const weekScheduleSchema = z.object({
       isAvailable: z.boolean().default(true),
     })
   ),
+}).refine((week) => week.schedules.some((s) => s.isAvailable), {
+  // A week with no working day would leave them bookable any time (no rows: "no hours set") or never (every row
+  // off), neither of which is what an empty week looks like it means. Bookings and holidays have their own controls
+  message: ALL_DAYS_OFF_MESSAGE,
 });
 
 // Schema for schedule search/filter

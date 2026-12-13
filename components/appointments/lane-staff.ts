@@ -30,9 +30,14 @@ export function lanesFor(bookable: LaneStaff[], appointments: AppointmentListIte
     for (const { staff } of appt.services) {
       if (known.has(staff.id)) continue;
       known.add(staff.id);
-      closed.push({ id: staff.id, firstName: staff.firstName, lastName: staff.lastName ?? "", closed: true });
+      closed.push({ id: staff.id, firstName: staff.firstName, lastName: staff.lastName ?? "", closed: true, daysOff: staff.daysOff });
     }
   }
   closed.sort((a, b) => a.firstName.localeCompare(b.firstName));
   return [...bookable, ...closed];
+}
+
+/** How a manager turns someone's bookings back on (shown in the lane's note, and read out by screen readers). */
+export function turnBackOnHint(firstName: string): string {
+  return `To allow bookings again, open ${firstName}'s profile under Staff and turn on "Takes bookings".`;
 }

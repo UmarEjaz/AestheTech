@@ -42,10 +42,12 @@ export function StaffBranchesEditor({ userId, personName, rows, timezone }: Staf
 
 function BranchRow({ userId, personName, row, timezone }: { userId: string; personName: string; row: StaffBranchRow; timezone: string }): ReactElement {
   const m = row.membership;
+  const id = `branch-${row.salonId}`;
   const [worksHere, setWorksHere] = useState(m !== null);
-  const [roleId, setRoleId] = useState(m?.roleId ?? row.roles.find((r) => r.slug === "staff")?.id ?? row.roles[row.roles.length - 1]?.id ?? "");
+  const [roleId, setRoleId] = useState(m?.roleId ?? ""); // a new branch has no role picked for you: a deliberate choice
   const [bookable, setBookable] = useState(m?.isServiceProvider ?? true);
   const [confirmRemove, setConfirmRemove] = useState(false);
+  const [triedSave, setTriedSave] = useState(false);
   const [isPending, startTransition] = useTransition();
   const router = useRouter();
 
@@ -56,7 +58,10 @@ function BranchRow({ userId, personName, row, timezone }: { userId: string; pers
   // Unticking a branch they work at asks straight away; ticking one they don't work at waits for Save
   function toggleWorksHere(checked: boolean): void {
     if (!checked && m) setConfirmRemove(true);
-    else setWorksHere(checked);
+    else {
+      setWorksHere(checked);
+      setTriedSave(false); // ticked again: a fresh start, no "Pick a role." until Save is pressed
+    }
   }
 
   function remove(): void {
@@ -74,6 +79,11 @@ function BranchRow({ userId, personName, row, timezone }: { userId: string; pers
   }
 
   function save(): void {
+    if (!roleId) {
+      setTriedSave(true);
+      document.getElementById(`${id}-role`)?.focus();
+      return;
+    }
     startTransition(async () => {
       const roleName = roles.find((r) => r.id === roleId)?.name ?? "";
       const result = await orOffline(saveStaffBranch({ userId, salonId: row.salonId, roleId, isServiceProvider: bookable }));
@@ -86,7 +96,6 @@ function BranchRow({ userId, personName, row, timezone }: { userId: string; pers
     });
   }
 
-  const id = `branch-${row.salonId}`;
   return (
     <div className="space-y-3 rounded-lg border p-3">
       <div className="flex flex-wrap items-center justify-between gap-2">
@@ -122,6 +131,7 @@ function BranchRow({ userId, personName, row, timezone }: { userId: string; pers
           lockedRoleName={m?.roleName}
           bookable={bookable}
           onBookableChange={setBookable}
+          missingRole={triedSave}
         />
       ) : (
         <p className="text-sm text-muted-foreground">
@@ -133,7 +143,7 @@ function BranchRow({ userId, personName, row, timezone }: { userId: string; pers
 
       {row.canEdit && changed && (
         <div className="flex justify-end">
-          <Button size="sm" onClick={save} disabled={isPending || !roleId}>
+          <Button size="sm" onClick={save} disabled={isPending}>
             {isPending && <Loader2 className="mr-2 h-4 w-4 animate-spin" />}
             Save
           </Button>
