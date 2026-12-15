@@ -114,6 +114,27 @@ describe("worksCheckFor", () => {
     expect(await works.why("emma", at("10:00") + week, at("11:00") + week)).toBe("Emma Wilson is off on Thu 17 Dec (Holiday).");
     expect(db.user.findUnique).toHaveBeenCalledTimes(1);
   });
+  it("reads time off back as far as the earliest time checked, reloading only when a check reaches further back", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2026-12-14T12:00:00Z"));
+    try {
+      const from = (): number[] => (db.timeOff.findMany.mock.calls as unknown as [{ where: { endDate: { gte: Date } } }][]).map((c) => c[0].where.endDate.gte.getTime());
+      db.schedule.findMany.mockResolvedValue([]); // no hours set: only time off can say no
+      const works = worksCheckFor("main");
+      expect(await works("emma", Date.parse("2026-12-20T10:00:00Z"), Date.parse("2026-12-20T11:00:00Z"))).toBe(true);
+      expect(from()).toEqual([Date.parse("2026-12-12T12:00:00Z")]); // two days before today
+      // A past date with time off then: read back from there, so it's seen
+      db.timeOff.findMany.mockResolvedValueOnce([{ staffId: "emma", startDate: new Date("2020-03-02T00:00:00Z"), endDate: new Date("2020-03-02T00:00:00Z"), reason: "Sick" }]);
+      expect(await works("emma", Date.parse("2020-03-02T10:00:00Z"), Date.parse("2020-03-02T11:00:00Z"))).toBe(false);
+      expect(from()[1]).toBe(Date.parse("2020-02-29T10:00:00Z"));
+      // Later dates reuse what's loaded
+      await works("emma", Date.parse("2026-12-21T10:00:00Z"), Date.parse("2026-12-21T11:00:00Z"));
+      expect(db.timeOff.findMany).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("lets a repeat booking's buffer run past the end of the shift: only the service itself must fit", async () => {
     db.schedule.findMany.mockResolvedValue([row(4, "09:00", "17:00")]);
     // 16:30–17:15: a 30-minute service plus a 15-minute buffer

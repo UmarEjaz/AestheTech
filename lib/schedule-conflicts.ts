@@ -1,6 +1,7 @@
 import "server-only";
 import type { Prisma } from "@prisma/client";
 import { TZDate } from "@date-fns/tz";
+import { sameOrganizationAs } from "@/lib/org-scope";
 
 // Overlap rules for staff shifts. One person can't work two shifts at once, at any branch, so these look
 // at all of the person's shifts, not only the current branch's.
@@ -95,6 +96,35 @@ export async function checkScheduleConflictTx(
   }
 
   return { hasConflict: false };
+}
+
+/**
+ * After branch `salonId`'s timezone changed to `tz`: each working shift of its people that now overlaps one of
+ * theirs at another branch, described for the person who changed it (none when nothing clashes). The change is
+ * kept (it may be fixing a wrong timezone); this is what to tidy up. Bookings stay safe: they're checked on their own.
+ */
+export async function shiftsClashingAfterTimezone(db: Prisma.TransactionClient, salonId: string, tz: string, from: Date = new Date()): Promise<string[]> {
+  const here = await db.schedule.findMany({ where: { salonId, isAvailable: true }, include: { staff: { select: { firstName: true, lastName: true } } } });
+  if (here.length === 0) return [];
+  const elsewhere = await db.schedule.findMany({
+    where: { staffId: { in: [...new Set(here.map((s) => s.staffId))] }, salonId: { not: salonId }, isAvailable: true, salon: { ...sameOrganizationAs(salonId), isActive: true } },
+    include: { salon: { select: { name: true, settings: { select: { timezone: true } } } } },
+  });
+  const theirs = new Map<string, typeof elsewhere>(); // each person's shifts elsewhere, so each shift here is compared with theirs only
+  for (const b of elsewhere) theirs.set(b.staffId, [...(theirs.get(b.staffId) ?? []), b]);
+  const clashes: string[] = [];
+  for (const a of here) {
+    for (const b of theirs.get(a.staffId) ?? []) {
+      const theirTz = b.salon.settings?.timezone || "UTC";
+      if (weeklyShiftsOverlap({ ...a, tz }, { ...b, tz: theirTz }, from)) {
+        const clock = theirTz === tz ? "" : ` (${b.salon.name} time)`;
+        clashes.push(`${a.staff.firstName} ${a.staff.lastName}'s ${DAY_NAMES[a.dayOfWeek]} ${a.startTime}–${a.endTime} shift here now overlaps their ${DAY_NAMES[b.dayOfWeek]} ${b.startTime}–${b.endTime} shift at ${b.salon.name}${clock}.`);
+      }
+    }
+  }
+  // The first few, so a busy branch's warning stays readable, then how many more
+  const MAX = 3, unique = [...new Set(clashes)];
+  return unique.length > MAX ? [...unique.slice(0, MAX), `…and ${unique.length - MAX} more.`] : unique;
 }
 
 /** A normal refusal of a schedule save (not a fault): its message is safe to show as is. */

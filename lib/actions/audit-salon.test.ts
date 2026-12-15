@@ -255,6 +255,26 @@ describe("audit rows land in the salon whose data changed", () => {
   });
 });
 
+describe("when it can't be worked out where an account change is logged", () => {
+  it("changes nothing and says so, rather than make a change that goes unlogged", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    db.user.findUnique.mockResolvedValue({ ...staffMember, isActive: true, _count: { appointmentServices: 0, sales: 0, recurringSeries: 0 } });
+    db.userSalon.findFirst.mockResolvedValue({ roleDefinitionId: "role1" });
+    const fail = (): void => { db.salon.findUnique.mockRejectedValueOnce(new Error("db down")); };
+    const NOT_SAVED = { success: false, error: "Couldn't save the change. Please try again." };
+    fail();
+    expect(await changePassword({ userId: "s1", newPassword: "Passw0rdOK", confirmPassword: "Passw0rdOK" })).toEqual(NOT_SAVED);
+    fail();
+    expect(await toggleUserActive("s1", false)).toEqual(NOT_SAVED);
+    fail();
+    expect(await deleteUser("s1")).toEqual(NOT_SAVED);
+    expect(db.user.update).not.toHaveBeenCalled();
+    expect(db.user.updateMany).not.toHaveBeenCalled();
+    expect(db.user.delete).not.toHaveBeenCalled();
+    expect(mockLogAudit).not.toHaveBeenCalled();
+  });
+});
+
 describe("staff who last worked at another branch can still be managed here", () => {
   it("editing their profile updates them by id, not by their stale last-active salon", async () => {
     db.user.findUnique.mockImplementation(async ({ where }: { where: { id?: string } }) => (where.id ? { ...staffMember, isServiceProvider: false } : null));

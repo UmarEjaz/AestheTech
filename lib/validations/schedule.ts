@@ -34,7 +34,16 @@ export const scheduleSchema = z.object({
   }
 );
 
-// Schema for bulk schedule creation (week template)
+/**
+ * Can someone with these schedule permissions ([add, change, remove]) save anything in the week editor, given how
+ * many days of the week already have a shift (worked or marked Off)? A first week needs "add". Once there are shifts,
+ * every save keeps one of them (a week can't be all days off), which needs "change", or swaps them all for days that
+ * have none, which needs "add" and "remove" and a free day. So "remove" alone, or "add" alone, can't.
+ */
+export function canSaveWeek(daysWithShifts: number, [add, change, remove]: readonly boolean[]): boolean {
+  return daysWithShifts > 0 ? change || (add && remove && daysWithShifts < 7) : add;
+}
+
 /** Refusing a week with no working day left (the week editor, or the last shift turned off or removed). */
 export const ALL_DAYS_OFF_MESSAGE =
   'Every day would be off, so this person couldn\'t receive any bookings. Turn on at least one day. To stop bookings at this branch, turn off "Takes bookings" on their staff profile. For a holiday, add time off.';
@@ -42,6 +51,7 @@ export const ALL_DAYS_OFF_MESSAGE =
 export const LAST_SHIFT_MESSAGE =
   'This is their last working shift at this branch. Removing it would make them bookable whenever the salon is open. Change their working hours instead. To stop bookings at this branch, turn off "Takes bookings" on their staff profile. For a holiday, add time off.';
 
+// Schema for bulk schedule creation (week template)
 export const weekScheduleSchema = z.object({
   staffId: z.string().min(1, "Staff member is required"),
   schedules: z.array(

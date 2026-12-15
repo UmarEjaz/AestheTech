@@ -77,8 +77,8 @@ beforeEach((): void => {
     const m = memberships.find((x) => x.userId === where.userId_salonId.userId && x.salonId === where.userId_salonId.salonId);
     return m ? toMembership(m) : null;
   });
-  db.userSalon.create.mockResolvedValue({ id: "new" });
-  db.userSalon.update.mockResolvedValue({ id: "upd" });
+  db.userSalon.create.mockResolvedValue({ id: "new", isServiceProvider: true });
+  db.userSalon.update.mockResolvedValue({ id: "upd", isServiceProvider: true });
   db.$transaction.mockImplementation(async (fn: (tx: typeof db) => Promise<unknown>) => fn(db));
   db.appointment.count.mockResolvedValue(0);
   // Removal holds their place and reads it again: as it is in `memberships` at that moment
@@ -123,8 +123,8 @@ describe("getStaffBranches", () => {
 describe("saveStaffBranch", () => {
   it("adds them at South with the role and bookings chosen, logged at South", async () => {
     const result = await saveStaffBranch({ userId: "sara", salonId: "south", roleId: "staff", isServiceProvider: true });
-    expect(result).toEqual({ success: true, data: { id: "new" } });
-    expect(db.userSalon.create).toHaveBeenCalledWith({ data: { userId: "sara", salonId: "south", roleDefinitionId: "staff", isServiceProvider: true, isActive: true }, select: { id: true } });
+    expect(result).toEqual({ success: true, data: { id: "new", isServiceProvider: true } });
+    expect(db.userSalon.create).toHaveBeenCalledWith({ data: { userId: "sara", salonId: "south", roleDefinitionId: "staff", isServiceProvider: true, isActive: true }, select: { id: true, isServiceProvider: true } });
     expect(mockLogAudit).toHaveBeenCalledWith(expect.objectContaining({ action: "STAFF_ASSIGNED_TO_BRANCH", salonId: "south" }));
   });
 
@@ -144,16 +144,39 @@ describe("saveStaffBranch", () => {
   it("changes their bookings at South only, and logs what it was before", async () => {
     memberships.push({ userId: "sara", salonId: "south", roleDefinitionId: "staff", isServiceProvider: true });
     expect((await saveStaffBranch({ userId: "sara", salonId: "south", roleId: "staff", isServiceProvider: false })).success).toBe(true);
-    expect(db.userSalon.update).toHaveBeenCalledWith({ where: { id: "sara@south" }, data: { roleDefinitionId: "staff", isServiceProvider: false, isActive: true }, select: { id: true } });
+    expect(db.userSalon.update).toHaveBeenCalledWith({ where: { id: "sara@south" }, data: { roleDefinitionId: "staff", isServiceProvider: false, isActive: true }, select: { id: true, isServiceProvider: true } });
     expect(mockLogAudit).toHaveBeenCalledWith(expect.objectContaining({ action: "STAFF_BRANCH_UPDATED", salonId: "south", details: expect.objectContaining({ previousIsServiceProvider: true }) }));
   });
 
   it("changes only what is sent, so an older page can't undo someone else's change", async () => {
     memberships.push({ userId: "sara", salonId: "south", roleDefinitionId: "admin", isServiceProvider: false });
     expect((await saveStaffBranch({ userId: "sara", salonId: "south", roleId: "staff" })).success).toBe(true);
-    expect(db.userSalon.update).toHaveBeenLastCalledWith(expect.objectContaining({ data: { roleDefinitionId: "staff", isServiceProvider: false, isActive: true } }));
+    expect(db.userSalon.update).toHaveBeenLastCalledWith(expect.objectContaining({ data: { roleDefinitionId: "staff", isActive: true } }));
     expect((await saveStaffBranch({ userId: "sara", salonId: "south", isServiceProvider: true })).success).toBe(true);
-    expect(db.userSalon.update).toHaveBeenLastCalledWith(expect.objectContaining({ data: { roleDefinitionId: "admin", isServiceProvider: true, isActive: true } }));
+    expect(db.userSalon.update).toHaveBeenLastCalledWith(expect.objectContaining({ data: { isServiceProvider: true, isActive: true } }));
+  });
+
+  it("a role change keeps a bookings change made meanwhile; a bookings change is refused if their role changed meanwhile", async () => {
+    memberships.push({ userId: "sara", salonId: "south", roleDefinitionId: "staff", isServiceProvider: true });
+    // Bookings switched off by someone else while the page was open: the role change still goes through, and only the role is written
+    db.userSalon.findUnique
+      .mockImplementationOnce(async () => toMembership(memberships[memberships.length - 1]))
+      .mockResolvedValueOnce({ id: "us9", isActive: true, roleDefinitionId: "staff", isServiceProvider: false });
+    db.userSalon.update.mockResolvedValueOnce({ id: "us9", isServiceProvider: false });
+    expect(await saveStaffBranch({ userId: "sara", salonId: "south", roleId: "admin", editOnly: true })).toEqual({ success: true, data: { id: "us9", isServiceProvider: false } });
+    expect(db.userSalon.update).toHaveBeenLastCalledWith(expect.objectContaining({ data: { roleDefinitionId: "admin", isActive: true } }));
+    // ...and the log says what was saved: bookings off, as the other change left it
+    const details = mockLogAudit.mock.calls.at(-1)![0].details;
+    expect(details).toMatchObject({ roleDefinitionId: "admin", isServiceProvider: false, previousRoleDefinitionId: "staff" });
+    expect(details).not.toHaveProperty("previousIsServiceProvider");
+    // Their role changed meanwhile: what you may do for them was judged on the old one, so nothing is saved
+    db.userSalon.update.mockClear();
+    db.userSalon.findUnique
+      .mockImplementationOnce(async () => toMembership(memberships[memberships.length - 1]))
+      .mockResolvedValueOnce({ id: "us9", isActive: true, roleDefinitionId: "manager", isServiceProvider: true });
+    expect(await saveStaffBranch({ userId: "sara", salonId: "south", isServiceProvider: false, editOnly: true }))
+      .toEqual({ success: false, error: "Their role or bookings setting changed in the meantime. Refresh the page and try again." });
+    expect(db.userSalon.update).not.toHaveBeenCalled();
   });
 
   it("saves nothing when their place changed while the page was open (e.g. someone removed them)", async () => {
@@ -165,6 +188,26 @@ describe("saveStaffBranch", () => {
       .toEqual({ success: false, error: "Their role or bookings setting changed in the meantime. Refresh the page and try again." });
     expect(db.$executeRaw).toHaveBeenCalled(); // under the per-person branch lock
     expect(db.userSalon.update).not.toHaveBeenCalled();
+  });
+
+  it("refuses a save marked as both an add and an edit", async () => {
+    expect(await saveStaffBranch({ userId: "sara", salonId: "south", roleId: "staff", addOnly: true, editOnly: true })).toEqual({ success: false, error: "Invalid request" });
+    expect(db.userSalon.update).not.toHaveBeenCalled();
+    expect(db.userSalon.create).not.toHaveBeenCalled();
+  });
+
+  it("won't bring back a place removed since the page was loaded: an edit is only ever an edit", async () => {
+    // Removed before this save was read
+    db.userSalon.findUnique.mockResolvedValueOnce({ id: "us9", isActive: false, roleDefinitionId: "staff", isServiceProvider: true });
+    expect(await saveStaffBranch({ userId: "sara", salonId: "south", isServiceProvider: false, editOnly: true })).toEqual({ success: false, error: "They no longer work there. Refresh the page and try again." });
+    // ...or while it waited for the lock
+    memberships.push({ userId: "sara", salonId: "south", roleDefinitionId: "staff", isServiceProvider: true });
+    db.userSalon.findUnique
+      .mockImplementationOnce(async () => toMembership(memberships[memberships.length - 1]))
+      .mockResolvedValueOnce({ id: "us9", isActive: false, roleDefinitionId: "staff", isServiceProvider: true });
+    expect(await saveStaffBranch({ userId: "sara", salonId: "south", isServiceProvider: false, editOnly: true })).toEqual({ success: false, error: "They no longer work there. Refresh the page and try again." });
+    expect(db.userSalon.update).not.toHaveBeenCalled();
+    expect(db.userSalon.create).not.toHaveBeenCalled();
   });
 
   it("says they already work there when the same add was made a moment before (e.g. Add pressed twice)", async () => {
@@ -181,7 +224,7 @@ describe("saveStaffBranch", () => {
       .mockResolvedValueOnce(null) // the page saw no place at South
       .mockResolvedValueOnce({ id: "old", isActive: false, roleDefinitionId: "admin", isServiceProvider: false }); // added and removed since
     expect((await saveStaffBranch({ userId: "sara", salonId: "south", roleId: "staff", isServiceProvider: true })).success).toBe(true);
-    expect(db.userSalon.update).toHaveBeenCalledWith({ where: { id: "old" }, data: { roleDefinitionId: "staff", isServiceProvider: true, isActive: true }, select: { id: true } });
+    expect(db.userSalon.update).toHaveBeenCalledWith({ where: { id: "old" }, data: { roleDefinitionId: "staff", isServiceProvider: true, isActive: true }, select: { id: true, isServiceProvider: true } });
     expect(db.userSalon.create).not.toHaveBeenCalled();
   });
 

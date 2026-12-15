@@ -107,7 +107,7 @@ describe("moving a series' coming bookings to someone else", () => {
   it("moves only the ones that change hands, remembering who had each, and leaves the rest unchecked", async () => {
     mockVerify.mockResolvedValue({ ok: true });
     const at = new Date("2027-01-05T10:00:00Z");
-    const appt = (id: string, staffId: string): object => ({ id, startTime: at, endTime: new Date(at.getTime() + 1_800_000), pastStaffIds: [], services: [{ staffId }] });
+    const appt = (id: string, staffId: string): object => ({ id, startTime: at, endTime: new Date(at.getTime() + 1_800_000), pastStaffIds: [], services: [{ staffId, duration: 30 }] });
     db.recurringAppointmentSeries.findFirst.mockResolvedValue({ id: "s1", staffId: "emma", isActive: true, bufferMinutes: 0, appointments: [appt("a1", "emma"), appt("a2", "liam")], exceptions: [], service: { duration: 30, price: 20 } });
     db.recurringAppointmentSeries.update.mockResolvedValue({});
     expect((await updateSeriesAppointments("s1", { staffId: "liam" })).success).toBe(true);
@@ -119,7 +119,7 @@ describe("moving a series' coming bookings to someone else", () => {
 
   it("a time change moves each booking's busy window too, checked for whoever is on that booking now", async () => {
     const at = new Date("2027-01-05T10:00:00Z");
-    db.recurringAppointmentSeries.findFirst.mockResolvedValue({ id: "s1", staffId: "emma", isActive: true, bufferMinutes: 0, appointments: [{ id: "a2", startTime: at, endTime: new Date(at.getTime() + 1_800_000), pastStaffIds: ["emma"], services: [{ id: "l1", staffId: "liam" }] }], exceptions: [], service: { duration: 30, price: 20 } });
+    db.recurringAppointmentSeries.findFirst.mockResolvedValue({ id: "s1", staffId: "emma", isActive: true, bufferMinutes: 0, appointments: [{ id: "a2", startTime: at, endTime: new Date(at.getTime() + 1_800_000), pastStaffIds: ["emma"], services: [{ id: "l1", staffId: "liam", duration: 30 }] }], exceptions: [], service: { duration: 30, price: 20 } });
     db.recurringAppointmentSeries.update.mockResolvedValue({});
     db.settings.findFirst.mockResolvedValue({ timezone: "UTC" });
     expect((await updateSeriesAppointments("s1", { timeOfDay: "14:00" })).success).toBe(true);
@@ -132,7 +132,7 @@ describe("moving a series' coming bookings to someone else", () => {
 
   it("counts someone busy only during their own part of another booking, not the whole of it", async () => {
     const at = new Date("2027-01-05T10:00:00Z");
-    const occurrence = (): object => ({ id: "s1", staffId: "emma", isActive: true, bufferMinutes: 0, appointments: [{ id: "a2", startTime: at, endTime: new Date(at.getTime() + 1_800_000), pastStaffIds: [], services: [{ id: "l1", staffId: "liam" }] }], exceptions: [], service: { duration: 30, price: 20 } });
+    const occurrence = (): object => ({ id: "s1", staffId: "emma", isActive: true, bufferMinutes: 0, appointments: [{ id: "a2", startTime: at, endTime: new Date(at.getTime() + 1_800_000), pastStaffIds: [], services: [{ id: "l1", staffId: "liam", duration: 30 }] }], exceptions: [], service: { duration: 30, price: 20 } });
     db.recurringAppointmentSeries.findFirst.mockResolvedValue(occurrence());
     db.recurringAppointmentSeries.update.mockResolvedValue({});
     db.settings.findFirst.mockResolvedValue({ timezone: "UTC" });
@@ -148,7 +148,7 @@ describe("moving a series' coming bookings to someone else", () => {
   it("a booking with two parts keeps each part's own window when the time moves, and each person is checked for theirs", async () => {
     const at = new Date("2027-01-05T10:00:00Z");
     const t = (h: number, m = 0): Date => new Date(Date.UTC(2027, 0, 5, h, m));
-    const services = [{ id: "p1", staffId: "emma", segmentStart: t(10), segmentEnd: t(10, 30) }, { id: "p2", staffId: "liam", segmentStart: t(10, 30), segmentEnd: t(11) }];
+    const services = [{ id: "p1", staffId: "emma", duration: 30, segmentStart: t(10), segmentEnd: t(10, 30) }, { id: "p2", staffId: "liam", duration: 30, segmentStart: t(10, 30), segmentEnd: t(11) }];
     db.recurringAppointmentSeries.findFirst.mockResolvedValue({ id: "s1", staffId: "emma", isActive: true, bufferMinutes: 0, appointments: [{ id: "a3", startTime: at, endTime: t(11), pastStaffIds: [], services }], exceptions: [], service: { duration: 30, price: 20 } });
     db.recurringAppointmentSeries.update.mockResolvedValue({});
     db.settings.findFirst.mockResolvedValue({ timezone: "UTC" });
@@ -165,7 +165,7 @@ describe("moving a series' coming bookings to someone else", () => {
   it("skips a date the database refuses as a double-booking made meanwhile, and carries on", async () => {
     mockVerify.mockResolvedValue({ ok: true });
     const at = (d: string): Date => new Date(`${d}T10:00:00Z`);
-    const appt = (id: string, day: string): object => ({ id, startTime: at(day), endTime: new Date(at(day).getTime() + 1_800_000), pastStaffIds: [], services: [{ staffId: "emma" }] });
+    const appt = (id: string, day: string): object => ({ id, startTime: at(day), endTime: new Date(at(day).getTime() + 1_800_000), pastStaffIds: [], services: [{ staffId: "emma", duration: 30 }] });
     db.recurringAppointmentSeries.findFirst.mockResolvedValue({ id: "s1", staffId: "emma", isActive: true, bufferMinutes: 0, appointments: [appt("a1", "2027-01-05"), appt("a2", "2027-01-12")], exceptions: [], service: { duration: 30, price: 20 } });
     db.recurringAppointmentSeries.update.mockResolvedValue({});
     db.appointment.update.mockRejectedValueOnce(new Error('violates exclusion constraint "no_provider_overlap"'));
@@ -178,13 +178,27 @@ describe("moving a series' coming bookings to someone else", () => {
   it("says so, and moves nothing, when the person picked was removed from the branch while it was saving", async () => {
     mockVerify.mockResolvedValue({ ok: true });
     const at = new Date("2027-01-05T10:00:00Z");
-    db.recurringAppointmentSeries.findFirst.mockResolvedValue({ id: "s1", staffId: "emma", isActive: true, bufferMinutes: 0, appointments: [{ id: "a1", startTime: at, endTime: new Date(at.getTime() + 1_800_000), pastStaffIds: [], services: [{ staffId: "emma" }] }], exceptions: [], service: { duration: 30, price: 20 } });
+    db.recurringAppointmentSeries.findFirst.mockResolvedValue({ id: "s1", staffId: "emma", isActive: true, bufferMinutes: 0, appointments: [{ id: "a1", startTime: at, endTime: new Date(at.getTime() + 1_800_000), pastStaffIds: [], services: [{ staffId: "emma", duration: 30 }] }], exceptions: [], service: { duration: 30, price: 20 } });
     mockHold.mockRejectedValueOnce(new StaffGone());
     const result = await updateSeriesAppointments("s1", { staffId: "liam" });
     expect(result).toEqual({ success: false, error: "Someone on this booking no longer works at this branch. Refresh the page and pick someone else." });
     expect(mockHold).toHaveBeenCalledWith(expect.anything(), ["liam"], "main");
     // The series itself goes back to Emma, as its bookings stayed with her
     expect(db.recurringAppointmentSeries.update).toHaveBeenLastCalledWith({ where: { id: "s1" }, data: { staffId: "emma" } });
+  });
+
+  it("checks only the service against the new person's hours: a stored end may hold a buffer, or not (a booking moved on its own)", async () => {
+    mockVerify.mockResolvedValue({ ok: true });
+    const t = (h: number, m = 0): Date => new Date(Date.UTC(2027, 0, 5, h, m));
+    // A 60-minute service with a 30-minute buffer; a1 was moved on its own (no buffer stored), a2 keeps its buffer to 11:30
+    const appt = (id: string, end: Date): object => ({ id, startTime: t(10), endTime: end, pastStaffIds: [], services: [{ id: `l_${id}`, staffId: "emma", duration: 60, segmentStart: t(10), segmentEnd: end }] });
+    db.recurringAppointmentSeries.findFirst.mockResolvedValue({ id: "s1", staffId: "emma", isActive: true, bufferMinutes: 30, appointments: [appt("a1", t(11)), appt("a2", t(11, 30))], exceptions: [], service: { duration: 60, price: 20 } });
+    db.recurringAppointmentSeries.update.mockResolvedValue({});
+    expect((await updateSeriesAppointments("s1", { staffId: "liam" })).success).toBe(true);
+    expect(mockWorks.mock.calls).toEqual([["liam", t(10).getTime(), t(11).getTime()], ["liam", t(10).getTime(), t(11).getTime()]]); // never cut to 10:30
+    // ...while the buffer still counts as busy for clashes
+    const ends = (db.appointment.findMany.mock.calls as unknown as [{ where: { startTime: { lt: Date } } }][]).map((c) => c[0].where.startTime?.lt?.getTime());
+    expect(ends).toContain(t(11, 30).getTime());
   });
 });
 

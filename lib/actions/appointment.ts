@@ -1314,6 +1314,30 @@ export async function getAppointmentsForCalendar(params: {
   }
 }
 
+/**
+ * The time off, in the calendar's dates, of everyone who can be booked at this branch (recorded at any branch), so
+ * their lanes show "Off" on any day viewed, past days included (the staff list carries only what's coming up).
+ */
+export async function getLaneTimeOff(params: { startDate: Date; endDate: Date }): Promise<ActionResult<Record<string, DaysOff[]>>> {
+  const authResult = await checkAuth("appointments:view");
+  if (!authResult) return { success: false, error: "Unauthorized" };
+  const validated = calendarQuerySchema.safeParse(params);
+  if (!validated.success) return { success: false, error: validated.error.issues[0].message };
+  const { startDate, endDate } = validated.data;
+  try {
+    const rows = await prisma.timeOff.findMany({
+      where: { staff: { userSalons: { some: bookableStaffAt(authResult.salonId) } }, salon: sameOrganizationAs(authResult.salonId), startDate: { lte: endDate }, endDate: { gte: new Date(startDate.getTime() - 2 * 86_400_000) } },
+      select: { staffId: true, startDate: true, endDate: true, reason: true, createdBy: { select: { firstName: true, lastName: true } } },
+    });
+    const byStaff: Record<string, DaysOff[]> = {};
+    for (const t of rows) (byStaff[t.staffId] ??= []).push(toDaysOff(t));
+    return { success: true, data: byStaff };
+  } catch (error) {
+    console.error("Error fetching time off for the calendar:", error);
+    return { success: false, error: "Failed to fetch time off" };
+  }
+}
+
 // ============================================
 // RECURRING APPOINTMENT SERIES
 // ============================================

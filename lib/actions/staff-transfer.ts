@@ -97,8 +97,10 @@ export async function getStaffBranches(userId?: string): Promise<ActionResult<St
 }
 
 const idSchema = z.string().min(1);
-// addOnly: only a new place, never an edit of one (so two adds at once can't turn the second into an edit of the first)
-const branchPlaceSchema = z.object({ userId: idSchema, salonId: idSchema, roleId: idSchema.optional(), isServiceProvider: z.boolean().optional(), addOnly: z.boolean().optional() });
+// addOnly: only a new place, never an edit of one (so two adds at once can't turn the second into an edit of the first);
+// editOnly: only an edit of a place, never a new one (so a page loaded before a removal can't bring the place back)
+const branchPlaceSchema = z.object({ userId: idSchema, salonId: idSchema, roleId: idSchema.optional(), isServiceProvider: z.boolean().optional(), addOnly: z.boolean().optional(), editOnly: z.boolean().optional() })
+  .refine((p) => !(p.addOnly && p.editOnly), "Invalid request"); // a save is an add or an edit, never both
 
 /**
  * Add someone to a branch of your organization, or change their role or "Takes bookings" there. When
@@ -111,7 +113,8 @@ export async function saveStaffBranch(raw: {
   roleId?: string;
   isServiceProvider?: boolean;
   addOnly?: boolean;
-}): Promise<ActionResult<{ id: string }>> {
+  editOnly?: boolean;
+}): Promise<ActionResult<{ id: string; isServiceProvider: boolean }>> {
   const authResult = await checkAuth("staff:view");
   if (!authResult) return { success: false, error: "Unauthorized" };
   const parsedInput = branchPlaceSchema.safeParse(raw);
@@ -140,6 +143,7 @@ export async function saveStaffBranch(raw: {
     const current = existing?.isActive ? existing : null;
     // A place made meanwhile is caught here or, after this read, by the check under the lock below
     if (asked.addOnly && current) return { success: false, error: "This person already works there." };
+    if (asked.editOnly && !current) return { success: false, error: "They no longer work there. Refresh the page and try again." };
     const roleId = asked.roleId ?? current?.roleDefinitionId;
     if (!roleId) return { success: false, error: "Pick a role." };
     const input = { ...asked, roleId, isServiceProvider: asked.isServiceProvider ?? current?.isServiceProvider ?? true };
@@ -147,19 +151,23 @@ export async function saveStaffBranch(raw: {
     if (refusal) return { success: false, error: refusal };
     if (!current && !user.isActive) return { success: false, error: "Reactivate their account before adding them to another branch." };
 
-    const data = { roleDefinitionId: input.roleId, isServiceProvider: input.isServiceProvider, isActive: true };
-    // Under the same per-person lock as removing, and only if their place is as we read it: a removal made
-    // meanwhile must not be undone by this save
-    const saved = await prisma.$transaction(async (tx): Promise<{ id: string } | "added meanwhile" | null> => {
+    // A new place gets both; an edit writes only what was sent, so a change made meanwhile to the other is kept
+    const writesBookable = !current || asked.isServiceProvider !== undefined;
+    const data = { ...((!current || asked.roleId !== undefined) && { roleDefinitionId: input.roleId }), ...(writesBookable && { isServiceProvider: input.isServiceProvider }), isActive: true };
+    // Under the same per-person lock as removing and as profile edits, and only if their place is as we read it: a
+    // removal made meanwhile must not be undone, and their role is what the checks above judged (whatever is saved);
+    // "Takes bookings" only matters if this save writes it
+    const saved = await prisma.$transaction(async (tx): Promise<{ id: string; isServiceProvider: boolean } | "added meanwhile" | "removed meanwhile" | null> => {
       await lockStaffPlaces(tx, input.userId);
       const now = await tx.userSalon.findUnique({ where: { userId_salonId: { userId: input.userId, salonId: input.salonId } }, select: { id: true, isActive: true, roleDefinitionId: true, isServiceProvider: true } });
-      const was = (r: typeof now): string => (r?.isActive ? `${r.roleDefinitionId}|${r.isServiceProvider}` : "none");
-      if (was(now) !== was(current)) return asked.addOnly && now?.isActive ? "added meanwhile" : null; // e.g. "Add" pressed twice
+      const was = (r: typeof now): string => (r?.isActive ? `${r.roleDefinitionId}|${writesBookable ? r.isServiceProvider : ""}` : "none");
+      if (was(now) !== was(current)) return asked.addOnly && now?.isActive ? "added meanwhile" : asked.editOnly && !now?.isActive ? "removed meanwhile" : null;
       return now // a row may exist even when no place does (removed earlier, maybe meanwhile): reuse it
-        ? tx.userSalon.update({ where: { id: now.id }, data, select: { id: true } })
-        : tx.userSalon.create({ data: { userId: input.userId, salonId: input.salonId, ...data }, select: { id: true } });
+        ? tx.userSalon.update({ where: { id: now.id }, data, select: { id: true, isServiceProvider: true } })
+        : tx.userSalon.create({ data: { userId: input.userId, salonId: input.salonId, roleDefinitionId: input.roleId, isServiceProvider: input.isServiceProvider, isActive: true }, select: { id: true, isServiceProvider: true } });
     });
-    if (saved === "added meanwhile") return { success: false, error: "This person already works there." };
+    if (saved === "added meanwhile") return { success: false, error: "This person already works there." }; // e.g. "Add" pressed twice
+    if (saved === "removed meanwhile") return { success: false, error: "They no longer work there. Refresh the page and try again." };
     if (!saved) return { success: false, error: "Their role or bookings setting changed in the meantime. Refresh the page and try again." };
 
     const branchName = org.branches.find((b) => b.id === input.salonId)!.name;
@@ -175,8 +183,8 @@ export async function saveStaffBranch(raw: {
         staffName: `${user.firstName} ${user.lastName}`,
         targetBranch: branchName,
         roleDefinitionId: input.roleId,
-        isServiceProvider: input.isServiceProvider,
-        ...(current && { previousRoleDefinitionId: current.roleDefinitionId, previousIsServiceProvider: current.isServiceProvider }),
+        isServiceProvider: saved.isServiceProvider, // as saved: an edit of the role alone keeps a bookings change made meanwhile
+        ...(current && { previousRoleDefinitionId: current.roleDefinitionId, ...(writesBookable && { previousIsServiceProvider: current.isServiceProvider }) }),
       },
     });
 

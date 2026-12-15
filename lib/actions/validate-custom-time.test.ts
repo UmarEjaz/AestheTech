@@ -32,7 +32,7 @@ vi.mock("@/lib/prisma", () => ({
 }));
 
 import { prisma } from "@/lib/prisma";
-import { getAppointmentsForCalendar, getAvailableSlots, validateCustomTime } from "./appointment";
+import { getAppointmentsForCalendar, getAvailableSlots, getLaneTimeOff, validateCustomTime } from "./appointment";
 
 // Karachi is UTC+5 with no DST — 09:00 local = 04:00 UTC.
 const TZ = "Asia/Karachi";
@@ -317,5 +317,18 @@ describe("getAppointmentsForCalendar", () => {
     const where = (mockTimeOffFindMany.mock.calls[0][0] as { where: { staffId: unknown; salon: { OR: unknown[] } } }).where;
     expect(where.staffId).toEqual({ in: ["zoe"] });
     expect(where.salon.OR).toEqual(expect.arrayContaining([{ id: "salon_1" }]));
+  });
+});
+
+describe("getLaneTimeOff", () => {
+  it("gives everyone bookable here their time off on the days in view, past days included", async () => {
+    mockTimeOffFindMany.mockResolvedValueOnce([{ staffId: "emma", startDate: new Date("2026-11-01T00:00:00Z"), endDate: new Date("2026-11-01T00:00:00Z"), reason: "Sick", createdBy: null }]);
+    const res = await getLaneTimeOff({ startDate: new Date("2026-11-01T00:00:00Z"), endDate: new Date("2026-11-07T23:59:59Z") });
+    expect(res).toEqual({ success: true, data: { emma: [{ from: "2026-11-01", to: "2026-11-01", reason: "Sick", addedBy: null }] } });
+    const where = (mockTimeOffFindMany.mock.calls[0][0] as { where: { staff: object; salon: { OR: unknown[] } } }).where;
+    expect(where.staff).toEqual({ userSalons: { some: expect.objectContaining({ salonId: "salon_1", isServiceProvider: true }) } }); // bookable here
+    expect(where.salon.OR).toEqual(expect.arrayContaining([{ id: "salon_1" }])); // recorded at any branch
+    // Overlapping the days in view, from two days earlier (a day off is stored as midnight UTC: this keeps it in every timezone)
+    expect(where).toMatchObject({ startDate: { lte: new Date("2026-11-07T23:59:59Z") }, endDate: { gte: new Date("2026-10-30T00:00:00Z") } });
   });
 });

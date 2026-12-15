@@ -24,7 +24,8 @@ vi.mock("@/lib/user-account-guard", async (real) => ({
   accountChangeRefusal: (...a: unknown[]) => mockRefusal(...a),
   isOrgOwnerOver: vi.fn(async () => false),
 }));
-vi.mock("@/lib/branch-authority", () => ({ ownBookingsSwitchable: (...a: unknown[]) => mockOwnBookings(...a), branchPlaceRefusal: vi.fn(), loadOrg: vi.fn() }));
+const { mockLockPlaces } = vi.hoisted(() => ({ mockLockPlaces: vi.fn() }));
+vi.mock("@/lib/branch-authority", () => ({ ownBookingsSwitchable: (...a: unknown[]) => mockOwnBookings(...a), branchPlaceRefusal: vi.fn(), loadOrg: vi.fn(), lockStaffPlaces: (...a: unknown[]) => mockLockPlaces(...a) }));
 const { mockSamePhone, mockLockPeople } = vi.hoisted(() => ({ mockSamePhone: vi.fn(async (..._a: unknown[]): Promise<object | null> => null), mockLockPeople: vi.fn() }));
 vi.mock("@/lib/staff-identity", () => ({
   orgUserWithPhone: (...a: unknown[]) => mockSamePhone(...a),
@@ -46,11 +47,14 @@ const sara = { id: "s1", firstName: "Sara", lastName: "Khan", email: "sara@examp
 /** The form as it arrives when nothing was touched: every field sent back unchanged, phone left blank. */
 const unchanged = { id: "s1", firstName: "Sara", lastName: "Khan", email: "sara@example.com", phone: "", isActive: true, isServiceProvider: true, role: "r_staff" };
 
+// Their place at this branch as read before a save: Staff, taking bookings
+const STAFF_HERE = { roleDefinitionId: "r_staff", isServiceProvider: true, roleDefinition: { slug: "staff" } };
+
 beforeEach((): void => {
   vi.clearAllMocks();
   mockCheckAuth.mockResolvedValue({ userId: "u1", role: "owner", roleId: "r_owner", salonId: "north", isSuperAdmin: false });
   db.user.findUnique.mockImplementation(async ({ where }: { where: { id?: string } }) => (where.id ? sara : null));
-  db.userSalon.findFirst.mockResolvedValue({ roleDefinitionId: "r_staff", isServiceProvider: true, roleDefinition: { slug: "staff" } }); // takes bookings here
+  db.userSalon.findFirst.mockResolvedValue(STAFF_HERE); // takes bookings here
   db.$transaction.mockImplementation(async (fn: (tx: typeof db) => Promise<unknown>) => fn(db));
   mockRefusal.mockResolvedValue(OTHER_BRANCH); // she outranks the actor somewhere else
 });
@@ -75,6 +79,22 @@ describe("changing her role or bookings at this branch stays with this branch's 
     expect((await updateUser(unchanged)).success).toBe(true);
     expect(mockRefusal).not.toHaveBeenCalled();
     expect(db.userSalon.update).not.toHaveBeenCalled();
+    expect(mockLockPlaces).not.toHaveBeenCalled(); // nothing about their place here changes
+  });
+
+  it("takes turns with the Branches editor, and saves nothing if their role changed meanwhile", async () => {
+    expect((await updateUser({ ...unchanged, role: "r_reception" })).success).toBe(true);
+    expect(mockLockPlaces).toHaveBeenCalledWith(expect.anything(), "s1");
+    db.userSalon.update.mockClear();
+    db.user.update.mockClear();
+    // Read as Staff before the save, but made a Manager by the time it's their turn
+    db.userSalon.findFirst.mockResolvedValueOnce(STAFF_HERE).mockResolvedValueOnce({ roleDefinitionId: "r_manager" });
+    expect(await updateUser({ ...unchanged, isServiceProvider: false })).toEqual({ success: false, error: "Their role changed in the meantime. Refresh the page and try again." });
+    expect(db.userSalon.update).not.toHaveBeenCalled();
+    expect(db.user.update).not.toHaveBeenCalled();
+    // Removed from this branch meanwhile: said plainly
+    db.userSalon.findFirst.mockResolvedValueOnce(STAFF_HERE).mockResolvedValueOnce(null);
+    expect(await updateUser({ ...unchanged, isServiceProvider: false })).toEqual({ success: false, error: "They no longer work at this branch. Refresh the page and try again." });
   });
 });
 

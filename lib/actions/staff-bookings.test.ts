@@ -258,6 +258,15 @@ describe("reassignBooking", () => {
     expect(db.appointmentService.updateMany).not.toHaveBeenCalled();
   });
 
+  it("moves nothing when a length or buffer changed in the meantime: the times checked would be out of date", async () => {
+    const first = { startTime: AT, pastStaffIds: [], services: [{ id: "s1", staffId: "sara", duration: 30, active: true, segmentEnd: new Date("2027-01-05T11:00:00Z") }] };
+    db.appointment.findFirst.mockResolvedValueOnce(first).mockResolvedValueOnce({ ...first, services: [{ ...first.services[0], segmentEnd: new Date("2027-01-05T10:30:00Z") }] });
+    expect(await reassignBooking(input)).toEqual({ success: false, error: "This booking has already changed. Refresh the list and try again." });
+    db.appointment.findFirst.mockResolvedValueOnce(first).mockResolvedValueOnce({ ...first, services: [{ ...first.services[0], duration: 45 }] });
+    expect(await reassignBooking(input)).toEqual({ success: false, error: "This booking has already changed. Refresh the list and try again." });
+    expect(db.appointmentService.updateMany).not.toHaveBeenCalled();
+  });
+
   it("turns the database's double-booking guard into a clear message, and other failures into a general one", async () => {
     db.appointmentService.updateMany.mockRejectedValueOnce(new Error('violates exclusion constraint "no_provider_overlap"'));
     expect(await reassignBooking(input)).toEqual({ success: false, error: "That staff member is already booked at that time." });
@@ -277,6 +286,19 @@ describe("working hours when reassigning", () => {
     db.schedule.findMany.mockResolvedValue(zoeAfternoons);
     const result = await getUpcomingBookings({ userId: "sara", salonId: "main", after: null });
     expect(result.success && result.data.items[0].offIds).toEqual(["zoe"]);
+  });
+
+  it("lets a booking's buffer run past the end of someone's shift, but still counts it as busy", async () => {
+    mockHasPermission.mockResolvedValue(true);
+    const late = { ...row("a1") as object, startTime: new Date("2027-01-05T17:30:00Z"), services: [{ staffId: "sara", duration: 30, active: true, segmentEnd: new Date("2027-01-05T18:30:00Z"), service: { name: "Haircut" } }] };
+    db.appointment.findMany.mockResolvedValueOnce([late]).mockResolvedValueOnce([]);
+    db.schedule.findMany.mockResolvedValue(zoeAfternoons);
+    const free = await getUpcomingBookings({ userId: "sara", salonId: "main", after: null });
+    expect(free.success && free.data.items[0].offIds).toEqual([]); // the service ends 18:00, as Zoe's shift does
+    // Zoe has a booking at 18:15, inside the buffer: busy
+    db.appointment.findMany.mockResolvedValueOnce([late]).mockResolvedValueOnce([{ startTime: new Date("2027-01-05T18:15:00Z"), services: [{ staffId: "zoe", duration: 30 }] }]);
+    const busy = await getUpcomingBookings({ userId: "sara", salonId: "main", after: null });
+    expect(busy.success && busy.data.items[0].busyIds).toEqual(["zoe"]);
   });
 
   it("refuses someone who isn't working then, with their hours", async () => {

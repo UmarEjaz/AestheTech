@@ -69,9 +69,18 @@ const inputSchema = z.object({
   within: z.object({ from: day, to: day }).refine((r) => r.from <= r.to).nullish(),
 });
 
-/** The time slices of a booking that `userId` still does (its live services), from its ordered services. */
-function slicesOf(start: Date, lines: { staffId: string; duration: number; active: boolean; segmentEnd?: Date | null }[], userId: string): Segment[] {
-  return busySegments(start.getTime(), lines).filter((s, i) => s.staffId === userId && lines[i].active);
+type Line = { id: string; staffId: string; duration: number; active: boolean; segmentEnd?: Date | null };
+/** Whether a booking line is as it was read: who does it, how long it takes, and when its busy time ends. */
+function sameLine(now: Line, was: Line): boolean {
+  return now.id === was.id && now.staffId === was.staffId && now.duration === was.duration && now.active === was.active && (now.segmentEnd?.getTime() ?? null) === (was.segmentEnd?.getTime() ?? null);
+}
+
+/**
+ * The time slices of a booking that `userId` still does (its live services): their busy time, buffer included, or
+ * with `serviceOnly` just the service (what must fit someone's hours: a buffer may run past the end of a shift).
+ */
+function slicesOf(start: Date, lines: Omit<Line, "id">[], userId: string, serviceOnly = false): Segment[] {
+  return (serviceOnly ? computeSegments : busySegments)(start.getTime(), lines).filter((s, i) => s.staffId === userId && lines[i].active);
 }
 
 /**
@@ -163,13 +172,14 @@ export async function getUpcomingBookings(input: { userId: string; salonId: stri
     const rows = page.slice(0, PAGE_SIZE);
     const reassignTo = people?.map((p) => ({ id: p.user.id, name: `${p.user.firstName} ${p.user.lastName}` })) ?? null;
     const slices = new Map(rows.map((r) => [r.id, slicesOf(r.startTime, r.services, userId)]));
+    const served = new Map(rows.map((r) => [r.id, slicesOf(r.startTime, r.services, userId, true)]));
     const ids = reassignTo?.map((p) => p.id) ?? [];
     const [busy, hours] = reassignTo
       ? await Promise.all([busyByBooking(org.branches.map((b) => b.id), ids, slices), loadStaffHours(salonId, ids)])
       : [new Map<string, string[]>(), null];
     // Who isn't working during this person's part of the booking
     const offFor = (id: string): string[] =>
-      hours ? ids.filter((to) => !(slices.get(id) ?? []).every((s) => worksDuring(hours, { ...s, staffId: to }, tz))) : [];
+      hours ? ids.filter((to) => !(served.get(id) ?? []).every((s) => worksDuring(hours, { ...s, staffId: to }, tz))) : [];
     return {
       success: true,
       data: {
@@ -234,8 +244,9 @@ export async function reassignBooking(input: { appointmentId: string; fromStaffI
     if (offHours) return { success: false, error: offHours };
     const outcome = await runSerializable(async (tx): Promise<"moved" | "busy" | "changed"> => {
       // Someone may have edited, reassigned, cancelled or finished it since we read it: then nothing is moved
-      const now = await tx.appointment.findFirst({ where: { id: appointmentId, ...upcomingBookingsWhere(fromStaffId, salonId, new Date()) }, select: { startTime: true, pastStaffIds: true, services: { orderBy: { order: "asc" }, select: { id: true, staffId: true } } } });
-      const same = now && now.startTime.getTime() === appt.startTime.getTime() && now.services.length === appt.services.length && now.services.every((s, i) => s.id === appt.services[i].id && s.staffId === appt.services[i].staffId);
+      // ...its lengths and buffer included: the slices checked here were worked out from them
+      const now = await tx.appointment.findFirst({ where: { id: appointmentId, ...upcomingBookingsWhere(fromStaffId, salonId, new Date()) }, select: { startTime: true, pastStaffIds: true, services: { orderBy: { order: "asc" }, select: { id: true, staffId: true, duration: true, active: true, segmentEnd: true } } } });
+      const same = now && now.startTime.getTime() === appt.startTime.getTime() && now.services.length === appt.services.length && now.services.every((s, i) => sameLine(s, appt.services[i]));
       if (!same) return "changed";
       await holdStaffAtBranch(tx, [toStaffId], salonId); // still works here, and stays so until it's saved
       // At any branch of the organization: someone booked at another branch is busy too
