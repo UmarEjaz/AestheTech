@@ -6,6 +6,7 @@ import { ActionResult } from "@/lib/types";
 import { checkAuth, checkAuthBasic } from "@/lib/auth-helpers";
 import { logAudit } from "./audit";
 import { invalidateDashboardCache } from "@/lib/redis";
+import { shiftsClashingAfterTimezone } from "@/lib/schedule-conflicts";
 import { BOOKING_MODES, type BookingMode } from "@/lib/constants/booking-modes";
 import { RECEIPT_SIZES, asReceiptSize, type ReceiptSize } from "@/lib/constants/receipt-sizes";
 
@@ -146,7 +147,7 @@ function normalizeDocumentFields<T extends DocumentFields>(input: T): Omit<T, ke
 /** Updates salon settings with server-side validation for thresholds, multipliers, and loyalty fields. */
 export async function updateSettings(
   input: Partial<Omit<SettingsData, "id">>
-): Promise<ActionResult<SettingsData>> {
+): Promise<ActionResult<SettingsData & { shiftClashes?: string[] }>> {
   const data = normalizeDocumentFields(input);
   const authResult = await checkAuth("settings:manage");
   if (!authResult) {
@@ -295,10 +296,15 @@ export async function updateSettings(
     revalidatePath("/dashboard");
     revalidatePath("/dashboard/settings");
     await invalidateDashboardCache(authResult.salonId);
+    // A new timezone can make someone's shifts here overlap theirs at another branch: saved anyway, and said
+    const shiftClashes = data.timezone !== undefined && data.timezone !== existingSettings.timezone
+      ? await shiftsClashingAfterTimezone(prisma, authResult.salonId, updatedSettings.timezone).catch((e: unknown): string[] => { console.error("Couldn't check shifts after a timezone change:", e); return []; })
+      : [];
 
     return {
       success: true,
       data: {
+        ...(shiftClashes.length > 0 && { shiftClashes }),
         ...updatedSettings,
         defaultBookingMode: asBookingMode(updatedSettings.defaultBookingMode),
         receiptSize: asReceiptSize(updatedSettings.receiptSize),

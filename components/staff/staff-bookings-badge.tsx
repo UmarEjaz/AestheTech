@@ -38,7 +38,7 @@ export function StaffBookingsBadge({ userId, personName, row, timezone }: StaffB
 
   function save(bookable: boolean): void {
     startTransition(async () => {
-      const result = await orOffline(saveStaffBranch({ userId, salonId: row.salonId, isServiceProvider: bookable }));
+      const result = await orOffline(saveStaffBranch({ userId, salonId: row.salonId, isServiceProvider: bookable, editOnly: true }));
       if (!result.success) {
         toast.error(result.error);
         return;

@@ -30,7 +30,7 @@ const card = (name: string): HTMLElement => screen.getByText(name).closest("div.
 
 beforeEach((): void => {
   vi.clearAllMocks();
-  mockSave.mockResolvedValue({ success: true, data: { id: "x" } });
+  mockSave.mockImplementation(async (a: { isServiceProvider?: boolean }) => ({ success: true, data: { id: "x", isServiceProvider: a.isServiceProvider ?? true } }));
   mockRemove.mockResolvedValue({ success: true, data: undefined });
   mockUpcoming.mockResolvedValue({ success: true, data: { total: 0, hasMore: false, items: [], reassignTo: null } });
 });
@@ -63,7 +63,7 @@ describe("StaffBranchesEditor", () => {
     expect(south.queryByRole("button", { name: "Save" })).toBeNull(); // nothing changed yet
     fireEvent.click(south.getByRole("switch"));
     fireEvent.click(south.getByRole("button", { name: "Save" }));
-    await waitFor(() => expect(mockSave).toHaveBeenCalledWith({ userId: "sara", salonId: "south", roleId: "r_staff", isServiceProvider: false }));
+    await waitFor(() => expect(mockSave).toHaveBeenCalledWith({ userId: "sara", salonId: "south", editOnly: true, isServiceProvider: false })); // only what changed, and only if they still work there
     expect(mockToastSuccess).toHaveBeenCalledWith("Sara is Staff at South, and can't be booked there.");
   });
 
@@ -80,7 +80,7 @@ describe("StaffBranchesEditor", () => {
     fireEvent.click(screen.getByRole("option", { name: "Staff" }));
     expect(north.queryByText("Pick a role.")).toBeNull(); // gone once one is picked
     fireEvent.click(north.getByRole("button", { name: "Save" }));
-    await waitFor(() => expect(mockSave).toHaveBeenCalledWith({ userId: "sara", salonId: "north", roleId: "r_staff", isServiceProvider: true }));
+    await waitFor(() => expect(mockSave).toHaveBeenCalledWith({ userId: "sara", salonId: "north", roleId: "r_staff", isServiceProvider: true, addOnly: true })); // never an edit of a place added meanwhile
     expect(mockToastSuccess).toHaveBeenCalledWith("Sara now works at North as Staff and can be booked there.");
   });
 

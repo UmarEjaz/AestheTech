@@ -43,7 +43,7 @@ describe("StaffBookingsBadge", () => {
   it("turns bookings on straight away, and says so", async () => {
     render(<StaffBookingsBadge userId="sara" personName="Sara" row={row(false)} timezone="UTC" />);
     pick("Bookings at South", "Takes bookings");
-    await waitFor(() => expect(mockSave).toHaveBeenCalledWith({ userId: "sara", salonId: "south", isServiceProvider: true }));
+    await waitFor(() => expect(mockSave).toHaveBeenCalledWith({ userId: "sara", salonId: "south", isServiceProvider: true, editOnly: true })); // never brings back a place removed meanwhile
     expect(mockToast.success).toHaveBeenCalledWith("Clients can now book Sara at South.");
   });
 
@@ -54,7 +54,7 @@ describe("StaffBookingsBadge", () => {
     expect(await screen.findByText("Maria Garcia · Haircut")).toBeTruthy();
     expect(mockSave).not.toHaveBeenCalled();
     fireEvent.click(screen.getByRole("button", { name: "Stop new bookings" }));
-    await waitFor(() => expect(mockSave).toHaveBeenCalledWith({ userId: "sara", salonId: "south", isServiceProvider: false }));
+    await waitFor(() => expect(mockSave).toHaveBeenCalledWith({ userId: "sara", salonId: "south", isServiceProvider: false, editOnly: true }));
     expect(mockToast.success).toHaveBeenCalledWith("Clients can no longer book Sara at South.");
   });
 

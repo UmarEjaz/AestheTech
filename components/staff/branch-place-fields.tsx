@@ -44,7 +44,7 @@ export function BranchPlaceFields(props: BranchPlaceFieldsProps): ReactElement {
           <Input id={`${idPrefix}-role`} readOnly value={lockedRoleName ?? "—"} className="bg-muted/40" />
         ) : (
           <Select value={roleId} onValueChange={onRoleChange}>
-            <SelectTrigger id={`${idPrefix}-role`} aria-invalid={invalid} aria-describedby={invalid ? `${idPrefix}-role-error` : undefined}>
+            <SelectTrigger id={`${idPrefix}-role`} aria-required="true" aria-invalid={invalid} aria-describedby={invalid ? `${idPrefix}-role-error` : undefined}>
               <SelectValue placeholder="Select a role" />
             </SelectTrigger>
             <SelectContent>

@@ -19,6 +19,7 @@ describe("BranchPlaceFields", () => {
   it("offers the roles to pick from, and names the branch on each control", () => {
     render(<BranchPlaceFields {...base} />);
     expect(screen.getByLabelText("Role at Downtown").getAttribute("role")).toBe("combobox");
+    expect(screen.getByLabelText("Role at Downtown").getAttribute("aria-required")).toBe("true"); // told it must be picked, before a failed save
     expect(screen.getByRole("switch", { name: "Takes bookings at Downtown" })).toBeTruthy();
   });
 });

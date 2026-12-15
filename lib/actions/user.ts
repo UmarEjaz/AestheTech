@@ -7,7 +7,7 @@ import { auditActor } from "@/lib/effective-actor";
 import { canManageRole, hasPermission } from "@/lib/permissions";
 import { accountChangeRefusal, changesSharedDetails, isOrgOwnerOver } from "@/lib/user-account-guard";
 import { everyBranchRefusal, lockOrgPeople, orgUserWithPhone, phoneTaken } from "@/lib/staff-identity";
-import { branchPlaceRefusal, loadOrg, ownBookingsSwitchable } from "@/lib/branch-authority";
+import { branchPlaceRefusal, loadOrg, lockStaffPlaces, ownBookingsSwitchable } from "@/lib/branch-authority";
 import { checkAuth, checkAuthBasic } from "@/lib/auth-helpers";
 import { SYSTEM_ROLES } from "@/lib/roles";
 import { isSuperAdminEmail } from "@/lib/super-admin";
@@ -24,14 +24,25 @@ import { ActionResult } from "@/lib/types";
 import { logAudit } from "./audit";
 import { isModuleEnabled } from "./modules";
 
+type AuditPlace = { salonId: string; doneFrom: string | null };
+/** Where such a change is logged, looked up before it's made: if this fails, nothing is changed (so no change goes unlogged). */
+async function auditPlace(a: { salonId: string }): Promise<AuditPlace | null> {
+  try {
+    const at = await prisma.salon.findUnique({ where: { id: a.salonId }, select: { name: true, parentSalonId: true } });
+    return { salonId: at?.parentSalonId ?? a.salonId, doneFrom: at?.parentSalonId ? at.name : null };
+  } catch (e) {
+    console.error("Couldn't look up where to log an account change:", e);
+    return null;
+  }
+}
+const NOT_SAVED = "Couldn't save the change. Please try again.";
 /**
  * An account-wide change (password, active or not, deletion) is the organization's: logged at its main salon, by
  * whoever made it. Made from another branch, the entry says which (`doneFrom`); with none, it was made at the main
  * salon (a salon without branches only has that one).
  */
-async function accountAudit(a: { userId: string; role: string; salonId: string }, details: Record<string, string | null>): Promise<{ userId: string; userRole: string; salonId: string; details: Record<string, string | null> }> {
-  const at = await prisma.salon.findUnique({ where: { id: a.salonId }, select: { name: true, parentSalonId: true } });
-  return { ...auditActor(a), salonId: at?.parentSalonId ?? a.salonId, details: at?.parentSalonId ? { ...details, doneFrom: at.name } : details };
+function accountAudit(a: { userId: string; role: string; salonId: string }, at: AuditPlace, details: Record<string, string | null>): { userId: string; userRole: string; salonId: string; details: Record<string, string | null> } {
+  return { ...auditActor(a), salonId: at.salonId, details: at.doneFrom ? { ...details, doneFrom: at.doneFrom } : details };
 }
 
 const KEEP_HISTORY = "This user has appointments, sales or other records. Please deactivate the account instead of deleting.";
@@ -447,11 +458,20 @@ export async function updateUser(data: UserUpdateData): Promise<ActionResult<{ i
   const [orgRootId, orgSalonIds] = phoneChanges ? await Promise.all([getOrgRootSalonId(authResult.salonId), getOrganizationSalonIds(authResult.salonId)]) : ["", []];
 
   // Update the person, and their role at this salon if it changed
-  const samePhone = await prisma.$transaction(async (tx) => {
+  const roleChanges = !isSelfEdit && Boolean(newRoleDefId) && newRoleDefId !== existingRoleDefId;
+  const outcome = await prisma.$transaction(async (tx) => {
     if (phoneChanges) {
       await lockOrgPeople(tx, orgRootId);
       const taken = await orgUserWithPhone(orgSalonIds, updateData.phone, id, tx);
       if (taken) return taken;
+    }
+    // Their place here changes one save at a time with the Branches editor's, and only if their role is still the one
+    // the checks above judged (a change made meanwhile is never undone by this one)
+    if (roleChanges || bookableChanges) {
+      await lockStaffPlaces(tx, id);
+      const now = await tx.userSalon.findFirst({ where: { userId: id, salonId: authResult.salonId, isActive: true }, select: { roleDefinitionId: true } });
+      if (!now) return "removed" as const;
+      if (now.roleDefinitionId !== existingRoleDefId) return "changed" as const;
     }
     await tx.user.update({
       where: { id }, // membership checked above (User.salonId goes stale for branch members)
@@ -466,7 +486,6 @@ export async function updateUser(data: UserUpdateData): Promise<ActionResult<{ i
     });
 
     // Their role and "Takes bookings" here live only on this membership
-    const roleChanges = !isSelfEdit && newRoleDefId && newRoleDefId !== existingRoleDefId;
     if (roleChanges || bookableChanges) {
       await tx.userSalon.update({
         where: { userId_salonId: { userId: id, salonId: authResult.salonId } },
@@ -475,7 +494,9 @@ export async function updateUser(data: UserUpdateData): Promise<ActionResult<{ i
     }
     return null;
   });
-  if (samePhone) return { success: false, error: phoneTaken(samePhone) };
+  if (outcome === "removed") return { success: false, error: "They no longer work at this branch. Refresh the page and try again." };
+  if (outcome === "changed") return { success: false, error: "Their role changed in the meantime. Refresh the page and try again." };
+  if (outcome) return { success: false, error: phoneTaken(outcome) }; // someone else has that phone number
 
   const changes: Record<string, { from: string; to: string }> = {};
   if (updateData.email !== undefined && updateData.email !== existingUser.email) changes.email = { from: existingUser.email, to: updateData.email };
@@ -531,6 +552,9 @@ export async function changePassword(data: PasswordChangeData): Promise<ActionRe
   const refusal = await accountChangeRefusal(authResult, existingUser);
   if (refusal) return { success: false, error: refusal };
 
+  const place = await auditPlace(authResult);
+  if (!place) return { success: false, error: NOT_SAVED };
+
   // Hash new password
   const hashedPassword = await bcrypt.hash(newPassword, 12);
 
@@ -544,7 +568,7 @@ export async function changePassword(data: PasswordChangeData): Promise<ActionRe
     action: "PASSWORD_CHANGED",
     entityType: "User",
     entityId: userId,
-    ...(await accountAudit(authResult, { targetUser: existingUser.email })),
+    ...accountAudit(authResult, place, { targetUser: existingUser.email }),
   });
 
   return { success: true, data: undefined };
@@ -595,6 +619,8 @@ export async function toggleUserActive(id: string, want?: boolean): Promise<Acti
   // Written only if it isn't so already, decided by the write itself: a change made meanwhile is neither undone by
   // a toggle nor reported as this one (nothing changed, so nothing is logged)
   const next = want ?? !existingUser.isActive;
+  const place = await auditPlace(authResult);
+  if (!place) return { success: false, error: NOT_SAVED };
   const { count } = await prisma.user.updateMany({ where: { id, isActive: !next }, data: { isActive: next } });
   if (count === 0) return { success: true, data: { isActive: next } };
 
@@ -602,7 +628,7 @@ export async function toggleUserActive(id: string, want?: boolean): Promise<Acti
     action: next ? "USER_ACTIVATED" : "USER_DEACTIVATED",
     entityType: "User",
     entityId: id,
-    ...(await accountAudit(authResult, { targetUser: existingUser.email, targetRoleDefId })),
+    ...accountAudit(authResult, place, { targetUser: existingUser.email, targetRoleDefId }),
   });
 
   revalidatePath("/dashboard/staff");
@@ -681,6 +707,9 @@ export async function deleteUser(id: string): Promise<ActionResult> {
   const handedOn = await prisma.appointment.count({ where: { pastStaffIds: { has: id } } });
   if (existingUser._count.appointmentServices > 0 || existingUser._count.sales > 0 || existingUser._count.recurringSeries > 0 || handedOn > 0) return { success: false, error: KEEP_HISTORY };
 
+  const place = await auditPlace(authResult);
+  if (!place) return { success: false, error: NOT_SAVED };
+
   // Delete the user (global; membership + hierarchy verified above)
   try {
     await prisma.user.delete({ where: { id } });
@@ -694,7 +723,7 @@ export async function deleteUser(id: string): Promise<ActionResult> {
     action: "USER_DELETED",
     entityType: "User",
     entityId: id,
-    ...(await accountAudit(authResult, { email: existingUser.email, roleDefinitionId: targetRoleDefId, firstName: existingUser.firstName, lastName: existingUser.lastName })),
+    ...accountAudit(authResult, place, { email: existingUser.email, roleDefinitionId: targetRoleDefId, firstName: existingUser.firstName, lastName: existingUser.lastName }),
   });
 
   revalidatePath("/dashboard/staff");

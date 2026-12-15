@@ -23,6 +23,7 @@ import { EditableStaffName, StaffContactCard, type EditablePerson } from "@/comp
 import { StaffBookingsBadge } from "@/components/staff/staff-bookings-badge";
 import { StaffActiveBadge } from "@/components/staff/staff-active-badge";
 import { StaffScheduleCard } from "@/components/staff/staff-schedule-card";
+import { canSaveWeek } from "@/lib/validations/schedule";
 import { BackToStaff, StaffStepper } from "@/components/staff/staff-profile-nav";
 import { staffNeighbours } from "@/lib/staff-neighbours";
 import { isModuleEnabled } from "@/lib/actions/modules";
@@ -157,7 +158,7 @@ export default async function StaffDetailPage({
             </CardContent>
           </Card>
 
-          <StaffScheduleCard staffId={user.id} fullName={`${user.firstName} ${user.lastName}`} shifts={user.schedules} canEdit={schedulesOn && schedulePerms.some(Boolean)} />
+          <StaffScheduleCard staffId={user.id} fullName={`${user.firstName} ${user.lastName}`} shifts={user.schedules} canEdit={schedulesOn && canSaveWeek(new Set(user.schedules.map((s) => s.dayOfWeek)).size, schedulePerms)} />
         </div>
 
         {timeOff.success && (

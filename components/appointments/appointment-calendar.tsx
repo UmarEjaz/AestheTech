@@ -20,13 +20,13 @@ import { TZDate } from "@date-fns/tz";
 import { addMinutes, addDays } from "date-fns";
 import { formatInTz, formatTimeRangeInTz } from "@/lib/utils/timezone";
 import { EventClickArg, DatesSetArg, EventDropArg } from "@fullcalendar/core";
-import { AppointmentListItem, getAppointmentsForCalendar, rescheduleAppointment } from "@/lib/actions/appointment";
+import { AppointmentListItem, getAppointmentsForCalendar, getLaneTimeOff, rescheduleAppointment } from "@/lib/actions/appointment";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { AppointmentDetailModal } from "./appointment-detail-modal";
 import { StaffLaneGrid } from "./staff-lane-grid";
-import { lanesFor, type LaneStaff } from "./lane-staff";
+import { laneTimeOff, lanesFor, withDaysOff, type DaysOff, type LaneStaff } from "./lane-staff";
 import { CalendarEmptyState } from "./calendar-empty-state";
 import {
   STATUS_COLORS,
@@ -128,6 +128,7 @@ export function AppointmentCalendar({
   const laneSpan: "day" | "week" = span === "week" ? "week" : "day";
   const [laneDate, setLaneDate] = useState<Date>(() => new Date());
   const [laneAppointments, setLaneAppointments] = useState<AppointmentListItem[]>([]);
+  const [laneDaysOff, setLaneDaysOff] = useState<Record<string, DaysOff[]>>({}); // time off on the days in view
   const [laneRefreshKey, setLaneRefreshKey] = useState(0);
   const [laneLoading, setLaneLoading] = useState(false);
   const laneSeqRef = useRef(0);
@@ -180,14 +181,12 @@ export function AppointmentCalendar({
     setLaneLoading(true);
     // Only fetch the selected providers' appointments (empty = all) so the payload matches the lanes
     // actually shown when the staff filter narrows the view.
-    getAppointmentsForCalendar({
-      startDate: rangeStart,
-      endDate: rangeEnd,
-      staffIds: selectedStaffIds,
-    })
-      .then((result) => {
+    // ...and everyone's time off on those days, so a lane says "Off" on a past day too (none, if it can't load)
+    Promise.all([getAppointmentsForCalendar({ startDate: rangeStart, endDate: rangeEnd, staffIds: selectedStaffIds }), laneTimeOff(getLaneTimeOff({ startDate: rangeStart, endDate: rangeEnd }))])
+      .then(([result, off]) => {
         if (seq !== laneSeqRef.current) return;
         setLaneLoading(false);
+        setLaneDaysOff(off);
         if (result.success) setLaneAppointments(result.data);
         else toast.error(result.error || "Couldn't load appointments for the lane view.");
       })
@@ -1110,7 +1109,7 @@ export function AppointmentCalendar({
       {isLaneView && (
         <StaffLaneGrid
           appointments={laneAppointments}
-          staff={lanesFor(staff, laneAppointments, selectedStaffIds)}
+          staff={lanesFor(withDaysOff(staff, laneDaysOff), laneAppointments, selectedStaffIds)}
           date={laneDate}
           span={laneSpan}
           businessHoursStart={businessHoursStart}

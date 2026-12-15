@@ -182,19 +182,22 @@ export interface WorksCheck {
 export function worksCheckFor(salonId: string, bufferMinutes = 0): WorksCheck {
   const served = (startMs: number, endMs: number): number => Math.max(startMs, endMs - bufferMinutes * 60_000);
   let tz: Promise<string> | null = null;
-  const byStaff = new Map<string, Promise<StaffHours>>();
+  // Each person's hours, and how far back their time off was read (a check reaching further back reloads them)
+  const byStaff = new Map<string, { fromMs: number; hours: Promise<StaffHours> }>();
   const names = new Map<string, Promise<string>>();
-  const load = (staffId: string): Promise<[StaffHours, string]> => {
+  const load = (staffId: string, startMs: number): Promise<[StaffHours, string]> => {
     tz ??= prisma.settings.findFirst({ where: { salonId }, select: { timezone: true } }).then((s) => s?.timezone || "UTC");
-    if (!byStaff.has(staffId)) byStaff.set(staffId, loadStaffHours(salonId, [staffId]));
-    return Promise.all([byStaff.get(staffId)!, tz]);
+    const fromMs = Math.min(startMs, Date.now()), had = byStaff.get(staffId); // checks from today on all read from today
+    const entry = had && had.fromMs <= fromMs ? had : { fromMs, hours: loadStaffHours(salonId, [staffId], fromMs) };
+    byStaff.set(staffId, entry);
+    return Promise.all([entry.hours, tz]);
   };
   const works = (async (staffId, startMs, endMs) => {
-    const [hours, zone] = await load(staffId);
+    const [hours, zone] = await load(staffId, startMs);
     return worksDuring(hours, { staffId, startMs, endMs: served(startMs, endMs) }, zone);
   }) as WorksCheck;
   works.why = async (staffId, startMs, endMs): Promise<string | null> => {
-    const [hours, zone] = await load(staffId);
+    const [hours, zone] = await load(staffId, startMs);
     const seg = { staffId, startMs, endMs: served(startMs, endMs) };
     if (worksDuring(hours, seg, zone)) return null;
     if (!names.has(staffId)) names.set(staffId, fullName(staffId));

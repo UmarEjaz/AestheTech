@@ -29,7 +29,7 @@ export function StaffRolePicker({ userId, personName, row, color }: StaffRolePic
     if (roleId === m!.roleId) return;
     const roleName = roles.find((r) => r.id === roleId)?.name ?? "";
     startTransition(async () => {
-      const result = await orOffline(saveStaffBranch({ userId, salonId: row.salonId, roleId }));
+      const result = await orOffline(saveStaffBranch({ userId, salonId: row.salonId, roleId, editOnly: true }));
       if (!result.success) {
         toast.error(result.error);
         return;

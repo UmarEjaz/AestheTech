@@ -35,7 +35,7 @@ describe("StaffRolePicker", () => {
   it("changes their role at this branch, keeps their bookings as they were, and says so", async () => {
     render(<StaffRolePicker userId="sara" personName="Sara" row={here} color="#22C55E" />);
     pick("Admin");
-    await waitFor(() => expect(mockSave).toHaveBeenCalledWith({ userId: "sara", salonId: "south", roleId: "r_admin" }));
+    await waitFor(() => expect(mockSave).toHaveBeenCalledWith({ userId: "sara", salonId: "south", roleId: "r_admin", editOnly: true })); // never brings back a place removed meanwhile
     expect(mockToastSuccess).toHaveBeenCalledWith("Sara is now Admin at South.");
   });
 

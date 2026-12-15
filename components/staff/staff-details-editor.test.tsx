@@ -45,6 +45,20 @@ describe("renaming someone on their profile", { timeout: 20_000 }, () => {
     expect(mockUpdate).not.toHaveBeenCalled();
   });
 
+  it("Escape doesn't close the form while it's saving (finishing would close a form reopened meanwhile)", async () => {
+    let finish: (v: unknown) => void = () => {};
+    mockUpdate.mockReturnValueOnce(new Promise((r) => { finish = r; }));
+    render(<EditableStaffName person={emma} canEdit />);
+    fireEvent.click(screen.getByRole("button", { name: "Edit name" }));
+    fireEvent.change(screen.getByLabelText("Last name"), { target: { value: "Smith" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(mockUpdate).toHaveBeenCalled());
+    fireEvent.keyDown(screen.getByLabelText("First name"), { key: "Escape" });
+    expect(screen.getByLabelText("First name")).toBeTruthy(); // still open
+    finish({ success: true, data: { id: "emma" } });
+    await waitFor(() => expect(screen.queryByLabelText("First name")).toBeNull());
+  });
+
   it("offers no pencil to someone who can't edit them", () => {
     render(<EditableStaffName person={emma} canEdit={false} />);
     expect(screen.queryByRole("button", { name: "Edit name" })).toBeNull();

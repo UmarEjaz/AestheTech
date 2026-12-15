@@ -83,7 +83,7 @@ export function EditableStaffName({ person, canEdit }: { person: EditablePerson;
     save({ firstName: first, lastName: last }, `Name changed to ${first} ${last}.`, () => setEditing(false));
   }
   const cancelOnEscape = (e: KeyboardEvent): void => {
-    if (e.key === "Escape") setEditing(false);
+    if (e.key === "Escape" && !isPending) setEditing(false); // not mid-save: it would close the form after reopening
   };
 
   if (!editing) {
@@ -147,7 +147,7 @@ export function StaffContactCard({ person, canEdit, joined }: { person: Editable
       </CardHeader>
       <CardContent className="space-y-3">
         {editing ? (
-          <form onSubmit={submit} onKeyDown={(e) => e.key === "Escape" && setEditing(false)} className="space-y-3">
+          <form onSubmit={submit} onKeyDown={(e) => e.key === "Escape" && !isPending && setEditing(false)} className="space-y-3">
             <div className="space-y-1.5">
               <Label htmlFor="contact-email" className="text-xs text-muted-foreground">Email</Label>
               <Input id="contact-email" type="email" value={email} onChange={(e) => setEmail(e.target.value)} required autoFocus />

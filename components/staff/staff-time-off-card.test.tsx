@@ -6,6 +6,7 @@ const mockAdd = vi.fn();
 const mockRemove = vi.fn();
 const mockGet = vi.fn();
 const mockToast = { success: vi.fn(), error: vi.fn() };
+const failing = vi.hoisted(() => ({ salonId: "" })); // a branch whose bookings fail to load
 vi.mock("@/lib/actions/time-off", () => ({ addTimeOff: (...a: unknown[]) => mockAdd(...a), removeTimeOff: (...a: unknown[]) => mockRemove(...a), getTimeOff: (...a: unknown[]) => mockGet(...a) }));
 const mockRefusal = vi.fn(async (..._a: unknown[]) => ({ success: true, data: null as string | null }));
 vi.mock("@/lib/actions/user", () => ({ getEveryBranchRefusal: (...a: unknown[]) => mockRefusal(...a) }));
@@ -14,8 +15,8 @@ vi.mock("sonner", () => ({ toast: { success: (...a: unknown[]) => mockToast.succ
 const branch = (salonId: string, name: string, isCurrent: boolean): object => ({ salonId, name, isMain: isCurrent, isCurrent, membership: { roleId: "r", roleName: "Staff", isServiceProvider: true }, canEdit: true, bookingOnly: false, roles: [] });
 vi.mock("@/lib/actions/staff-transfer", () => ({ getStaffBranches: vi.fn(async () => ({ success: true, data: [branch("north", "North", false), branch("main", "Main", true)] })) }));
 vi.mock("./upcoming-bookings-list", () => ({
-  UpcomingBookingsList: ({ salonId, within, onStatus }: { salonId: string; within: { from: string; to: string }; onStatus: (s: object) => void }) => {
-    queueMicrotask(() => onStatus({ left: 1, canReassign: salonId === "main" }));
+  UpcomingBookingsList: ({ salonId, within, onStatus }: { salonId: string; within: { from: string; to: string }; onStatus: (s: object | null) => void }) => {
+    queueMicrotask(() => onStatus(salonId === failing.salonId ? null : { left: 1, canReassign: salonId === "main" })); // null: couldn't load
     return <p>bookings at {salonId} {within.from} to {within.to}</p>;
   },
 }));
@@ -26,6 +27,7 @@ import { TwoWayToggle } from "@/components/ui/two-way-toggle";
 const props = { staffId: "emma", personName: "Emma", canAdd: true, canRemove: true, timezone: "UTC" };
 
 beforeEach((): void => {
+  failing.salonId = "";
   vi.clearAllMocks();
   // "Today" (9 Dec 2026, in the evening) is worked out when the box opens: only the date is pinned
   vi.useFakeTimers({ toFake: ["Date"] });
@@ -46,13 +48,19 @@ describe("StaffTimeOffCard", () => {
     expect(screen.queryByRole("button", { name: /Show more time off/ })).toBeNull(); // nothing more to load
   });
 
-  it("keeps the list in date order when more is loaded after one was added further out", async () => {
+  it("keeps the list in date order when more is loaded after one was added further out, and goes on after the last one loaded", async () => {
     const item = (id: string, from: string): object => ({ id, from, to: from, reason: null, addedBy: null, addedAt: "2026-12-01T09:00:00.000Z" });
     mockGet.mockResolvedValue({ success: true, data: { items: [item("t2", "2027-02-01")], hasMore: false } });
-    // January was loaded; December was just added (it's further out than the next page)
-    render(<StaffTimeOffCard {...props} items={[item("t1", "2027-01-01"), item("t9", "2027-12-01")] as never} hasMore />);
+    mockAdd.mockResolvedValue({ success: true, data: item("t9", "2027-12-01") });
+    // January was loaded; December is added here (it's further out than the next page)
+    render(<StaffTimeOffCard {...props} items={[item("t1", "2027-01-01")] as never} hasMore />);
+    fireEvent.click(screen.getByRole("button", { name: "Add time off" }));
+    fireEvent.change(await screen.findByLabelText("Day off"), { target: { value: "2027-12-01" } });
+    fireEvent.click(screen.getAllByRole("button", { name: "Add time off" }).at(-1)!);
+    await waitFor(() => expect(screen.getAllByRole("listitem")).toHaveLength(2));
     fireEvent.click(screen.getByRole("button", { name: /Show more time off/ }));
     await waitFor(() => expect(screen.getAllByRole("listitem")).toHaveLength(3));
+    expect(mockGet).toHaveBeenCalledWith("emma", { from: "2027-01-01", id: "t1" }); // after January, not after the one just added
     expect(screen.getAllByRole("listitem").map((li) => li.textContent?.match(/\w{3} \d+ \w{3}/)?.[0])).toEqual(["Fri 1 Jan", "Mon 1 Feb", "Wed 1 Dec"]);
   });
 
@@ -65,6 +73,17 @@ describe("StaffTimeOffCard", () => {
     await waitFor(() => expect(screen.queryByRole("listitem")).toBeNull());
     expect(screen.queryByText("No time off coming up.")).toBeNull();
     expect(screen.getByRole("button", { name: /Show more time off/ })).toBeTruthy();
+  });
+
+  it("gives no count when one branch's bookings couldn't be loaded: it would leave that branch's out", async () => {
+    failing.salonId = "north";
+    render(<StaffTimeOffCard {...props} items={[]} />);
+    fireEvent.click(screen.getByRole("button", { name: "Add time off" }));
+    fireEvent.change(await screen.findByLabelText("Day off"), { target: { value: "2026-12-24" } });
+    expect(await screen.findByText("bookings at main 2026-12-24 to 2026-12-24")).toBeTruthy();
+    // Every branch has reported once Main's count shows (only shown then): North's failed, so no total is given
+    expect(await screen.findByText(/: 1 upcoming booking/)).toBeTruthy();
+    expect(screen.queryByText(/already has/)).toBeNull();
   });
 
   it("adds time off, listing bookings already on those days, and shows it straight away", async () => {

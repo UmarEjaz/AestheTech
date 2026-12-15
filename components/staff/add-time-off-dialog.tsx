@@ -43,7 +43,7 @@ export function AddTimeOffDialog({ staffId, personName, timezone, onClose, onAdd
   const [bookedFor, setBookedFor] = useState<{ range: string; n: number | null }>({ range: "", n: null });
   const booked = bookedFor.range === range ? bookedFor.n : null;
   // Steady per range, so reporting a total doesn't re-render the list into reporting it again
-  const onTotal = useCallback((n: number) => setBookedFor({ range, n }), [range]);
+  const onTotal = useCallback((n: number | null) => setBookedFor({ range, n }), [range]);
   const [isPending, startTransition] = useTransition();
   const valid = from >= today && lastDay >= from;
   // Time off counts at every branch: you must be above them at every branch they work at (not your own)

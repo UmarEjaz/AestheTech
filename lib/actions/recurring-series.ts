@@ -104,8 +104,8 @@ export type RecurringSeriesListItem = Prisma.RecurringAppointmentSeriesGetPayloa
 
 // Why this staff member can't take this time: "off-hours" (not working then, by their weekly hours) or
 // "booked" (another booking overlaps); false when they can.
-async function checkConflict(staffId: string, startTime: Date, endTime: Date, excludeId: string | undefined, salonId: string, works: WorksCheck): Promise<false | "off-hours" | "booked"> {
-  if (!(await works(staffId, startTime.getTime(), endTime.getTime()))) return "off-hours";
+async function checkConflict(staffId: string, startTime: Date, endTime: Date, excludeId: string | undefined, salonId: string, works: WorksCheck, servedEnd: Date = endTime): Promise<false | "off-hours" | "booked"> {
+  if (!(await works(staffId, startTime.getTime(), servedEnd.getTime()))) return "off-hours"; // the service must fit their hours; its buffer may run past
   // Busy at any branch of the organization is busy, and only during their own part of another booking (as for single bookings)
   return (await hasSegmentConflict(prisma, salonId, [{ staffId, startMs: startTime.getTime(), endMs: endTime.getTime() }], excludeId)) ? "booked" : false;
 }
@@ -541,7 +541,7 @@ export async function updateSeriesAppointments(
             isDetachedFromSeries: false,
           },
           // Who does each part now (one may have been changed alone), and when
-          include: { services: { orderBy: { order: "asc" }, select: { id: true, staffId: true, segmentStart: true, segmentEnd: true } } },
+          include: { services: { orderBy: { order: "asc" }, select: { id: true, staffId: true, duration: true, segmentStart: true, segmentEnd: true } } },
         },
       },
     });
@@ -564,7 +564,7 @@ export async function updateSeriesAppointments(
     // Update future appointments (use new bufferMinutes if provided, otherwise use existing)
     let updatedCount = 0;
     const skippedDueToConflict: string[] = [];
-    const works = worksCheckFor(authResult.salonId), worksAlone = worksCheckFor(authResult.salonId, bufferMinutes ?? series.bufferMinutes); // a lone part's window ends with the buffer
+    const works = worksCheckFor(authResult.salonId); // each part's own service time must fit their hours (a stored end may or may not hold a buffer)
     const serviceDuration = series.service.duration + (bufferMinutes ?? series.bufferMinutes);
 
     for (const appointment of series.appointments) {
@@ -592,11 +592,11 @@ export async function updateSeriesAppointments(
       // A lone part spans the booking (its buffer included); with more, each keeps its own busy window, moved as far as the booking moves
       const shift = targetStart.getTime() - appointment.startTime.getTime(), alone = appointment.services.length === 1;
       if (!alone) targetEnd = new Date(appointment.endTime.getTime() + shift); // the series' length is for its own single service
-      const parts = appointment.services.map((sv) => ({ id: sv.id, staffId: staffChanging ? targetStaffId : sv.staffId,
+      const parts = appointment.services.map((sv) => ({ id: sv.id, staffId: staffChanging ? targetStaffId : sv.staffId, duration: sv.duration,
         start: alone ? targetStart : new Date((sv.segmentStart ?? appointment.startTime).getTime() + shift), end: alone ? targetEnd : new Date((sv.segmentEnd ?? appointment.endTime).getTime() + shift) }));
       if (staffOrTimeChanging) {
         let hasConflict: Awaited<ReturnType<typeof checkConflict>> = false;
-        for (const pt of parts) hasConflict ||= await checkConflict(pt.staffId, pt.start, pt.end, appointment.id, authResult.salonId, alone ? worksAlone : works);
+        for (const pt of parts) hasConflict ||= await checkConflict(pt.staffId, pt.start, pt.end, appointment.id, authResult.salonId, works, new Date(Math.min(pt.end.getTime(), pt.start.getTime() + pt.duration * 60_000)));
 
         if (hasConflict) {
           // Skip the whole staff+time change for this occurrence (notes may still apply below).

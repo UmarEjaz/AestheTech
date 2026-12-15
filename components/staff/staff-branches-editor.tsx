@@ -40,6 +40,15 @@ export function StaffBranchesEditor({ userId, personName, rows, timezone }: Staf
   );
 }
 
+/**
+ * What to save at a branch: a new place (only ever added, never an edit of one added meanwhile), or only what changed
+ * in an existing one (never bringing back a place removed meanwhile, nor undoing someone else's change to the other field).
+ */
+function placeChange(userId: string, salonId: string, m: StaffBranchRow["membership"], roleId: string, bookable: boolean): Parameters<typeof saveStaffBranch>[0] {
+  if (m === null) return { userId, salonId, roleId, isServiceProvider: bookable, addOnly: true };
+  return { userId, salonId, editOnly: true, ...(roleId !== m.roleId && { roleId }), ...(bookable !== m.isServiceProvider && { isServiceProvider: bookable }) };
+}
+
 function BranchRow({ userId, personName, row, timezone }: { userId: string; personName: string; row: StaffBranchRow; timezone: string }): ReactElement {
   const m = row.membership;
   const id = `branch-${row.salonId}`;
@@ -86,13 +95,14 @@ function BranchRow({ userId, personName, row, timezone }: { userId: string; pers
     }
     startTransition(async () => {
       const roleName = roles.find((r) => r.id === roleId)?.name ?? "";
-      const result = await orOffline(saveStaffBranch({ userId, salonId: row.salonId, roleId, isServiceProvider: bookable }));
+      const result = await orOffline(saveStaffBranch(placeChange(userId, row.salonId, m, roleId, bookable)));
       if (!result.success) {
         toast.error(result.error);
         return;
       }
-      if (m === null) toast.success(`${personName} now works at ${row.name} as ${roleName}${bookable ? " and can be booked there" : ""}.`);
-      else toast.success(`${personName} is ${roleName} at ${row.name}, ${bookable ? "and can be booked there" : "and can't be booked there"}.`);
+      const canBook = result.data.isServiceProvider; // as saved: someone may have changed it meanwhile
+      if (m === null) toast.success(`${personName} now works at ${row.name} as ${roleName}${canBook ? " and can be booked there" : ""}.`);
+      else toast.success(`${personName} is ${roleName} at ${row.name}, ${canBook ? "and can be booked there" : "and can't be booked there"}.`);
     });
   }
 

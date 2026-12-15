@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { offOn, lanesFor, type DaysOff } from "./lane-staff";
+import { offOn, lanesFor, type DaysOff, withDaysOff, laneTimeOff } from "./lane-staff";
 import type { AppointmentListItem } from "@/lib/actions/appointment";
 
 const appt = (...staff: { id: string; firstName: string; lastName?: string | null; daysOff?: DaysOff[] }[]): AppointmentListItem =>
@@ -35,5 +35,32 @@ describe("offOn", () => {
     expect(offOn(emma, "2026-12-26")).toBe(off);
     expect(offOn(emma, "2026-12-27")).toBeNull();
     expect(offOn({ id: "liam", firstName: "Liam", lastName: "" }, "2026-12-24")).toBeNull();
+  });
+});
+
+describe("withDaysOff", () => {
+  it("adds the time off loaded for the days in view to whoever it's for, and leaves the rest as they were", () => {
+    const off = { from: "2026-11-01", to: "2026-11-01", reason: "Sick", addedBy: null };
+    const coming = { from: "2026-12-24", to: "2026-12-26", reason: "Holiday", addedBy: null };
+    const emma = { id: "emma", firstName: "Emma", lastName: "Wilson", daysOff: [coming] };
+    const liam = { id: "liam", firstName: "Liam", lastName: "Brown" };
+    const [e, l] = withDaysOff([emma, liam], { emma: [off] });
+    expect(e.daysOff).toEqual([coming, off]);
+    expect(l).toBe(liam);
+  });
+
+  it("adds time off they already came with only once", () => {
+    const coming = { from: "2026-12-24", to: "2026-12-26", reason: "Holiday", addedBy: null };
+    const emma = { id: "emma", firstName: "Emma", lastName: "Wilson", daysOff: [coming] };
+    expect(withDaysOff([emma], { emma: [{ ...coming }] })[0]).toBe(emma);
+  });
+});
+
+describe("laneTimeOff", () => {
+  it("gives the time off loaded, or none when it couldn't be loaded, so the lanes still show", async () => {
+    const off = { emma: [{ from: "2026-11-01", to: "2026-11-01", reason: null, addedBy: null }] };
+    expect(await laneTimeOff(Promise.resolve({ success: true, data: off }))).toBe(off);
+    expect(await laneTimeOff(Promise.resolve({ success: false, error: "Unauthorized" }))).toEqual({});
+    expect(await laneTimeOff(Promise.reject(new Error("connection dropped")))).toEqual({});
   });
 });

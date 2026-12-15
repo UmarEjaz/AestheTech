@@ -1,5 +1,5 @@
 import type { AppointmentListItem } from "@/lib/actions/appointment";
-import type { DaysOff } from "@/lib/types";
+import type { ActionResult, DaysOff } from "@/lib/types";
 
 export type { DaysOff };
 
@@ -15,6 +15,20 @@ export interface LaneStaff {
 /** Their time off covering this salon-calendar day ("yyyy-MM-dd"), if any. */
 export function offOn(staff: LaneStaff, dayKey: string): DaysOff | null {
   return staff.daysOff?.find((o) => o.from <= dayKey && dayKey <= o.to) ?? null;
+}
+
+/** Each person with the time off loaded for the days in view added (past days included), as well as what they came with (each once). */
+export function withDaysOff(staff: LaneStaff[], inView: Record<string, DaysOff[]>): LaneStaff[] {
+  return staff.map((s) => {
+    const had = s.daysOff ?? [], extra = (inView[s.id] ?? []).filter((o) => !had.some((h) => h.from === o.from && h.to === o.to));
+    return extra.length > 0 ? { ...s, daysOff: [...had, ...extra] } : s;
+  });
+}
+
+/** The time off on the days in view, or none when it couldn't be loaded (the lanes still show, without "Off" notes). */
+export async function laneTimeOff(load: Promise<ActionResult<Record<string, DaysOff[]>>>): Promise<Record<string, DaysOff[]>> {
+  const result = await load.catch(() => null);
+  return result?.success ? result.data : {};
 }
 
 /**

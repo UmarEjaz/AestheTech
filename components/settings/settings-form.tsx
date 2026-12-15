@@ -20,11 +20,7 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
-import {
-  Popover,
-  PopoverContent,
-  PopoverTrigger,
-} from "@/components/ui/popover";
+import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import {
   Command,
   CommandEmpty,
@@ -40,6 +36,7 @@ import { CURRENCIES } from "@/lib/currencies";
 import { getTimezoneOptions } from "@/lib/utils/timezone-options";
 import { settingsSchema, type SettingsFormData } from "./settings-form-schema";
 import { ReceiptSettingsCard } from "./receipt-settings-card";
+import { shiftClashWarning } from "./shift-clash-warning";
 
 interface SettingsFormProps {
   settings: SettingsData;
@@ -133,8 +130,7 @@ export function SettingsForm({ settings, canManage }: SettingsFormProps): ReactE
       // Validate business hours
       if (data.businessHoursStart >= data.businessHoursEnd) {
         toast.error("Business hours end time must be after start time");
-        setIsSubmitting(false);
-        return;
+        return; // (finally, below, ends the "saving" state)
       }
 
       const result = await updateSettings({
@@ -148,6 +144,7 @@ export function SettingsForm({ settings, canManage }: SettingsFormProps): ReactE
 
       if (result.success) {
         toast.success("Settings updated successfully");
+        if (result.data.shiftClashes) toast.warning(shiftClashWarning(result.data.shiftClashes), { duration: 15_000 });
         router.refresh();
       } else {
         toast.error(result.error);
