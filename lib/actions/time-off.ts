@@ -15,6 +15,20 @@ import type { ActionResult } from "@/lib/types";
 import { everyBranchRefusal } from "@/lib/staff-identity";
 import { sameOrganizationAs } from "@/lib/org-scope";
 import { logAudit } from "./audit";
+import type { Prisma } from "@prisma/client";
+import type { AuthResult } from "@/lib/auth-helpers";
+
+const YOUR_PLACES_CHANGED = "Your role or branch access changed while this was saving, so nothing was saved. Refresh the page and try again.";
+
+/**
+ * Inside the save: holds where the person works, and where you do (your roles are what allowed it), until it's saved,
+ * and says whose changed since they were judged. Locks in a fixed order, as creating a branch does.
+ */
+async function stillAsJudged(tx: Prisma.TransactionClient, auth: AuthResult, staffId: string, theirs: string, mine: string): Promise<string | null> {
+  for (const u of auth.isSuperAdmin ? [staffId] : [...new Set([staffId, auth.userId])].sort()) await lockStaffPlaces(tx, u);
+  if ((await placesOf(tx, staffId)) !== theirs) return PLACES_CHANGED;
+  return !auth.isSuperAdmin && (await placesOf(tx, auth.userId)) !== mine ? YOUR_PLACES_CHANGED : null;
+}
 
 /** Some days off, as the profile shows them. Days are "yyyy-MM-dd" in the salon's calendar, both included. */
 export interface TimeOffItem {
@@ -105,28 +119,28 @@ export async function addTimeOff(input: { staffId: string; from: string; to: str
     if (!member) return { success: false, error: "Staff member not found or inactive" };
     // Time off counts at every branch, so you must be above them at every branch they work at (never your own,
     // unless you're the org owner). Judged on where they work now, which must still be so when it's saved.
-    const places = await placesOf(prisma, staffId);
+    const [places, mine] = await Promise.all([placesOf(prisma, staffId), authResult.isSuperAdmin ? "" : placesOf(prisma, authResult.userId)]);
     const refusal = await everyBranchRefusal(authResult, { id: staffId, firstName: member.user.firstName });
     if (refusal) return { success: false, error: refusal };
 
     // Checked and saved together, one save per person at a time (the shift lock), so two quick saves can't overlap
     const saved = await prisma.$transaction(async (tx) => {
-      await lockStaffPlaces(tx, staffId); // before the shift lock, in the same order as removing them from a branch
-      if ((await placesOf(tx, staffId)) !== places) return { clash: null, row: null, changed: true };
+      const changed = await stillAsJudged(tx, authResult, staffId, places, mine); // before the shift lock, as removing them from a branch
+      if (changed) return { clash: null, row: null, changed };
       await lockStaffSchedule(tx, staffId);
       const clash = await tx.timeOff.findFirst({
         where: { staffId, salon: sameOrganizationAs(salonId), startDate: { lte: asDate(to) }, endDate: { gte: asDate(from) } },
         select: { startDate: true, endDate: true },
       });
-      if (clash) return { clash, row: null, changed: false };
+      if (clash) return { clash, row: null, changed: null };
       const row = await tx.timeOff.create({
         data: { salonId, staffId, startDate: asDate(from), endDate: asDate(to), reason, createdById: authResult.userId },
         select: { id: true, createdAt: true, createdBy: { select: { firstName: true, lastName: true } } },
       });
-      return { clash: null, row, changed: false };
+      return { clash: null, row, changed: null };
     });
     const { clash, row } = saved;
-    if (saved.changed) return { success: false, error: PLACES_CHANGED };
+    if (saved.changed) return { success: false, error: saved.changed };
     if (!row) return { success: false, error: `${member.user.firstName} already has time off then (${label(asDay(clash!.startDate), asDay(clash!.endDate))}).` };
     await logAudit({
       action: "TIME_OFF_ADDED",
@@ -161,15 +175,15 @@ export async function removeTimeOff(id: string): Promise<ActionResult<void>> {
     const row = await prisma.timeOff.findFirst({ where: { id, salon: sameOrganizationAs(authResult.salonId) }, select: { staffId: true, startDate: true, endDate: true } });
     const member = row && (await prisma.userSalon.findFirst({ where: { userId: row.staffId, salonId: authResult.salonId, isActive: true }, select: { user: { select: { firstName: true } } } }));
     if (!row || !member) return { success: false, error: "Time off not found" };
-    const places = await placesOf(prisma, row.staffId);
+    const [places, mine] = await Promise.all([placesOf(prisma, row.staffId), authResult.isSuperAdmin ? "" : placesOf(prisma, authResult.userId)]);
     const refusal = await everyBranchRefusal(authResult, { id: row.staffId, firstName: member.user.firstName });
     if (refusal) return { success: false, error: refusal };
-    const outcome = await prisma.$transaction(async (tx): Promise<"changed" | "gone" | "removed"> => {
-      await lockStaffPlaces(tx, row.staffId); // as judged: where they work can't change until it's removed
-      if ((await placesOf(tx, row.staffId)) !== places) return "changed";
+    const outcome = await prisma.$transaction(async (tx): Promise<{ refused: string } | "gone" | "removed"> => {
+      const changed = await stillAsJudged(tx, authResult, row.staffId, places, mine); // as judged until it's removed
+      if (changed) return { refused: changed };
       return (await tx.timeOff.deleteMany({ where: { id } })).count === 0 ? "gone" : "removed";
     });
-    if (outcome === "changed") return { success: false, error: PLACES_CHANGED };
+    if (typeof outcome === "object") return { success: false, error: outcome.refused };
     // Someone else removed it meanwhile: it's gone, as asked (their removal is the one logged)
     if (outcome === "gone") return { success: true, data: undefined };
     await logAudit({

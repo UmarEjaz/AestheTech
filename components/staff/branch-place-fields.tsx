@@ -21,11 +21,13 @@ interface BranchPlaceFieldsProps {
   onBookableChange: (bookable: boolean) => void;
   /** Save was pressed with no role picked: say so under the role box (it goes away once one is picked). */
   missingRole?: boolean;
+  /** A save is in progress: nothing can be changed until it comes back (a change made meanwhile would be lost). */
+  disabled?: boolean;
 }
 
 /** A person's role and "Takes bookings" at one branch. Both belong to that branch only. */
 export function BranchPlaceFields(props: BranchPlaceFieldsProps): ReactElement {
-  const { idPrefix, branchName, roles, roleId, onRoleChange, roleLocked, lockedRoleName, bookable, onBookableChange, missingRole } = props;
+  const { idPrefix, branchName, roles, roleId, onRoleChange, roleLocked, lockedRoleName, bookable, onBookableChange, missingRole, disabled } = props;
   const invalid = !!missingRole && !roleId; // asked for and still missing: gone (and no longer announced) once one is picked
   // Hidden words, after a space, so a screen reader hears e.g. "Role at Downtown"
   const at = (
@@ -43,7 +45,7 @@ export function BranchPlaceFields(props: BranchPlaceFieldsProps): ReactElement {
         {roleLocked ? (
           <Input id={`${idPrefix}-role`} readOnly value={lockedRoleName ?? "—"} className="bg-muted/40" />
         ) : (
-          <Select value={roleId} onValueChange={onRoleChange}>
+          <Select value={roleId} onValueChange={onRoleChange} disabled={disabled}>
             <SelectTrigger id={`${idPrefix}-role`} aria-required="true" aria-invalid={invalid} aria-describedby={invalid ? `${idPrefix}-role-error` : undefined}>
               <SelectValue placeholder="Select a role" />
             </SelectTrigger>
@@ -57,7 +59,7 @@ export function BranchPlaceFields(props: BranchPlaceFieldsProps): ReactElement {
       </div>
       <div className="flex items-center justify-between gap-3 rounded-md border px-3 h-10">
         <Label htmlFor={`${idPrefix}-bookable`} className="text-sm font-normal">Takes bookings{at}</Label>
-        <Switch id={`${idPrefix}-bookable`} checked={bookable} onCheckedChange={onBookableChange} />
+        <Switch id={`${idPrefix}-bookable`} checked={bookable} onCheckedChange={onBookableChange} disabled={disabled} />
       </div>
     </div>
     {/* Under the row, not inside it, so the switch stays lined up with the role box */}

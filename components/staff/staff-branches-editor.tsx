@@ -95,14 +95,16 @@ function BranchRow({ userId, personName, row, timezone }: { userId: string; pers
     }
     startTransition(async () => {
       const roleName = roles.find((r) => r.id === roleId)?.name ?? "";
-      const result = await orOffline(saveStaffBranch(placeChange(userId, row.salonId, m, roleId, bookable)));
+      const change = placeChange(userId, row.salonId, m, roleId, bookable);
+      const result = await orOffline(saveStaffBranch(change));
       if (!result.success) {
         toast.error(result.error);
         return;
       }
       const canBook = result.data.isServiceProvider; // as saved: someone may have changed it meanwhile
       if (m === null) toast.success(`${personName} now works at ${row.name} as ${roleName}${canBook ? " and can be booked there" : ""}.`);
-      else toast.success(`${personName} is ${roleName} at ${row.name}, ${canBook ? "and can be booked there" : "and can't be booked there"}.`);
+      else if (change.roleId) toast.success(`${personName} is now ${roleName} at ${row.name}, ${canBook ? "and can be booked there" : "and can't be booked there"}.`);
+      else toast.success(canBook ? `Clients can now book ${personName} at ${row.name}.` : `Clients can no longer book ${personName} at ${row.name}.`); // only bookings changed: their role may have been changed meanwhile
     });
   }
 
@@ -116,7 +118,7 @@ function BranchRow({ userId, personName, row, timezone }: { userId: string; pers
         </div>
         {row.canEdit && !row.bookingOnly ? (
           <div className="flex items-center gap-2">
-            <Checkbox id={`${id}-works`} checked={worksHere} onCheckedChange={(v) => toggleWorksHere(v === true)} />
+            <Checkbox id={`${id}-works`} checked={worksHere} onCheckedChange={(v) => toggleWorksHere(v === true)} disabled={isPending} />
             <Label htmlFor={`${id}-works`} className="text-sm font-normal">Works here</Label>
           </div>
         ) : (
@@ -142,6 +144,7 @@ function BranchRow({ userId, personName, row, timezone }: { userId: string; pers
           bookable={bookable}
           onBookableChange={setBookable}
           missingRole={triedSave}
+          disabled={isPending}
         />
       ) : (
         <p className="text-sm text-muted-foreground">

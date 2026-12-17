@@ -9,6 +9,8 @@ import { getEffectiveActor } from "@/lib/effective-actor";
 import { prisma } from "@/lib/prisma";
 import { SYSTEM_ROLE_DEFINITIONS } from "@/lib/roles";
 import { DashboardLayout as DashboardChrome } from "@/components/layout/dashboard-layout";
+import { BranchMovedNotice } from "@/components/layout/branch-moved-notice";
+import { redirect } from "next/navigation";
 
 export default async function DashboardLayout({
   children,
@@ -16,6 +18,8 @@ export default async function DashboardLayout({
   children: React.ReactNode;
 }): Promise<ReactElement> {
   const session = await auth();
+  // Removed from every branch they worked at (or their account was switched off) since signing in: sign them out
+  if (session?.user && !session.user.salonId && !session.user.isPlatformAdmin) redirect("/api/auth/no-branch");
   const roleId = session?.user?.salonRoleId ?? null;
   const isSuperAdmin = session?.user?.isSuperAdmin ?? false;
   const salonId = session?.user?.salonId ?? null;
@@ -38,6 +42,7 @@ export default async function DashboardLayout({
       <RolesProvider roles={roleDefs}>
         <ModulesProvider disabledModules={disabledModules}>
           <DashboardChrome isSuperAdmin={isSuperAdmin}>
+            <BranchMovedNotice />
             {/* Keyed on the branch, so switching branch starts every page fresh: lists, forms and
                 pickers reload for the new branch instead of keeping what they showed before. */}
             <Fragment key={salonId ?? "none"}>{children}</Fragment>

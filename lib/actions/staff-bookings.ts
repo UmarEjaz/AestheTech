@@ -242,13 +242,16 @@ export async function reassignBooking(input: { appointmentId: string; fromStaffI
     const theirsBusy = busySegments(appt.startTime.getTime(), lines).filter((_, i) => movesLine(appt.services[i]));
     const offHours = await staffHoursRefusal(salonId, theirs);
     if (offHours) return { success: false, error: offHours };
-    const outcome = await runSerializable(async (tx): Promise<"moved" | "busy" | "changed"> => {
+    const outcome = await runSerializable(async (tx): Promise<"moved" | "busy" | "changed" | "cant"> => {
       // Someone may have edited, reassigned, cancelled or finished it since we read it: then nothing is moved
       // ...its lengths and buffer included: the slices checked here were worked out from them
       const now = await tx.appointment.findFirst({ where: { id: appointmentId, ...upcomingBookingsWhere(fromStaffId, salonId, new Date()) }, select: { startTime: true, pastStaffIds: true, services: { orderBy: { order: "asc" }, select: { id: true, staffId: true, duration: true, active: true, segmentEnd: true } } } });
       const same = now && now.startTime.getTime() === appt.startTime.getTime() && now.services.length === appt.services.length && now.services.every((s, i) => sameLine(s, appt.services[i]));
       if (!same) return "changed";
       await holdStaffAtBranch(tx, [toStaffId], salonId); // still works here, and stays so until it's saved
+      // ...and still takes bookings here (or it's going back to them): "Takes bookings" switched off meanwhile stops it
+      const toNow = await tx.userSalon.findFirst({ where: { userId: toStaffId, ...activeMemberAt(salonId) }, select: { isServiceProvider: true } });
+      if (!toNow || (!toNow.isServiceProvider && !now.pastStaffIds.includes(toStaffId))) return "cant";
       // At any branch of the organization: someone booked at another branch is busy too
       if (await hasSegmentConflict(tx, salonId, theirsBusy, appointmentId)) return "busy";
       await tx.appointmentService.updateMany({ where: { id: { in: moved }, staffId: fromStaffId }, data: { staffId: toStaffId } });
@@ -257,6 +260,7 @@ export async function reassignBooking(input: { appointmentId: string; fromStaffI
       return "moved";
     });
     if (outcome === "changed") return { success: false, error: "This booking has already changed. Refresh the list and try again." };
+    if (outcome === "cant") return { success: false, error: `${toName} no longer takes bookings here. Refresh the list and pick someone else.` };
     if (outcome === "busy") return { success: false, error: `${toName} is already booked at that time.` };
 
     await logAudit({

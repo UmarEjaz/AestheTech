@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import { render, screen, fireEvent, waitFor } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 
 const mockUpdate = vi.fn();
 const mockToastSuccess = vi.fn();
@@ -19,13 +20,23 @@ beforeEach((): void => {
 
 // The first test pays for loading the form's components, which can pass 5s while the whole suite runs at once
 describe("renaming someone on their profile", { timeout: 20_000 }, () => {
-  it("saves the new name with everything else unchanged, and says so", async () => {
+  it("saves only the half of the name that changed (someone else may have just changed the other), and says so", async () => {
     render(<EditableStaffName person={emma} canEdit />);
     fireEvent.click(screen.getByRole("button", { name: "Edit name" }));
     fireEvent.change(screen.getByLabelText("Last name"), { target: { value: " Smith " } });
     fireEvent.click(screen.getByRole("button", { name: "Save" }));
-    await waitFor(() => expect(mockUpdate).toHaveBeenCalledWith({ id: "emma", firstName: "Emma", lastName: "Smith" }));
-    expect(mockToastSuccess).toHaveBeenCalledWith("Name changed to Emma Smith.");
+    await waitFor(() => expect(mockUpdate).toHaveBeenCalledWith({ id: "emma", lastName: "Smith" }));
+    expect(mockToastSuccess).toHaveBeenCalledWith("Last name changed to Smith."); // only the half changed: the other may have changed meanwhile
+  });
+
+  it("judges what changed by the form as it opened, even if the page refreshed with someone else's edit meanwhile", async () => {
+    const { rerender } = render(<EditableStaffName person={emma} canEdit />);
+    fireEvent.click(screen.getByRole("button", { name: "Edit name" }));
+    rerender(<EditableStaffName person={{ ...emma, lastName: "Jones" }} canEdit />); // Bob renamed her meanwhile
+    fireEvent.change(screen.getByLabelText("First name"), { target: { value: "Emily" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(mockUpdate).toHaveBeenCalledWith({ id: "emma", firstName: "Emily" })); // Bob's "Jones" isn't undone
+    expect(mockToastSuccess).toHaveBeenCalledWith("First name changed to Emily.");
   });
 
   it("won't save an empty name", () => {
@@ -59,6 +70,23 @@ describe("renaming someone on their profile", { timeout: 20_000 }, () => {
     await waitFor(() => expect(screen.queryByLabelText("First name")).toBeNull());
   });
 
+  it("tells screen readers both names are needed, and takes no typing while saving (it would be lost) but does after a refusal", async () => {
+    let finish: (v: unknown) => void = () => {};
+    mockUpdate.mockReturnValueOnce(new Promise((r) => { finish = r; }));
+    render(<EditableStaffName person={emma} canEdit />);
+    fireEvent.click(screen.getByRole("button", { name: "Edit name" }));
+    const last = screen.getByLabelText("Last name") as HTMLInputElement;
+    expect(screen.getByLabelText("First name").getAttribute("aria-required")).toBe("true");
+    expect(last.getAttribute("aria-required")).toBe("true");
+    fireEvent.change(last, { target: { value: "Smith" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(last.readOnly).toBe(true));
+    await userEvent.type(last, "Jones");
+    expect(last.value).toBe("Smith");
+    finish({ success: false, error: "Refused" });
+    await waitFor(() => expect(last.readOnly).toBe(false));
+  });
+
   it("offers no pencil to someone who can't edit them", () => {
     render(<EditableStaffName person={emma} canEdit={false} />);
     expect(screen.queryByRole("button", { name: "Edit name" })).toBeNull();
@@ -66,14 +94,38 @@ describe("renaming someone on their profile", { timeout: 20_000 }, () => {
 });
 
 describe("editing someone's contact details on their profile", () => {
-  it("saves the email and phone, and says whose", async () => {
+  it("saves only the contact detail that changed, and says whose", async () => {
     render(<StaffContactCard person={emma} canEdit joined="November 7, 2026" />);
     fireEvent.click(screen.getByRole("button", { name: "Edit" }));
     fireEvent.change(screen.getByLabelText("Phone"), { target: { value: "" } });
     fireEvent.click(screen.getByRole("button", { name: "Save" }));
-    await waitFor(() => expect(mockUpdate).toHaveBeenCalledWith(expect.objectContaining({ email: "emma@example.test", phone: "" })));
-    expect(mockUpdate.mock.calls[0][0]).not.toHaveProperty("role");
+    await waitFor(() => expect(mockUpdate).toHaveBeenCalledWith({ id: "emma", phone: "" })); // the unchanged email isn't sent back
     expect(mockToastSuccess).toHaveBeenCalledWith("Emma Wilson's contact details were saved.");
+  });
+
+  it("sends back no contact detail someone else changed while the form was open", async () => {
+    const { rerender } = render(<StaffContactCard person={emma} canEdit joined="November 7, 2026" />);
+    fireEvent.click(screen.getByRole("button", { name: "Edit" }));
+    rerender(<StaffContactCard person={{ ...emma, phone: "+9999" }} canEdit joined="November 7, 2026" />);
+    fireEvent.change(screen.getByLabelText("Email"), { target: { value: "emma@new.test" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(mockUpdate).toHaveBeenCalledWith({ id: "emma", email: "emma@new.test" }));
+  });
+
+  it("takes no typing in the contact details while they're saving", async () => {
+    let finish: (v: unknown) => void = () => {};
+    mockUpdate.mockReturnValueOnce(new Promise((r) => { finish = r; }));
+    render(<StaffContactCard person={emma} canEdit joined="November 7, 2026" />);
+    fireEvent.click(screen.getByRole("button", { name: "Edit" }));
+    const email = screen.getByLabelText("Email") as HTMLInputElement;
+    fireEvent.change(screen.getByLabelText("Phone"), { target: { value: "" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(email.readOnly).toBe(true));
+    expect((screen.getByLabelText("Phone") as HTMLInputElement).readOnly).toBe(true);
+    await userEvent.type(email, "x");
+    expect(email.value).toBe("emma@example.test");
+    finish({ success: false, error: "Refused" });
+    await waitFor(() => expect(email.readOnly).toBe(false));
   });
 
   it("keeps the form open and shows why when the save is refused", async () => {

@@ -6,7 +6,9 @@ import { ActionResult } from "@/lib/types";
 import { checkAuth, checkAuthBasic } from "@/lib/auth-helpers";
 import { logAudit } from "./audit";
 import { invalidateDashboardCache } from "@/lib/redis";
-import { shiftsClashingAfterTimezone } from "@/lib/schedule-conflicts";
+import { shiftsOverlappingElsewhere } from "@/lib/schedule-conflicts";
+import { hasPermission } from "@/lib/permissions";
+import { isModuleEnabled } from "./modules";
 import { BOOKING_MODES, type BookingMode } from "@/lib/constants/booking-modes";
 import { RECEIPT_SIZES, asReceiptSize, type ReceiptSize } from "@/lib/constants/receipt-sizes";
 
@@ -144,10 +146,38 @@ function normalizeDocumentFields<T extends DocumentFields>(input: T): Omit<T, ke
   };
 }
 
+/**
+ * Before a timezone change is saved: the shifts here it would newly make overlap shifts at another branch (not
+ * those overlapping already), so Settings can ask first (it may still be saved: it may be fixing a wrong timezone).
+ * None when it isn't a change. `canSeeSchedules`: whether this person can open the Schedules page to fix them.
+ */
+export async function previewTimezoneOverlaps(timezone: string): Promise<ActionResult<{ clashes: string[]; more: number; canSeeSchedules: boolean }>> {
+  const authResult = await checkAuth("settings:manage");
+  if (!authResult) return { success: false, error: "Unauthorized" };
+  try {
+    new Intl.DateTimeFormat("en-US", { timeZone: timezone });
+  } catch {
+    return { success: false, error: "Invalid timezone" };
+  }
+  try {
+    const current = await prisma.settings.findUnique({ where: { salonId: authResult.salonId }, select: { timezone: true } });
+    if (!current) return { success: false, error: "Settings not found" };
+    const [found, canView, schedulesOn] = await Promise.all([
+      current.timezone === timezone ? { clashes: [], more: 0 } : shiftsOverlappingElsewhere(prisma, authResult.salonId, timezone, { except: current.timezone }),
+      hasPermission(authResult.roleId || null, "schedules:view", authResult.isSuperAdmin, authResult.salonId, authResult.userId),
+      isModuleEnabled(authResult.salonId, "schedules"),
+    ]);
+    return { success: true, data: { ...found, canSeeSchedules: canView && (authResult.isSuperAdmin || schedulesOn) } }; // a super admin opens it even with the module off
+  } catch (error) {
+    console.error("Error checking shifts for a timezone change:", error);
+    return { success: false, error: "Couldn't check the shifts for that timezone. Please try again." };
+  }
+}
+
 /** Updates salon settings with server-side validation for thresholds, multipliers, and loyalty fields. */
 export async function updateSettings(
   input: Partial<Omit<SettingsData, "id">>
-): Promise<ActionResult<SettingsData & { shiftClashes?: string[] }>> {
+): Promise<ActionResult<SettingsData & { shiftClashes?: { clashes: string[]; more: number } }>> {
   const data = normalizeDocumentFields(input);
   const authResult = await checkAuth("settings:manage");
   if (!authResult) {
@@ -298,13 +328,13 @@ export async function updateSettings(
     await invalidateDashboardCache(authResult.salonId);
     // A new timezone can make someone's shifts here overlap theirs at another branch: saved anyway, and said
     const shiftClashes = data.timezone !== undefined && data.timezone !== existingSettings.timezone
-      ? await shiftsClashingAfterTimezone(prisma, authResult.salonId, updatedSettings.timezone).catch((e: unknown): string[] => { console.error("Couldn't check shifts after a timezone change:", e); return []; })
-      : [];
+      ? await shiftsOverlappingElsewhere(prisma, authResult.salonId, updatedSettings.timezone).catch((e: unknown): { clashes: string[]; more: number } => { console.error("Couldn't check shifts after a timezone change:", e); return { clashes: [], more: 0 }; })
+      : { clashes: [], more: 0 };
 
     return {
       success: true,
       data: {
-        ...(shiftClashes.length > 0 && { shiftClashes }),
+        ...(shiftClashes.clashes.length > 0 && { shiftClashes }),
         ...updatedSettings,
         defaultBookingMode: asBookingMode(updatedSettings.defaultBookingMode),
         receiptSize: asReceiptSize(updatedSettings.receiptSize),

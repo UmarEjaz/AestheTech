@@ -41,6 +41,7 @@ vi.mock("next/cache", () => ({ revalidatePath: vi.fn() }));
 vi.mock("bcryptjs", () => ({ default: { hash: vi.fn(async () => "hashed") } }));
 
 import { updateStaffDetails, updateUser } from "./user";
+import { logAudit } from "./audit";
 
 const OTHER_BRANCH = "Sara has a higher role at another branch. Ask the owner to make this change.";
 const sara = { id: "s1", firstName: "Sara", lastName: "Khan", email: "sara@example.com", phone: null, isActive: true, isSuperAdmin: false, salonId: "north" };
@@ -174,7 +175,23 @@ describe("the profile's editors save only what they changed", () => {
     mockRefusal.mockResolvedValue(null);
     db.user.findUnique.mockImplementation(async ({ where }: { where: { id?: string } }) => (where.id ? { ...sara, phone: "+1 555 0100" } : null));
     expect(await updateStaffDetails({ id: "s1", firstName: "Sarah", lastName: "Khan" })).toEqual({ success: true, data: { id: "s1" } });
-    expect(db.user.update.mock.calls[0][0].data).toEqual({ firstName: "Sarah", lastName: "Khan" }); // email and phone left alone
+    expect(db.user.update.mock.calls[0][0].data).toEqual({ firstName: "Sarah" }); // the unchanged last name, email and phone left alone
+  });
+
+  it("a save sent with the whole profile, unchanged, writes none of it back (another editor may have just changed it)", async () => {
+    mockRefusal.mockResolvedValue(null);
+    db.user.findUnique.mockImplementation(async ({ where }: { where: { id?: string } }) => (where.id ? { ...sara, phone: "+1 555 0100" } : null));
+    const result = await updateUser({ id: "s1", firstName: "Sara", lastName: "Khan", email: "sara@example.com", phone: "+1 555 0100", isActive: true });
+    expect(result).toEqual({ success: true, data: expect.anything() });
+    expect(db.user.update.mock.calls[0][0].data).toEqual({}); // nothing on the account changed, so nothing is written over it
+    expect(logAudit).not.toHaveBeenCalled(); // and nothing is logged as changed
+  });
+
+  it("logs what did change, switching the account off included", async () => {
+    mockRefusal.mockResolvedValue(null);
+    db.user.findUnique.mockImplementation(async ({ where }: { where: { id?: string } }) => (where.id ? sara : null));
+    expect((await updateUser({ id: "s1", firstName: "Sara", lastName: "Khan", email: "sara@example.com", isActive: false })).success).toBe(true);
+    expect(vi.mocked(logAudit).mock.calls[0][0]).toMatchObject({ action: "USER_UPDATED", details: { isActive: { from: "true", to: "false" } } });
   });
 
   it("checks the details sent like the full form does", async () => {

@@ -39,28 +39,41 @@ describe("offOn", () => {
 });
 
 describe("withDaysOff", () => {
-  it("adds the time off loaded for the days in view to whoever it's for, and leaves the rest as they were", () => {
-    const off = { from: "2026-11-01", to: "2026-11-01", reason: "Sick", addedBy: null };
-    const coming = { from: "2026-12-24", to: "2026-12-26", reason: "Holiday", addedBy: null };
+  const off = { from: "2026-11-01", to: "2026-11-01", reason: "Sick", addedBy: null };
+  const coming = { from: "2026-12-24", to: "2026-12-26", reason: "Holiday", addedBy: null };
+  const january = { from: "2027-01-05", to: "2027-01-05", reason: null, addedBy: null };
+
+  it("adds the time off loaded for the days in view to whoever it's for, keeping theirs for other days", () => {
     const emma = { id: "emma", firstName: "Emma", lastName: "Wilson", daysOff: [coming] };
     const liam = { id: "liam", firstName: "Liam", lastName: "Brown" };
-    const [e, l] = withDaysOff([emma, liam], { emma: [off] });
+    const [e, l] = withDaysOff([emma, liam], { from: "2026-11-01", to: "2026-11-07", byStaff: { emma: [off] } });
     expect(e.daysOff).toEqual([coming, off]);
-    expect(l).toBe(liam);
+    expect(l).toBe(liam); // nothing changed for him: the same object
   });
 
-  it("adds time off they already came with only once", () => {
-    const coming = { from: "2026-12-24", to: "2026-12-26", reason: "Holiday", addedBy: null };
+  it("drops time off removed meanwhile on the days in view, and keeps what they came with for other days", () => {
+    const emma = { id: "emma", firstName: "Emma", lastName: "Wilson", daysOff: [coming, january] };
+    const [e] = withDaysOff([emma], { from: "2026-12-20", to: "2026-12-26", byStaff: {} }); // none left on those days
+    expect(e.daysOff).toEqual([january]);
+    expect(offOn(e, "2026-12-24")).toBeNull();
+  });
+
+  it("lists time off they came with, and that was loaded too, once", () => {
     const emma = { id: "emma", firstName: "Emma", lastName: "Wilson", daysOff: [coming] };
-    expect(withDaysOff([emma], { emma: [{ ...coming }] })[0]).toBe(emma);
+    expect(withDaysOff([emma], { from: "2026-12-20", to: "2026-12-26", byStaff: { emma: [{ ...coming }] } })[0]).toBe(emma);
+  });
+
+  it("keeps what they came with when time off couldn't be loaded", () => {
+    const emma = { id: "emma", firstName: "Emma", lastName: "Wilson", daysOff: [coming] };
+    expect(withDaysOff([emma], null)[0]).toBe(emma);
   });
 });
 
 describe("laneTimeOff", () => {
-  it("gives the time off loaded, or none when it couldn't be loaded, so the lanes still show", async () => {
-    const off = { emma: [{ from: "2026-11-01", to: "2026-11-01", reason: null, addedBy: null }] };
-    expect(await laneTimeOff(Promise.resolve({ success: true, data: off }))).toBe(off);
-    expect(await laneTimeOff(Promise.resolve({ success: false, error: "Unauthorized" }))).toEqual({});
-    expect(await laneTimeOff(Promise.reject(new Error("connection dropped")))).toEqual({});
+  it("gives the time off loaded for those days, or null when it couldn't be loaded, so the calendar can say so", async () => {
+    const byStaff = { emma: [{ from: "2026-11-01", to: "2026-11-01", reason: null, addedBy: null }] };
+    expect(await laneTimeOff(Promise.resolve({ success: true, data: byStaff }), "2026-11-01", "2026-11-07")).toEqual({ from: "2026-11-01", to: "2026-11-07", byStaff });
+    expect(await laneTimeOff(Promise.resolve({ success: false, error: "Unauthorized" }), "2026-11-01", "2026-11-07")).toBeNull();
+    expect(await laneTimeOff(Promise.reject(new Error("connection dropped")), "2026-11-01", "2026-11-07")).toBeNull();
   });
 });

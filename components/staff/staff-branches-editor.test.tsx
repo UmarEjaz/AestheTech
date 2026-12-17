@@ -64,7 +64,30 @@ describe("StaffBranchesEditor", () => {
     fireEvent.click(south.getByRole("switch"));
     fireEvent.click(south.getByRole("button", { name: "Save" }));
     await waitFor(() => expect(mockSave).toHaveBeenCalledWith({ userId: "sara", salonId: "south", editOnly: true, isServiceProvider: false })); // only what changed, and only if they still work there
-    expect(mockToastSuccess).toHaveBeenCalledWith("Sara is Staff at South, and can't be booked there.");
+    expect(mockToastSuccess).toHaveBeenCalledWith("Clients can no longer book Sara at South."); // her role wasn't changed here, so it isn't named (it may have been changed meanwhile)
+  });
+
+  it("a role change says the new role", async () => {
+    render(<StaffBranchesEditor userId="sara" personName="Sara" rows={rows} timezone="UTC" />);
+    const south = within(card("South"));
+    fireEvent.pointerDown(south.getByRole("combobox"), { button: 0, ctrlKey: false, pointerType: "mouse" });
+    fireEvent.click(screen.getByRole("option", { name: "Admin" }));
+    fireEvent.click(south.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(mockSave).toHaveBeenCalledWith({ userId: "sara", salonId: "south", editOnly: true, roleId: "r_admin" }));
+    expect(mockToastSuccess).toHaveBeenCalledWith("Sara is now Admin at South, and can be booked there.");
+  });
+
+  it("can't be changed while a save is on its way, and can again if it's refused", async () => {
+    let finish: (v: unknown) => void = () => {};
+    mockSave.mockReturnValueOnce(new Promise((r) => { finish = r; }));
+    render(<StaffBranchesEditor userId="sara" personName="Sara" rows={rows} timezone="UTC" />);
+    const south = within(card("South"));
+    fireEvent.click(south.getByRole("switch"));
+    fireEvent.click(south.getByRole("button", { name: "Save" }));
+    const controls = (): HTMLElement[] => [south.getByRole("checkbox"), south.getByRole("combobox"), south.getByRole("switch")];
+    await waitFor(() => controls().forEach((c) => expect(c.hasAttribute("disabled")).toBe(true)));
+    finish({ success: false, error: "Refused" });
+    await waitFor(() => controls().forEach((c) => expect(c.hasAttribute("disabled")).toBe(false)));
   });
 
   it("adds them at a branch once a role is picked (none is picked for you), with bookings on by default", async () => {

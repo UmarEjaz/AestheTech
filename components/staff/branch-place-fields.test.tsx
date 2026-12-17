@@ -22,4 +22,10 @@ describe("BranchPlaceFields", () => {
     expect(screen.getByLabelText("Role at Downtown").getAttribute("aria-required")).toBe("true"); // told it must be picked, before a failed save
     expect(screen.getByRole("switch", { name: "Takes bookings at Downtown" })).toBeTruthy();
   });
+
+  it("can't be changed while a save is on its way", () => {
+    render(<BranchPlaceFields {...base} disabled />);
+    expect(screen.getByRole("combobox").hasAttribute("disabled")).toBe(true);
+    expect(screen.getByRole("switch").hasAttribute("disabled")).toBe(true);
+  });
 });

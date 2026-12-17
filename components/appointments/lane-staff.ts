@@ -17,18 +17,28 @@ export function offOn(staff: LaneStaff, dayKey: string): DaysOff | null {
   return staff.daysOff?.find((o) => o.from <= dayKey && dayKey <= o.to) ?? null;
 }
 
-/** Each person with the time off loaded for the days in view added (past days included), as well as what they came with (each once). */
-export function withDaysOff(staff: LaneStaff[], inView: Record<string, DaysOff[]>): LaneStaff[] {
+/** The time off loaded for the days in view; `from`–`to` are the first and last day shown ("yyyy-MM-dd", salon calendar). */
+export interface TimeOffInView { from: string; to: string; byStaff: Record<string, DaysOff[]> }
+
+/**
+ * Each person with their time off on the days in view as just loaded (so time off removed meanwhile stops blocking
+ * those days, past days included), keeping what they came with for other days. When it couldn't be loaded
+ * (`null`): what they came with.
+ */
+export function withDaysOff(staff: LaneStaff[], inView: TimeOffInView | null): LaneStaff[] {
+  if (!inView) return staff;
   return staff.map((s) => {
-    const had = s.daysOff ?? [], extra = (inView[s.id] ?? []).filter((o) => !had.some((h) => h.from === o.from && h.to === o.to));
-    return extra.length > 0 ? { ...s, daysOff: [...had, ...extra] } : s;
+    const other = (s.daysOff ?? []).filter((h) => h.to < inView.from || h.from > inView.to);
+    const had = s.daysOff ?? [], loaded = (inView.byStaff[s.id] ?? []).filter((o) => !other.some((h) => h.from === o.from && h.to === o.to));
+    const next = [...other, ...loaded], same = (a: DaysOff, b: DaysOff): boolean => a.from === b.from && a.to === b.to && a.reason === b.reason && a.addedBy === b.addedBy;
+    return next.length === had.length && next.every((d) => had.some((h) => same(h, d))) ? s : { ...s, daysOff: next }; // unchanged: the same person, so nothing re-renders
   });
 }
 
-/** The time off on the days in view, or none when it couldn't be loaded (the lanes still show, without "Off" notes). */
-export async function laneTimeOff(load: Promise<ActionResult<Record<string, DaysOff[]>>>): Promise<Record<string, DaysOff[]>> {
+/** The time off on the days `from`–`to`, or `null` when it couldn't be loaded (the lanes still show; the calendar says so). */
+export async function laneTimeOff(load: Promise<ActionResult<Record<string, DaysOff[]>>>, from: string, to: string): Promise<TimeOffInView | null> {
   const result = await load.catch(() => null);
-  return result?.success ? result.data : {};
+  return result?.success ? { from, to, byStaff: result.data } : null;
 }
 
 /**

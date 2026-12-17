@@ -7,6 +7,8 @@ import { CalendarDays, CalendarRange } from "lucide-react";
 import { ScheduleWeekView } from "./schedule-week-view";
 import { ScheduleMonthView } from "./schedule-month-view";
 import { SchedulePDFExportButton } from "./schedule-pdf";
+import { ShiftOverlapsBox } from "./shift-overlaps-box";
+import type { ShiftOverlaps } from "./shift-overlap-list";
 
 interface Schedule {
   id: string;
@@ -37,6 +39,8 @@ interface SchedulePageClientProps {
   canManage: boolean;
   salonName: string;
   timezone: string;
+  /** Shifts here that overlap shifts at another branch, worked out as the page loaded (null: couldn't be checked). */
+  overlaps?: ShiftOverlaps | null;
   timeOff?: TimeOffContext; // set when you may add time off
 }
 
@@ -45,6 +49,7 @@ export function SchedulePageClient({
   canManage,
   salonName,
   timezone,
+  overlaps = null,
   timeOff,
 }: SchedulePageClientProps): ReactElement {
   const [view, setView] = useState<string>("week");
@@ -65,6 +70,8 @@ export function SchedulePageClient({
           timezone={timezone}
         />
       </div>
+
+      <ShiftOverlapsBox found={overlaps} />
 
       {/* View Tabs */}
       <Tabs value={view} onValueChange={setView}>

@@ -51,6 +51,7 @@ describe("StaffBookingsBadge", () => {
     render(<StaffBookingsBadge userId="sara" personName="Sara" row={row(true)} timezone="UTC" />);
     pick("Bookings at South", "Doesn't take bookings");
     expect(await screen.findByText("Stop new bookings for Sara at South?")).toBeTruthy();
+    expect(screen.getByRole("alertdialog").className).toContain("max-h-[90vh]"); // never taller than the screen: it scrolls
     expect(await screen.findByText("Maria Garcia · Haircut")).toBeTruthy();
     expect(mockSave).not.toHaveBeenCalled();
     fireEvent.click(screen.getByRole("button", { name: "Stop new bookings" }));

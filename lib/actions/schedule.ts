@@ -17,7 +17,7 @@ import { Prisma, ShiftType } from "@prisma/client";
 import { ActionResult } from "@/lib/types";
 import { logAudit } from "./audit";
 import { isModuleEnabled } from "./modules";
-import { DAY_NAMES, timeToMinutes, checkScheduleConflictTx, assertNoClashElsewhere, lockStaffSchedule, ScheduleRefusal } from "@/lib/schedule-conflicts";
+import { DAY_NAMES, timeToMinutes, checkScheduleConflictTx, assertNoClashElsewhere, lockStaffSchedule, ScheduleRefusal, shiftsOverlappingElsewhere } from "@/lib/schedule-conflicts";
 
 // Include relations for schedule list
 const scheduleListInclude = Prisma.validator<Prisma.ScheduleInclude>()({
@@ -300,6 +300,19 @@ export async function deleteSchedule(id: string): Promise<ActionResult<void>> {
     if (error instanceof ScheduleRefusal) return { success: false, error: error.message }; // a normal refusal, not a fault
     console.error("Error deleting schedule:", error);
     return { success: false, error: "Failed to delete schedule" };
+  }
+}
+
+/** For the Schedules page: the shifts here that overlap shifts at another branch (after a timezone change), worked out fresh each time. */
+export async function getShiftOverlaps(): Promise<ActionResult<{ clashes: string[]; more: number }>> {
+  const authResult = await checkAuth("schedules:view");
+  if (!authResult) return { success: false, error: "Unauthorized" };
+  try {
+    const settings = await prisma.settings.findUnique({ where: { salonId: authResult.salonId }, select: { timezone: true } });
+    return { success: true, data: await shiftsOverlappingElsewhere(prisma, authResult.salonId, settings?.timezone || "UTC") };
+  } catch (error) {
+    console.error("Error checking shifts that overlap another branch:", error);
+    return { success: false, error: "Couldn't check for overlapping shifts" };
   }
 }
 

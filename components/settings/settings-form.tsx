@@ -36,7 +36,7 @@ import { CURRENCIES } from "@/lib/currencies";
 import { getTimezoneOptions } from "@/lib/utils/timezone-options";
 import { settingsSchema, type SettingsFormData } from "./settings-form-schema";
 import { ReceiptSettingsCard } from "./receipt-settings-card";
-import { shiftClashWarning } from "./shift-clash-warning";
+import { useTimezoneConfirm } from "./use-timezone-confirm";
 
 interface SettingsFormProps {
   settings: SettingsData;
@@ -67,13 +67,15 @@ const timeOptions = generateTimeOptions();
 export function SettingsForm({ settings, canManage }: SettingsFormProps): ReactElement {
   const router = useRouter();
   const [isSubmitting, setIsSubmitting] = useState(false);
+  const { confirmTimezone, timezoneDialog, savedToast } = useTimezoneConfirm(); // asks first when a new timezone makes shifts overlap
 
   const {
     register,
     handleSubmit,
     watch,
     setValue,
-    formState: { errors, isDirty },
+    reset,
+    formState: { errors, isDirty, defaultValues },
   } = useForm<SettingsFormData>({
     // eslint-disable-next-line @typescript-eslint/no-explicit-any -- zodResolver's generics don't line up with RHF's Resolver type
     resolver: zodResolver(settingsSchema) as any,
@@ -132,6 +134,7 @@ export function SettingsForm({ settings, canManage }: SettingsFormProps): ReactE
         toast.error("Business hours end time must be after start time");
         return; // (finally, below, ends the "saving" state)
       }
+      if (data.timezone !== (defaultValues?.timezone ?? settings.timezone) && !(await confirmTimezone(data.timezone))) return; // vs what was last saved
 
       const result = await updateSettings({
         ...data,
@@ -141,10 +144,9 @@ export function SettingsForm({ settings, canManage }: SettingsFormProps): ReactE
         taxNumber: data.taxNumber?.trim() || null,
         receiptFooter: data.receiptFooter?.trim() || null,
       });
-
       if (result.success) {
-        toast.success("Settings updated successfully");
-        if (result.data.shiftClashes) toast.warning(shiftClashWarning(result.data.shiftClashes), { duration: 15_000 });
+        savedToast(result.data.shiftClashes);
+        reset(data); // what's saved is the new starting point: Save stays off until something else changes
         router.refresh();
       } else {
         toast.error(result.error);
@@ -780,6 +782,7 @@ export function SettingsForm({ settings, canManage }: SettingsFormProps): ReactE
           You don&apos;t have permission to edit settings. Contact your administrator to make changes.
         </p>
       )}
+      {timezoneDialog}
     </form>
   );
 }

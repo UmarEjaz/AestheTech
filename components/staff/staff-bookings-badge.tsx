@@ -61,7 +61,7 @@ export function StaffBookingsBadge({ userId, personName, row, timezone }: StaffB
       </Select>
       {confirmOff && (
         <AlertDialog open onOpenChange={(open) => !open && !isPending && setConfirmOff(false)}>
-          <AlertDialogContent className="sm:max-w-2xl">
+          <AlertDialogContent className="max-h-[90vh] overflow-y-auto sm:max-w-2xl">
             <AlertDialogHeader>
               <AlertDialogTitle>Stop new bookings for {personName} at {row.name}?</AlertDialogTitle>
             </AlertDialogHeader>

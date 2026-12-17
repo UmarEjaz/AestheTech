@@ -562,7 +562,7 @@ export async function updateSeriesAppointments(
     await updateRecurringSeries(seriesId, data);
 
     // Update future appointments (use new bufferMinutes if provided, otherwise use existing)
-    let updatedCount = 0;
+    let updatedCount = 0, gone = false; // gone: the person picked was found removed partway
     const skippedDueToConflict: string[] = [];
     const works = worksCheckFor(authResult.salonId); // each part's own service time must fit their hours (a stored end may or may not hold a buffer)
     const serviceDuration = series.service.duration + (bufferMinutes ?? series.bufferMinutes);
@@ -622,19 +622,21 @@ export async function updateSeriesAppointments(
         const skip = await saved(authResult.salonId, staffChanging ? [targetStaffId] : [], (tx) => tx.appointment.update({
           where: { id: appointment.id },
           data: appointmentUpdateData,
-        })); if (skip === GONE) { if (staffId) await prisma.recurringAppointmentSeries.update({ where: { id: seriesId }, data: { staffId: series.staffId } }); return { success: false, error: new StaffGone().message }; } // the series keeps its person, as its bookings did
+        })); if (skip === GONE) { gone = true; break; } // the person picked was found removed: stop here (the changes saved stay)
         if (skip) { skippedDueToConflict.push(formatInTz(appointment.startTime, "MMM d, yyyy", tz)); continue; }
         updatedCount++;
       }
     }
 
+    if (gone && staffId) await prisma.recurringAppointmentSeries.updateMany({ where: { id: seriesId, staffId }, data: { staffId: series.staffId } }); // stopped early: back to its person, unless changed meanwhile
     await logAuditAction(seriesId, "APPOINTMENTS_UPDATED", authResult.userId, {
       updatedCount,
       changes: { staffId, timeOfDay, notes },
+      ...(gone && { stoppedEarly: "staff member removed from the branch" }), // the bookings changed before it are logged too
     });
-
     revalidatePath("/dashboard/appointments");
     revalidatePath("/dashboard/clients");
+    if (gone) return { success: false, error: `${new StaffGone().message}${updatedCount ? ` ${updatedCount === 1 ? "1 booking was" : `${updatedCount} bookings were`} already changed.` : ""}${timeOfDay !== undefined || notes !== undefined || bufferMinutes !== undefined ? " The series' other changes were saved." : ""}` };
 
     return { success: true, data: { updatedCount, skippedDueToConflict } };
   } catch (error) {
@@ -915,7 +917,7 @@ export async function extendSeries(
     const dates = calculateRecurringDates(dateConfig);
 
     const skippedDates: string[] = [];
-    let createdCount = 0;
+    let createdCount = 0, gone = false; // gone: the series' person was found removed partway (dates saved before it stay)
     const works = worksCheckFor(authResult.salonId, series.bufferMinutes);
     const serviceDuration = series.service.duration + series.bufferMinutes;
 
@@ -971,7 +973,7 @@ export async function extendSeries(
             }],
           },
         },
-      })); if (skip === GONE) return { success: false, error: new StaffGone().message }; if (skip) { skippedDates.push(formatInTz(date, "MMM d, yyyy", tz)); continue; }
+      })); if (skip === GONE) { gone = true; break; } if (skip) { skippedDates.push(formatInTz(date, "MMM d, yyyy", tz)); continue; }
       createdCount++;
     }
 
@@ -979,13 +981,15 @@ export async function extendSeries(
     await prisma.recurringAppointmentSeries.update({
       where: { id: seriesId },
       data: { occurrencesCreated: series.occurrencesCreated + createdCount },
-    });
+    }); // ...counting the dates saved before stopping, so "end after N" stays right
 
     await logAuditAction(seriesId, "EXTENDED", authResult.userId, {
       additionalMonths,
       appointmentsCreated: createdCount,
       skippedCount: skippedDates.length,
+      ...(gone && { stoppedEarly: "staff member removed from the branch" }), // the dates saved before it are logged too
     });
+    if (gone) { revalidatePath("/dashboard/appointments"); return { success: false, error: `${new StaffGone().message}${createdCount ? ` ${createdCount === 1 ? "1 new date was" : `${createdCount} new dates were`} added before that.` : ""}` }; }
 
     revalidatePath("/dashboard/appointments");
 

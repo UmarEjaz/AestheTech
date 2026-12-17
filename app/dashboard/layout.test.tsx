@@ -7,7 +7,15 @@ import { render, screen, fireEvent } from "@testing-library/react";
 // state (a staff list, a form's chosen role), and without a fresh start they kept showing the old branch's
 // list, or a role that doesn't exist at the new branch (an empty role box).
 
-const { session } = vi.hoisted(() => ({ session: { current: { user: { salonId: "main", salonRoleId: "r1", isSuperAdmin: false, id: "u1" } } } }));
+type FakeSession = { user: { salonId: string | null; salonRoleId: string; isSuperAdmin: boolean; isPlatformAdmin: boolean; id: string } };
+const { session, mockRedirect } = vi.hoisted(() => ({
+  session: { current: { user: { salonId: "main", salonRoleId: "r1", isSuperAdmin: false, isPlatformAdmin: false, id: "u1" } } as FakeSession },
+  mockRedirect: vi.fn((_url: string): never => {
+    throw new Error("NEXT_REDIRECT");
+  }),
+}));
+vi.mock("next/navigation", () => ({ redirect: (url: string) => mockRedirect(url) }));
+vi.mock("@/components/layout/branch-moved-notice", () => ({ BranchMovedNotice: (): null => null }));
 vi.mock("@/lib/auth", () => ({ auth: vi.fn(async () => session.current) }));
 vi.mock("@/lib/permissions", () => ({ getPermissionsForRole: vi.fn(async () => []) }));
 vi.mock("@/lib/actions/modules", () => ({ getDisabledModulesForSalon: vi.fn(async () => []) }));
@@ -25,7 +33,8 @@ function Page({ initial }: { initial: string }): ReactElement {
 
 describe("dashboard layout", () => {
   beforeEach(() => {
-    session.current.user.salonId = "main";
+    vi.clearAllMocks();
+    session.current = { user: { salonId: "main", salonRoleId: "r1", isSuperAdmin: false, isPlatformAdmin: false, id: "u1" } };
   });
 
   it("starts the page fresh when the branch changes, and keeps it on the same branch", async () => {
@@ -40,5 +49,17 @@ describe("dashboard layout", () => {
     session.current.user.salonId = "downtown";
     rerender(await DashboardLayout({ children: <Page initial="Downtown staff" /> }));
     expect(screen.getByRole("button").textContent).toBe("Downtown staff");
+  });
+
+  it("signs out someone who now works at no branch (removed everywhere, or their account switched off)", async () => {
+    session.current.user.salonId = null;
+    await expect(DashboardLayout({ children: null })).rejects.toThrow("NEXT_REDIRECT");
+    expect(mockRedirect).toHaveBeenCalledWith("/api/auth/no-branch");
+  });
+
+  it("lets in a super admin without a branch", async () => {
+    session.current.user = { ...session.current.user, salonId: null, isPlatformAdmin: true, isSuperAdmin: true };
+    await expect(DashboardLayout({ children: null })).resolves.toBeTruthy();
+    expect(mockRedirect).not.toHaveBeenCalled();
   });
 });

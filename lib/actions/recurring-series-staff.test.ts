@@ -9,7 +9,7 @@ const { db, mockVerify, mockWorks, mockHold } = vi.hoisted(() => ({
   db: {
     client: { findFirst: vi.fn() },
     service: { findFirst: vi.fn() },
-    recurringAppointmentSeries: { findFirst: vi.fn(), findUnique: vi.fn(), create: vi.fn(), update: vi.fn(), delete: vi.fn() },
+    recurringAppointmentSeries: { findFirst: vi.fn(), findUnique: vi.fn(), create: vi.fn(), update: vi.fn(), updateMany: vi.fn(), delete: vi.fn() },
     user: { findUnique: vi.fn() },
     recurringSeriesAuditLog: { create: vi.fn() },
     settings: { findFirst: vi.fn() },
@@ -56,6 +56,26 @@ describe("repeat bookings and who can be booked", () => {
     // Even moving occurrences back to the series' own person checks that person still works here
     expect(await updateSeriesAppointments("s1", { staffId: "emma" })).toEqual({ success: false, error: refused.error });
     expect(mockVerify).toHaveBeenLastCalledWith(["emma"], "main");
+  });
+
+  it("when the person is found removed partway through extending, counts the dates already added and says so", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2026-12-01T12:00:00Z"));
+    try {
+      mockVerify.mockResolvedValue({ ok: true });
+      db.recurringAppointmentSeries.findFirst.mockResolvedValue({
+        id: "s1", salonId: "main", clientId: "c1", serviceId: "svc", staffId: "emma", notes: null, lockedPrice: 20, isActive: true, isPaused: false,
+        pattern: "WEEKLY", timeOfDay: "10:00", dayOfWeek: 2, customWeeks: null, specificDays: [], nthWeek: null, endType: "AFTER_COUNT", endAfterCount: 10, endByDate: null,
+        occurrencesCreated: 2, bufferMinutes: 0, appointments: [{ startTime: new Date("2027-01-05T10:00:00Z") }], exceptions: [], service: { duration: 30, price: 20 },
+      });
+      db.appointment.create.mockResolvedValue({});
+      mockHold.mockResolvedValueOnce(undefined).mockRejectedValueOnce(new StaffGone()); // the first new date saves, then Emma is gone
+      expect(await extendSeries({ seriesId: "s1", additionalMonths: 2 })).toEqual({ success: false, error: "Someone on this booking no longer works at this branch. Refresh the page and pick someone else. 1 new date was added before that." });
+      expect(db.recurringAppointmentSeries.update).toHaveBeenCalledWith({ where: { id: "s1" }, data: { occurrencesCreated: 3 } }); // 2 + the 1 added
+      expect(db.recurringSeriesAuditLog.create).toHaveBeenCalledWith(expect.objectContaining({ data: expect.objectContaining({ action: "EXTENDED" }) })); // the date added is logged
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("won't extend a series whose staff member no longer takes bookings here", async () => {
@@ -183,8 +203,21 @@ describe("moving a series' coming bookings to someone else", () => {
     const result = await updateSeriesAppointments("s1", { staffId: "liam" });
     expect(result).toEqual({ success: false, error: "Someone on this booking no longer works at this branch. Refresh the page and pick someone else." });
     expect(mockHold).toHaveBeenCalledWith(expect.anything(), ["liam"], "main");
-    // The series itself goes back to Emma, as its bookings stayed with her
-    expect(db.recurringAppointmentSeries.update).toHaveBeenLastCalledWith({ where: { id: "s1" }, data: { staffId: "emma" } });
+    // The series itself goes back to Emma, as its bookings stayed with her: only if it's still on Liam, our choice
+    expect(db.recurringAppointmentSeries.updateMany).toHaveBeenLastCalledWith({ where: { id: "s1", staffId: "liam" }, data: { staffId: "emma" } });
+  });
+
+  it("when the person picked is found removed partway, says how many bookings had already moved", async () => {
+    mockVerify.mockResolvedValue({ ok: true });
+    const at = (d: string): Date => new Date(`${d}T10:00:00Z`);
+    const appt = (id: string, day: string): object => ({ id, startTime: at(day), endTime: new Date(at(day).getTime() + 1_800_000), pastStaffIds: [], services: [{ staffId: "emma", duration: 30 }] });
+    db.recurringAppointmentSeries.findFirst.mockResolvedValue({ id: "s1", staffId: "emma", isActive: true, bufferMinutes: 0, appointments: [appt("a1", "2027-01-05"), appt("a2", "2027-01-12")], exceptions: [], service: { duration: 30, price: 20 } });
+    mockHold.mockResolvedValueOnce(undefined).mockRejectedValueOnce(new StaffGone());
+    expect(await updateSeriesAppointments("s1", { staffId: "liam" })).toEqual({ success: false, error: "Someone on this booking no longer works at this branch. Refresh the page and pick someone else. 1 booking was already changed." });
+    // ...and that change is logged, and the pages showing it refreshed
+    expect(db.recurringSeriesAuditLog.create).toHaveBeenCalledWith(expect.objectContaining({ data: expect.objectContaining({ action: "APPOINTMENTS_UPDATED" }) }));
+    const { revalidatePath } = await import("next/cache");
+    expect(revalidatePath).toHaveBeenCalledWith("/dashboard/appointments");
   });
 
   it("checks only the service against the new person's hours: a stored end may hold a buffer, or not (a booking moved on its own)", async () => {

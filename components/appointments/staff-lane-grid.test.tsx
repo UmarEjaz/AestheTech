@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import { describe, it, expect, vi, beforeEach, afterEach, type Mock } from "vitest";
 import { render, screen, fireEvent, waitFor } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { StaffLaneGrid } from "./staff-lane-grid";
 import type { AppointmentListItem } from "@/lib/actions/appointment";
 import type { LaneStaff } from "./lane-staff";
@@ -347,20 +348,47 @@ describe("StaffLaneGrid — drag to reschedule", () => {
     expect(onBookSlot).toHaveBeenCalledWith("stf_2", expect.any(String));
   });
 
-  it("opens a lane note's explanation while the keyboard highlight is in that lane, and only then", async () => {
-    const staff = [{ id: "stf_1", firstName: "Emma", lastName: "Wilson", closed: true }, { id: "stf_2", firstName: "Liam", lastName: "Brown" }];
-    render(<StaffLaneGrid {...baseProps} staff={staff} appointments={[makeAppt()]} staffYouManage={["stf_1"]} />);
+  it("reached by Tab, opens each kind of lane note as the arrow keys move into its lane, and says the same out loud", async () => {
+    const user = userEvent.setup();
+    const staff = [
+      { id: "stf_1", firstName: "Emma", lastName: "Wilson", closed: true },
+      { id: "stf_2", firstName: "Liam", lastName: "Brown", daysOff: [{ from: "2026-08-17", to: "2026-08-17", reason: "Holiday", addedBy: "Sarah Johnson" }] },
+      { id: "stf_3", firstName: "Zoe", lastName: "King" },
+    ];
+    render(<StaffLaneGrid {...baseProps} staff={staff} appointments={[]} staffYouManage={["stf_1"]} />);
     const grid = screen.getByLabelText(/^Staff schedule\./);
-    fireEvent.mouseDown(grid); // a click doesn't open it
-    expect(screen.queryByText(/Emma doesn't take bookings\./)).toBeNull();
-    fireEvent.keyDown(grid, { key: "ArrowDown" }); // the keyboard does, with how to turn bookings back on read out too
+    await user.tab(); // real keyboard focus, not a click
+    expect(document.activeElement).toBe(grid);
+    const said = (): string => screen.getByRole("status").textContent ?? "";
+    await user.keyboard("{ArrowDown}"); // the highlight starts in the first lane: Emma's, who doesn't take bookings
+    expect((await screen.findAllByText(/Emma doesn't take bookings\./)).length).toBeGreaterThan(0); // seen...
+    expect(screen.getAllByText(/turn on "Takes bookings"/).length).toBeGreaterThan(0);
+    expect(said()).toContain(`Emma Wilson`); // ...and heard
+    expect(said()).toContain(`, doesn't take bookings. To allow bookings again, open Emma's profile under Staff and turn on "Takes bookings".`);
+    await user.keyboard("{ArrowRight}"); // into Liam's day off
+    expect((await screen.findAllByText(/Liam is off this day \(Holiday\), so they can't be booked/)).length).toBeGreaterThan(0);
+    expect(screen.getAllByText("Time off added by Sarah Johnson.").length).toBeGreaterThan(0);
+    await waitFor(() => expect(screen.queryByText(/Emma doesn't take bookings\./)).toBeNull()); // the other lane's note closed
+    expect(said()).toContain("Liam Brown");
+    expect(said()).toContain(", day off (Holiday)");
+    await user.keyboard("{Escape}"); // Escape closes it
+    await waitFor(() => expect(screen.queryByText(/Liam is off this day/)).toBeNull());
+    await user.keyboard("{ArrowRight}"); // a lane with no note: nothing more is said
+    expect(said()).toContain("Zoe King");
+    expect(said()).not.toContain("day off");
+    expect(said()).not.toContain("doesn't take bookings");
+  });
+
+  it("opens no lane note on a click, only for the keyboard, and closes it on leaving the calendar", async () => {
+    const staff = [{ id: "stf_1", firstName: "Emma", lastName: "Wilson", closed: true }, { id: "stf_2", firstName: "Liam", lastName: "Brown" }];
+    render(<><StaffLaneGrid {...baseProps} staff={staff} appointments={[]} staffYouManage={["stf_1"]} /><button>After the calendar</button></>);
+    const grid = screen.getByLabelText(/^Staff schedule\./);
+    await userEvent.click(grid); // a click doesn't open it
+    expect(screen.queryAllByText(/Emma doesn't take bookings\./)).toHaveLength(0);
+    await userEvent.keyboard("{ArrowDown}");
     expect((await screen.findAllByText(/Emma doesn't take bookings\./)).length).toBeGreaterThan(0);
-    expect(screen.getByRole("status").textContent).toContain(`turn on "Takes bookings"`);
-    fireEvent.keyDown(grid, { key: "ArrowRight" }); // moving to another lane closes it
-    await waitFor(() => expect(screen.queryByText(/Emma doesn't take bookings\./)).toBeNull());
-    fireEvent.keyDown(grid, { key: "ArrowLeft" });
-    expect((await screen.findAllByText(/Emma doesn't take bookings\./)).length).toBeGreaterThan(0);
-    fireEvent.blur(grid); // and so does leaving the calendar
-    await waitFor(() => expect(screen.queryByText(/Emma doesn't take bookings\./)).toBeNull());
+    await userEvent.tab(); // and leaving the calendar closes it
+    expect(document.activeElement).toBe(screen.getByRole("button", { name: "After the calendar" }));
+    await waitFor(() => expect(screen.queryAllByText(/Emma doesn't take bookings\./)).toHaveLength(0));
   });
 });

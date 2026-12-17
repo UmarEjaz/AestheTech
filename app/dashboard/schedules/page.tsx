@@ -2,7 +2,7 @@ import type { ReactElement } from "react";
 import { auth } from "@/lib/auth";
 import { getEffectiveActor } from "@/lib/effective-actor";
 import { redirect } from "next/navigation";
-import { getStaffWithSchedules } from "@/lib/actions/schedule";
+import { getShiftOverlaps, getStaffWithSchedules } from "@/lib/actions/schedule";
 import { hasPermission } from "@/lib/permissions";
 import { redirectAccessDenied } from "@/lib/redirect-access-denied";
 import { requireModule } from "@/lib/require-module";
@@ -35,7 +35,8 @@ export default async function SchedulesPage(): Promise<ReactElement> {
   // Adding time off needs "create schedules", the same as on the staff profile
   const canManage = canCreate || canUpdate;
 
-  const staffResult = await getStaffWithSchedules();
+  // ...and any shifts here that overlap shifts at another branch (none shown if that check fails)
+  const [staffResult, overlapsResult] = await Promise.all([getStaffWithSchedules(), getShiftOverlaps()]);
 
   if (!staffResult.success) {
     return (
@@ -58,6 +59,7 @@ export default async function SchedulesPage(): Promise<ReactElement> {
         canManage={canManage}
         salonName={salonName}
         timezone={timezone}
+        overlaps={overlapsResult.success ? overlapsResult.data : null}
         timeOff={canCreate && salonId ? { timezone } : undefined}
       />
     </>

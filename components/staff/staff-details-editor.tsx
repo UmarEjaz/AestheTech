@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, useTransition, type FormEvent, type KeyboardEvent, type ReactElement } from "react";
+import { useRef, useState, useTransition, type FormEvent, type KeyboardEvent, type ReactElement } from "react";
 import { Calendar, Check, Loader2, Mail, Pencil, Phone, X } from "lucide-react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
@@ -62,8 +62,10 @@ export function EditableStaffName({ person, canEdit }: { person: EditablePerson;
   const [firstName, setFirstName] = useState(person.firstName);
   const [lastName, setLastName] = useState(person.lastName);
   const { save, isPending } = useSaveDetails(person);
+  const opened = useRef(person); // the name as it was when the form opened: the page may refresh meanwhile
 
   function start(): void {
+    opened.current = person;
     setFirstName(person.firstName);
     setLastName(person.lastName);
     setEditing(true);
@@ -76,11 +78,13 @@ export function EditableStaffName({ person, canEdit }: { person: EditablePerson;
       toast.error("First and last name are both needed.");
       return;
     }
-    if (first === person.firstName && last === person.lastName) {
+    const was = opened.current;
+    if (first === was.firstName && last === was.lastName) {
       setEditing(false);
       return;
     }
-    save({ firstName: first, lastName: last }, `Name changed to ${first} ${last}.`, () => setEditing(false));
+    // Only the half that changed from when the form opened, so a change someone else made to the other isn't undone
+    save({ ...(first !== was.firstName && { firstName: first }), ...(last !== was.lastName && { lastName: last }) }, first === was.firstName ? `Last name changed to ${last}.` : last === was.lastName ? `First name changed to ${first}.` : `Name changed to ${first} ${last}.`, () => setEditing(false));
   }
   const cancelOnEscape = (e: KeyboardEvent): void => {
     if (e.key === "Escape" && !isPending) setEditing(false); // not mid-save: it would close the form after reopening
@@ -103,8 +107,8 @@ export function EditableStaffName({ person, canEdit }: { person: EditablePerson;
   }
   return (
     <form onSubmit={submit} onKeyDown={cancelOnEscape} className="flex flex-wrap items-center gap-2">
-      <Input aria-label="First name" value={firstName} onChange={(e) => setFirstName(e.target.value)} className="w-40" maxLength={50} autoFocus />
-      <Input aria-label="Last name" value={lastName} onChange={(e) => setLastName(e.target.value)} className="w-40" maxLength={50} />
+      <Input aria-label="First name" aria-required="true" readOnly={isPending} value={firstName} onChange={(e) => setFirstName(e.target.value)} className="w-40" maxLength={50} autoFocus />
+      <Input aria-label="Last name" aria-required="true" readOnly={isPending} value={lastName} onChange={(e) => setLastName(e.target.value)} className="w-40" maxLength={50} />
       <SaveCancel isPending={isPending} onCancel={() => setEditing(false)} />
     </form>
   );
@@ -117,8 +121,10 @@ export function StaffContactCard({ person, canEdit, joined }: { person: Editable
   const [phone, setPhone] = useState(person.phone ?? "");
   const { save, isPending } = useSaveDetails(person);
   const name = `${person.firstName} ${person.lastName}`;
+  const opened = useRef(person); // as in the name editor
 
   function start(): void {
+    opened.current = person;
     setEmail(person.email);
     setPhone(person.phone ?? "");
     setEditing(true);
@@ -127,11 +133,13 @@ export function StaffContactCard({ person, canEdit, joined }: { person: Editable
     e.preventDefault();
     const nextEmail = email.trim();
     const nextPhone = phone.trim();
-    if (nextEmail === person.email && nextPhone === (person.phone ?? "")) {
+    const was = opened.current;
+    if (nextEmail === was.email && nextPhone === (was.phone ?? "")) {
       setEditing(false);
       return;
     }
-    save({ email: nextEmail, phone: nextPhone || null }, `${name}'s contact details were saved.`, () => setEditing(false));
+    // Only what changed from when the form opened (see the name editor)
+    save({ ...(nextEmail !== was.email && { email: nextEmail }), ...(nextPhone !== (was.phone ?? "") && { phone: nextPhone || null }) }, `${name}'s contact details were saved.`, () => setEditing(false));
   }
 
   return (
@@ -150,11 +158,11 @@ export function StaffContactCard({ person, canEdit, joined }: { person: Editable
           <form onSubmit={submit} onKeyDown={(e) => e.key === "Escape" && !isPending && setEditing(false)} className="space-y-3">
             <div className="space-y-1.5">
               <Label htmlFor="contact-email" className="text-xs text-muted-foreground">Email</Label>
-              <Input id="contact-email" type="email" value={email} onChange={(e) => setEmail(e.target.value)} required autoFocus />
+              <Input id="contact-email" type="email" readOnly={isPending} value={email} onChange={(e) => setEmail(e.target.value)} required autoFocus />
             </div>
             <div className="space-y-1.5">
               <Label htmlFor="contact-phone" className="text-xs text-muted-foreground">Phone</Label>
-              <Input id="contact-phone" value={phone} onChange={(e) => setPhone(e.target.value)} maxLength={20} placeholder="+1 (555) 123-4567" />
+              <Input id="contact-phone" readOnly={isPending} value={phone} onChange={(e) => setPhone(e.target.value)} maxLength={20} placeholder="+1 (555) 123-4567" />
             </div>
             <div className="flex justify-end gap-2">
               <Button type="button" variant="outline" size="sm" onClick={() => setEditing(false)} disabled={isPending}>Cancel</Button>
