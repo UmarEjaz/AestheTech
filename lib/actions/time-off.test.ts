@@ -43,6 +43,7 @@ beforeEach((): void => {
   mockCheckAuth.mockResolvedValue({ userId: "me", role: "admin", roleId: "admin", salonId: "main", isSuperAdmin: false });
   mockModuleOn.mockResolvedValue(true);
   mockRefusal.mockResolvedValue(null);
+  mockPlaces.mockImplementation(async () => "main:staff,north:staff"); // as judged and as read again: unchanged
   mockHasPermission.mockResolvedValue(true);
   db.settings.findFirst.mockResolvedValue({ timezone: "UTC" });
   db.userSalon.findFirst.mockResolvedValue({ id: "us1", user: { firstName: "Emma" } });
@@ -140,15 +141,44 @@ describe("getTimeOff and removeTimeOff", () => {
     expect(await removeTimeOff("t1")).toEqual({ success: false, error: "Schedules is not enabled for this salon." });
   });
 
+  /** Where each person works: first as judged, then as read again under the lock (`changedLater` for those who moved meanwhile). */
+  const placesSeen = (changedLater: Record<string, string>): void => {
+    const reads: Record<string, number> = {};
+    mockPlaces.mockImplementation(async (_db: unknown, userId: unknown) => {
+      const n = (reads[String(userId)] = (reads[String(userId)] ?? 0) + 1);
+      return n > 1 && changedLater[String(userId)] !== undefined ? changedLater[String(userId)] : "main:staff,north:staff";
+    });
+  };
+
   it("adds or removes nothing when where they work changed after it was judged (checked again under their lock)", async () => {
-    mockPlaces.mockResolvedValueOnce("main:staff,north:staff").mockResolvedValueOnce("main:staff,north:staff,south:staff"); // joined South meanwhile
+    placesSeen({ s1: "main:staff,north:staff,south:staff" }); // joined South meanwhile
     expect(await addTimeOff({ staffId: "s1", from: "2099-01-05", to: "2099-01-06" })).toEqual({ success: false, error: "Their branches or roles changed in the meantime. Refresh the page and try again." });
     expect(db.timeOff.create).not.toHaveBeenCalled();
     expect(mockPlacesLock.mock.invocationCallOrder[0]).toBeLessThan(mockLock.mock.invocationCallOrder[0] ?? Infinity);
     db.timeOff.findFirst.mockResolvedValue({ staffId: "s1", startDate: new Date("2099-01-05"), endDate: new Date("2099-01-06") });
-    mockPlaces.mockResolvedValueOnce("main:staff,north:staff").mockResolvedValueOnce("main:staff");
+    placesSeen({ s1: "main:staff" });
     expect(await removeTimeOff("t1")).toEqual({ success: false, error: "Their branches or roles changed in the meantime. Refresh the page and try again." });
     expect(db.timeOff.deleteMany).not.toHaveBeenCalled();
+  });
+
+  it("adds or removes nothing when your own branches or role changed after it was judged (your roles allowed it)", async () => {
+    placesSeen({ me: "main:staff" }); // demoted meanwhile
+    expect(await addTimeOff({ staffId: "s1", from: "2099-01-05", to: "2099-01-06" })).toEqual({ success: false, error: "Your role or branch access changed while this was saving, so nothing was saved. Refresh the page and try again." });
+    expect(db.timeOff.create).not.toHaveBeenCalled();
+    // Both held, in a fixed order (so two people changing each other's time off can't wait on each other forever)
+    expect(mockPlacesLock.mock.calls.map((c) => c[1])).toEqual(["me", "s1"]);
+    db.timeOff.findFirst.mockResolvedValue({ staffId: "s1", startDate: new Date("2099-01-05"), endDate: new Date("2099-01-06") });
+    placesSeen({ me: "main:staff" });
+    expect(await removeTimeOff("t1")).toEqual({ success: false, error: "Your role or branch access changed while this was saving, so nothing was saved. Refresh the page and try again." });
+    expect(db.timeOff.deleteMany).not.toHaveBeenCalled();
+  });
+
+  it("holds only the person for a super admin, who isn't judged by branch roles", async () => {
+    mockCheckAuth.mockResolvedValue({ userId: "root", role: "owner", roleId: "", salonId: "main", isSuperAdmin: true });
+    placesSeen({ root: "anything" });
+    expect((await addTimeOff({ staffId: "s1", from: "2099-01-05", to: "2099-01-06" })).success).toBe(true);
+    expect(mockPlacesLock.mock.calls.map((c) => c[1])).toEqual(["s1"]);
+    expect(mockPlaces.mock.calls.map((c) => c[1])).toEqual(["s1", "s1"]);
   });
 
   it("says who may add and remove", async () => {

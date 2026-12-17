@@ -99,13 +99,16 @@ export async function checkScheduleConflictTx(
 }
 
 /**
- * After branch `salonId`'s timezone changed to `tz`: each working shift of its people that now overlaps one of
- * theirs at another branch, described for the person who changed it (none when nothing clashes). The change is
- * kept (it may be fixing a wrong timezone); this is what to tidy up. Bookings stay safe: they're checked on their own.
+ * Each working shift of branch `salonId`'s people that overlaps one of theirs at another branch, with this branch
+ * on timezone `tz` (its own, or one it is about to change to): none when nothing overlaps; past the first hundred,
+ * only how many more. With `except` (its current timezone), only those that don't overlap already: what a change adds. Saving shifts refuses overlaps, so these come from a timezone change here or there; the
+ * Schedules page lists them, and Settings asks before a change makes more. Bookings stay safe: they're checked on their own.
  */
-export async function shiftsClashingAfterTimezone(db: Prisma.TransactionClient, salonId: string, tz: string, from: Date = new Date()): Promise<string[]> {
+export async function shiftsOverlappingElsewhere(
+  db: Prisma.TransactionClient, salonId: string, tz: string, { from = new Date(), except }: { from?: Date; except?: string } = {},
+): Promise<{ clashes: string[]; more: number }> {
   const here = await db.schedule.findMany({ where: { salonId, isAvailable: true }, include: { staff: { select: { firstName: true, lastName: true } } } });
-  if (here.length === 0) return [];
+  if (here.length === 0) return { clashes: [], more: 0 };
   const elsewhere = await db.schedule.findMany({
     where: { staffId: { in: [...new Set(here.map((s) => s.staffId))] }, salonId: { not: salonId }, isAvailable: true, salon: { ...sameOrganizationAs(salonId), isActive: true } },
     include: { salon: { select: { name: true, settings: { select: { timezone: true } } } } },
@@ -116,15 +119,16 @@ export async function shiftsClashingAfterTimezone(db: Prisma.TransactionClient, 
   for (const a of here) {
     for (const b of theirs.get(a.staffId) ?? []) {
       const theirTz = b.salon.settings?.timezone || "UTC";
-      if (weeklyShiftsOverlap({ ...a, tz }, { ...b, tz: theirTz }, from)) {
+      const there = { ...b, tz: theirTz };
+      if (weeklyShiftsOverlap({ ...a, tz }, there, from) && !(except && weeklyShiftsOverlap({ ...a, tz: except }, there, from))) {
         const clock = theirTz === tz ? "" : ` (${b.salon.name} time)`;
-        clashes.push(`${a.staff.firstName} ${a.staff.lastName}'s ${DAY_NAMES[a.dayOfWeek]} ${a.startTime}–${a.endTime} shift here now overlaps their ${DAY_NAMES[b.dayOfWeek]} ${b.startTime}–${b.endTime} shift at ${b.salon.name}${clock}.`);
+        clashes.push(`${a.staff.firstName} ${a.staff.lastName}'s ${DAY_NAMES[a.dayOfWeek]} ${a.startTime}–${a.endTime} shift here overlaps their ${DAY_NAMES[b.dayOfWeek]} ${b.startTime}–${b.endTime} shift at ${b.salon.name}${clock}.`);
       }
     }
   }
-  // The first few, so a busy branch's warning stays readable, then how many more
-  const MAX = 3, unique = [...new Set(clashes)];
-  return unique.length > MAX ? [...unique.slice(0, MAX), `…and ${unique.length - MAX} more.`] : unique;
+  // Every one, for the lists; capped so a very large organization's reply stays small, with how many more
+  const MAX = 100, unique = [...new Set(clashes)];
+  return { clashes: unique.slice(0, MAX), more: Math.max(0, unique.length - MAX) };
 }
 
 /** A normal refusal of a schedule save (not a fault): its message is safe to show as is. */

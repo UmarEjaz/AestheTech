@@ -196,6 +196,17 @@ describe("reassignBooking", () => {
     expect(db.appointmentService.updateMany).not.toHaveBeenCalled();
   });
 
+  it("moves nothing when their \"Takes bookings\" was switched off just before it saved, unless it's going back to them", async () => {
+    db.userSalon.findFirst.mockResolvedValueOnce({ isServiceProvider: true, user: { firstName: "Zoe", lastName: "Smith" } }).mockResolvedValueOnce({ isServiceProvider: false });
+    expect(await reassignBooking(input)).toEqual({ success: false, error: "Zoe Smith no longer takes bookings here. Refresh the list and pick someone else." });
+    expect(db.appointmentService.updateMany).not.toHaveBeenCalled();
+    expect(db.userSalon.findFirst.mock.calls[1][0].where).toMatchObject({ userId: "zoe", salonId: "main", isActive: true });
+    // Going back to Zoe, who had it before: allowed even so
+    db.appointment.findFirst.mockResolvedValue({ startTime: AT, pastStaffIds: ["zoe"], services: [{ id: "s1", staffId: "sara", duration: 30, active: true }, { id: "s2", staffId: "liam", duration: 30, active: true }] });
+    db.userSalon.findFirst.mockResolvedValue({ isServiceProvider: false, user: { firstName: "Zoe", lastName: "Smith" } });
+    expect(await reassignBooking(input)).toEqual({ success: true, data: { toName: "Zoe Smith" } });
+  });
+
   it("refuses when the new person is already booked then", async () => {
     db.appointment.findMany.mockResolvedValue([{ startTime: new Date("2027-01-05T10:15:00Z"), services: [{ staffId: "zoe", duration: 30 }] }]);
     expect(await reassignBooking(input)).toEqual({ success: false, error: "Zoe Smith is already booked at that time." });

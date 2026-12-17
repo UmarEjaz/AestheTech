@@ -476,12 +476,13 @@ export async function updateUser(data: UserUpdateData): Promise<ActionResult<{ i
     await tx.user.update({
       where: { id }, // membership checked above (User.salonId goes stale for branch members)
       data: {
-        // Only what was sent: a detail left out keeps whatever it is now, even if changed a moment ago
-        ...(updateData.firstName !== undefined && { firstName: updateData.firstName }),
-        ...(updateData.lastName !== undefined && { lastName: updateData.lastName }),
-        ...(updateData.email !== undefined && { email: updateData.email }),
-        ...(updateData.phone !== undefined && { phone: updateData.phone || null }),
-        ...(updateData.isActive !== undefined && { isActive: updateData.isActive }),
+        // Only what was sent AND differs from now: a detail left out, or sent as it already is, isn't written at all.
+        // (The profile's editors send only what the person changed in the form, so others' edits aren't undone.)
+        ...(updateData.firstName !== undefined && updateData.firstName !== existingUser.firstName && { firstName: updateData.firstName }),
+        ...(updateData.lastName !== undefined && updateData.lastName !== existingUser.lastName && { lastName: updateData.lastName }),
+        ...(updateData.email !== undefined && updateData.email !== existingUser.email && { email: updateData.email }),
+        ...(phoneChanges && { phone: updateData.phone || null }),
+        ...(updateData.isActive !== undefined && updateData.isActive !== existingUser.isActive && { isActive: updateData.isActive }),
       },
     });
 
@@ -503,14 +504,13 @@ export async function updateUser(data: UserUpdateData): Promise<ActionResult<{ i
   if (newRoleDefId && newRoleDefId !== existingRoleDefId) changes.roleDefinitionId = { from: existingRoleDefId, to: newRoleDefId };
   if (updateData.firstName !== undefined && updateData.firstName !== existingUser.firstName) changes.firstName = { from: existingUser.firstName, to: updateData.firstName };
   if (updateData.lastName !== undefined && updateData.lastName !== existingUser.lastName) changes.lastName = { from: existingUser.lastName, to: updateData.lastName };
+  if (phoneChanges) changes.phone = { from: existingUser.phone ?? "", to: updateData.phone || "" };
+  if (updateData.isActive !== undefined && updateData.isActive !== existingUser.isActive) changes.isActive = { from: String(existingUser.isActive), to: String(updateData.isActive) };
 
-  await logAudit({
-    action: "USER_UPDATED",
-    entityType: "User",
-    entityId: id,
-    ...auditActor(authResult),
-    details: changes,
-  });
+  // Logged only when something changed
+  if (Object.keys(changes).length > 0 || bookableChanges) {
+    await logAudit({ action: "USER_UPDATED", entityType: "User", entityId: id, ...auditActor(authResult), details: { ...changes, ...(bookableChanges && { isServiceProvider: { from: String(!updateData.isServiceProvider), to: String(updateData.isServiceProvider) } }) } });
+  }
 
   revalidatePath("/dashboard/staff");
   revalidatePath(`/dashboard/staff/${id}`);

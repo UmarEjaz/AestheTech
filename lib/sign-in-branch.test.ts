@@ -13,7 +13,7 @@ const { mockCheckAuth, mockAuth, db } = vi.hoisted(() => ({
   },
 }));
 vi.mock("@/lib/prisma", () => ({ prisma: db }));
-vi.mock("@/lib/auth-helpers", () => ({ checkAuthBasic: () => mockCheckAuth() }));
+vi.mock("@/lib/auth-helpers", () => ({ checkSignedIn: () => mockCheckAuth() })); // switching needs only who is signed in
 vi.mock("@/lib/auth", () => ({ auth: () => mockAuth() }));
 vi.mock("@/lib/redis", () => ({ cacheGet: vi.fn(), cacheSet: vi.fn() }));
 vi.mock("next/cache", () => ({ revalidatePath: vi.fn() }));

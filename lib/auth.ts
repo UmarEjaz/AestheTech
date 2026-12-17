@@ -1,6 +1,5 @@
 import NextAuth from "next-auth";
 import Credentials from "next-auth/providers/credentials";
-import { PrismaClient } from "@prisma/client";
 import bcrypt from "bcryptjs";
 import { z } from "zod";
 import {
@@ -9,8 +8,10 @@ import {
   findOrCreateSuperAdminUser,
 } from "@/lib/super-admin";
 import { pickSignInBranch } from "@/lib/sign-in-branch";
+import { withLivePlace } from "@/lib/live-session";
+import { prisma } from "@/lib/prisma";
 
-const prisma = new PrismaClient();
+// The app's one shared database client (each separate client opens its own pool of connections)
 
 // Validate the auth-related environment at startup so a mistyped AUTH_TRUST_HOST fails fast with a
 // clear error instead of silently reading as "off" — which, in production, breaks login with an
@@ -71,6 +72,8 @@ declare module "next-auth" {
       salonRole: string | null;
       salonRoleId: string | null;
       impersonation: ImpersonationClaim;
+      /** Set when they've just been moved off a branch they were removed from (names, for a one-time notice). */
+      moved?: { from: string; to: string; closed: boolean } | null;
     };
   }
 }
@@ -271,6 +274,8 @@ export const { handlers, signIn, signOut, auth } = NextAuth({
         session.user.salonRole = t.salonRole;
         session.user.salonRoleId = t.salonRoleId;
         session.user.impersonation = t.impersonation ?? null;
+        // Their branch and role as they are now, not as at sign-in
+        await withLivePlace(prisma, session.user, t);
       }
       return session;
     },

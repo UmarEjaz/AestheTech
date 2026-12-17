@@ -1,7 +1,7 @@
 "use server";
 
 import { prisma } from "@/lib/prisma";
-import { checkAuthBasic } from "@/lib/auth-helpers";
+import { checkSignedIn } from "@/lib/auth-helpers";
 import { ActionResult } from "@/lib/types";
 export type UserSalonItem = {
   salonId: string;
@@ -11,7 +11,7 @@ export type UserSalonItem = {
 };
 
 export async function getUserSalons(): Promise<ActionResult<UserSalonItem[]>> {
-  const authResult = await checkAuthBasic();
+  const authResult = await checkSignedIn(); // not checkAuthBasic: someone removed from the branch they're using must still be able to leave it
   if (!authResult) {
     return { success: false, error: "Unauthorized" };
   }
@@ -51,7 +51,7 @@ export async function getUserSalons(): Promise<ActionResult<UserSalonItem[]>> {
 export async function switchSalon(
   targetSalonId: string
 ): Promise<ActionResult<{ salonId: string; role: string }>> {
-  const authResult = await checkAuthBasic();
+  const authResult = await checkSignedIn(); // not checkAuthBasic: someone removed from the branch they're using must still be able to leave it
   if (!authResult) {
     return { success: false, error: "Unauthorized" };
   }

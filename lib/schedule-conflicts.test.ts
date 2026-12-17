@@ -3,7 +3,7 @@ import { describe, it, expect, vi } from "vitest";
 vi.mock("server-only", () => ({}));
 
 import type { Prisma } from "@prisma/client";
-import { shiftsClashingAfterTimezone, weeklyShiftsOverlap } from "./schedule-conflicts";
+import { shiftsOverlappingElsewhere, weeklyShiftsOverlap } from "./schedule-conflicts";
 
 // A fixed start, so the year of weeks looked at never depends on today's date. Mon 4 Jan 2027.
 const FROM = new Date("2027-01-04T00:00:00Z");
@@ -36,7 +36,7 @@ describe("weeklyShiftsOverlap", () => {
   });
 });
 
-describe("shiftsClashingAfterTimezone", () => {
+describe("shiftsOverlappingElsewhere", () => {
   // Emma works Monday 09:00-10:00 at Karachi (this branch) and at London. Moving Karachi to London's time makes them the same hour.
   const here = [{ staffId: "emma", dayOfWeek: 1, startTime: "09:00", endTime: "10:00", staff: { firstName: "Emma", lastName: "Wilson" } }];
   const london = [{ staffId: "emma", dayOfWeek: 1, startTime: "09:00", endTime: "10:00", salon: { name: "London", settings: { timezone: "Europe/London" } } }];
@@ -45,9 +45,16 @@ describe("shiftsClashingAfterTimezone", () => {
     return { db: { schedule: { findMany } } as unknown as Prisma.TransactionClient, findMany };
   };
 
-  it("names each working shift here that now overlaps one of theirs at another branch", async () => {
+  it("with the current timezone given, leaves out what overlaps already: only what the change would add", async () => {
+    // Already on Dubai time, Emma's 09:00-10:00 here is 05:00-06:00 UTC: no overlap with London yet, so moving to London adds one
+    expect((await shiftsOverlappingElsewhere(dbWith(here, london).db, "karachi", "Europe/London", { from: FROM, except: "Asia/Dubai" })).clashes).toHaveLength(1);
+    // Already on London time (overlapping), a change to Europe/Dublin (the same clock in winter) adds nothing new
+    expect(await shiftsOverlappingElsewhere(dbWith(here, london).db, "karachi", "Europe/Dublin", { from: FROM, except: "Europe/London" })).toEqual({ clashes: [], more: 0 });
+  });
+
+  it("names each working shift here that overlaps one of theirs at another branch", async () => {
     const { db, findMany } = dbWith(here, london);
-    expect(await shiftsClashingAfterTimezone(db, "karachi", "Europe/London", FROM)).toEqual(["Emma Wilson's Monday 09:00–10:00 shift here now overlaps their Monday 09:00–10:00 shift at London."]);
+    expect(await shiftsOverlappingElsewhere(db, "karachi", "Europe/London", { from: FROM })).toEqual({ clashes: ["Emma Wilson's Monday 09:00–10:00 shift here overlaps their Monday 09:00–10:00 shift at London."], more: 0 });
     expect(findMany.mock.calls[0][0].where).toEqual({ salonId: "karachi", isAvailable: true }); // shifts marked "Off" don't count
     // ...and only their shifts at open branches of this organization
     expect(findMany.mock.calls[1][0].where).toMatchObject({ staffId: { in: ["emma"] }, salonId: { not: "karachi" }, isAvailable: true, salon: { isActive: true, OR: expect.arrayContaining([{ id: "karachi" }]) } });
@@ -56,21 +63,25 @@ describe("shiftsClashingAfterTimezone", () => {
   it("in another timezone, says the other shift's times are in its branch's clock", async () => {
     // Karachi moved to Dubai time: Monday 09:00-10:00 is 05:00-06:00 UTC, as London's 05:00-06:00 is in winter
     const early = [{ ...london[0], startTime: "05:00", endTime: "06:00" }];
-    expect(await shiftsClashingAfterTimezone(dbWith(here, early).db, "karachi", "Asia/Dubai", FROM)).toEqual(["Emma Wilson's Monday 09:00–10:00 shift here now overlaps their Monday 05:00–06:00 shift at London (London time)."]);
+    expect(await shiftsOverlappingElsewhere(dbWith(here, early).db, "karachi", "Asia/Dubai", { from: FROM })).toEqual({ clashes: ["Emma Wilson's Monday 09:00–10:00 shift here overlaps their Monday 05:00–06:00 shift at London (London time)."], more: 0 });
   });
 
-  it("lists the first three, then says how many more, so a busy branch's warning stays readable", async () => {
-    const people = ["Ann", "Ben", "Cat", "Dan", "Eve"].map((n) => ({ ...here[0], staffId: n, staff: { firstName: n, lastName: "Lee" } }));
+  it("lists every clash up to a hundred, then says how many more, so the reply stays small", async () => {
+    const people = Array.from({ length: 102 }, (_, i) => ({ ...here[0], staffId: `p${i}`, staff: { firstName: `P${i}`, lastName: "Lee" } }));
     const theirs = people.map((p) => ({ ...london[0], staffId: p.staffId }));
-    const clashes = await shiftsClashingAfterTimezone(dbWith(people, theirs).db, "karachi", "Europe/London", FROM);
-    expect(clashes).toHaveLength(4);
-    expect(clashes[3]).toBe("…and 2 more.");
+    const { clashes, more } = await shiftsOverlappingElsewhere(dbWith(people, theirs).db, "karachi", "Europe/London", { from: FROM });
+    expect(clashes).toHaveLength(100);
+    expect(clashes[99]).toContain("P99 Lee");
+    expect(more).toBe(2);
+    const five = await shiftsOverlappingElsewhere(dbWith(people.slice(0, 5), theirs.slice(0, 5)).db, "karachi", "Europe/London", { from: FROM });
+    expect(five.clashes).toHaveLength(5);
+    expect(five.more).toBe(0); // none left over when all fit
   });
 
   it("says nothing when they still happen at different times, or when no one has shifts here", async () => {
-    expect(await shiftsClashingAfterTimezone(dbWith(here, london).db, "karachi", "Asia/Karachi", FROM)).toEqual([]);
+    expect(await shiftsOverlappingElsewhere(dbWith(here, london).db, "karachi", "Asia/Karachi", { from: FROM })).toEqual({ clashes: [], more: 0 });
     const { db, findMany } = dbWith([], london);
-    expect(await shiftsClashingAfterTimezone(db, "karachi", "Europe/London", FROM)).toEqual([]);
+    expect(await shiftsOverlappingElsewhere(db, "karachi", "Europe/London", { from: FROM })).toEqual({ clashes: [], more: 0 });
     expect(findMany).toHaveBeenCalledTimes(1);
   });
 });

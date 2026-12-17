@@ -3,23 +3,28 @@ import { describe, it, expect, vi, beforeEach } from "vitest";
 
 const { db, mockClashes } = vi.hoisted(() => ({
   db: { settings: { findUnique: vi.fn(), update: vi.fn() }, loyaltyPoints: { updateMany: vi.fn() } },
-  mockClashes: vi.fn(async (..._a: unknown[]): Promise<string[]> => []),
+  mockClashes: vi.fn(async (..._a: unknown[]): Promise<{ clashes: string[]; more: number }> => ({ clashes: [], more: 0 })),
 }));
 vi.mock("@/lib/prisma", () => ({ prisma: db }));
-vi.mock("@/lib/auth-helpers", () => ({ checkAuth: vi.fn(async () => ({ userId: "u1", role: "OWNER", salonId: "karachi" })), checkAuthBasic: vi.fn() }));
+vi.mock("@/lib/auth-helpers", () => ({ checkAuth: vi.fn(async () => ({ userId: "u1", role: "OWNER", roleId: "r_owner", isSuperAdmin: false, salonId: "karachi" })), checkAuthBasic: vi.fn() }));
 vi.mock("./audit", () => ({ logAudit: vi.fn() }));
 vi.mock("@/lib/redis", () => ({ invalidateDashboardCache: vi.fn() }));
+vi.mock("@/lib/permissions", () => ({ hasPermission: vi.fn(async () => true) }));
+vi.mock("./modules", () => ({ isModuleEnabled: vi.fn(async () => true) }));
 vi.mock("next/cache", () => ({ revalidatePath: vi.fn() }));
-vi.mock("@/lib/schedule-conflicts", () => ({ shiftsClashingAfterTimezone: (...a: unknown[]): Promise<string[]> => mockClashes(...a) }));
+vi.mock("@/lib/schedule-conflicts", () => ({ shiftsOverlappingElsewhere: (...a: unknown[]): Promise<{ clashes: string[]; more: number }> => mockClashes(...a) }));
 
-import { updateSettings } from "./settings";
+import { updateSettings, previewTimezoneOverlaps } from "./settings";
+import { checkAuth } from "@/lib/auth-helpers";
+import { hasPermission } from "@/lib/permissions";
+import { isModuleEnabled } from "./modules";
 
 const saved = {
   id: "set1", salonId: "karachi", timezone: "Asia/Karachi", defaultBookingMode: "APPOINTMENT", receiptSize: "A4", taxRate: 0,
   memberMultiplier: 1, goldMultiplier: 1.5, platinumMultiplier: 2, goldThreshold: 500, platinumThreshold: 1000,
   pointsPerDollar: 1, birthdayBonusPoints: 50, pointsExpiryMonths: 12,
 };
-const CLASH = "Emma Wilson's Monday 09:00–10:00 shift here now overlaps their shift at London.";
+const CLASH = "Emma Wilson's Monday 09:00–10:00 shift here overlaps their shift at London.";
 
 beforeEach((): void => {
   vi.clearAllMocks();
@@ -29,9 +34,9 @@ beforeEach((): void => {
 
 describe("changing a branch's timezone", () => {
   it("is saved even when it makes someone's shifts overlap theirs at another branch, and names each one", async () => {
-    mockClashes.mockResolvedValueOnce([CLASH]);
+    mockClashes.mockResolvedValueOnce({ clashes: [CLASH], more: 0 });
     const result = await updateSettings({ timezone: "Europe/London" });
-    expect(result.success && result.data.shiftClashes).toEqual([CLASH]);
+    expect(result.success && result.data.shiftClashes).toEqual({ clashes: [CLASH], more: 0 });
     expect(db.settings.update).toHaveBeenCalled();
     expect(mockClashes).toHaveBeenCalledWith(db, "karachi", "Europe/London");
   });
@@ -44,5 +49,43 @@ describe("changing a branch's timezone", () => {
     mockClashes.mockRejectedValueOnce(new Error("db down"));
     const moved = await updateSettings({ timezone: "Europe/London" });
     expect(moved.success && moved.data.shiftClashes).toBeUndefined();
+  });
+});
+
+describe("checking a timezone before it's saved", () => {
+  it("lists the shifts it would newly make overlap (not those overlapping already), without saving anything", async () => {
+    mockClashes.mockResolvedValueOnce({ clashes: [CLASH], more: 2 });
+    expect(await previewTimezoneOverlaps("Europe/London")).toEqual({ success: true, data: { clashes: [CLASH], more: 2, canSeeSchedules: true } });
+    expect(mockClashes).toHaveBeenCalledWith(db, "karachi", "Europe/London", { except: "Asia/Karachi" });
+    expect(db.settings.update).not.toHaveBeenCalled();
+  });
+
+  it("says whether they can open the Schedules page to fix them: allowed to see schedules, with the module on", async () => {
+    vi.mocked(hasPermission).mockResolvedValueOnce(false);
+    expect(await previewTimezoneOverlaps("Europe/London")).toMatchObject({ success: true, data: { canSeeSchedules: false } });
+    expect(hasPermission).toHaveBeenCalledWith("r_owner", "schedules:view", false, "karachi", "u1");
+    vi.mocked(isModuleEnabled).mockResolvedValueOnce(false);
+    expect(await previewTimezoneOverlaps("Europe/London")).toMatchObject({ success: true, data: { canSeeSchedules: false } });
+    expect(isModuleEnabled).toHaveBeenCalledWith("karachi", "schedules");
+    vi.mocked(checkAuth).mockResolvedValueOnce({ userId: "sa", role: "OWNER", roleId: "r_owner", isSuperAdmin: true, salonId: "karachi" });
+    vi.mocked(isModuleEnabled).mockResolvedValueOnce(false);
+    expect(await previewTimezoneOverlaps("Europe/London")).toMatchObject({ data: { canSeeSchedules: true } }); // a super admin opens it anyway
+  });
+
+  it("finds nothing when it isn't a change, and refuses a timezone that doesn't exist", async () => {
+    expect(await previewTimezoneOverlaps("Asia/Karachi")).toEqual({ success: true, data: { clashes: [], more: 0, canSeeSchedules: true } });
+    expect(mockClashes).not.toHaveBeenCalled();
+    expect(await previewTimezoneOverlaps("Mars/Olympus")).toEqual({ success: false, error: "Invalid timezone" });
+  });
+
+  it("is only for someone who can manage settings, and says so when the check fails", async () => {
+    vi.mocked(checkAuth).mockResolvedValueOnce(null);
+    expect(await previewTimezoneOverlaps("Europe/London")).toEqual({ success: false, error: "Unauthorized" });
+    expect(checkAuth).toHaveBeenCalledWith("settings:manage");
+    db.settings.findUnique.mockResolvedValueOnce(null);
+    expect(await previewTimezoneOverlaps("Europe/London")).toEqual({ success: false, error: "Settings not found" });
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    mockClashes.mockRejectedValueOnce(new Error("db down"));
+    expect(await previewTimezoneOverlaps("Europe/London")).toEqual({ success: false, error: "Couldn't check the shifts for that timezone. Please try again." });
   });
 });
