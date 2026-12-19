@@ -21,6 +21,10 @@ describe("lanesFor", () => {
     expect(lanesFor([liam], [appt({ id: "zoe", firstName: "Zoe", daysOff: off })], [])[1]).toEqual({ id: "zoe", firstName: "Zoe", lastName: "", closed: true, daysOff: off });
   });
 
+  it("when the staff list couldn't be loaded, shows everyone with bookings without calling them closed", () => {
+    expect(lanesFor([], [appt({ id: "zoe", firstName: "Zoe" })], [], false)).toEqual([{ id: "zoe", firstName: "Zoe", lastName: "", closed: false, daysOff: undefined }]);
+  });
+
   it("shows only the chosen staff when the view is filtered", () => {
     const emma = { id: "emma", firstName: "Emma", lastName: "Wilson" };
     expect(lanesFor([liam, emma], [appt({ id: "zoe", firstName: "Zoe" })], ["emma"])).toEqual([emma]);
@@ -73,7 +77,7 @@ describe("laneTimeOff", () => {
   it("gives the time off loaded for those days, or null when it couldn't be loaded, so the calendar can say so", async () => {
     const byStaff = { emma: [{ from: "2026-11-01", to: "2026-11-01", reason: null, addedBy: null }] };
     expect(await laneTimeOff(Promise.resolve({ success: true, data: byStaff }), "2026-11-01", "2026-11-07")).toEqual({ from: "2026-11-01", to: "2026-11-07", byStaff });
-    expect(await laneTimeOff(Promise.resolve({ success: false, error: "Unauthorized" }), "2026-11-01", "2026-11-07")).toBeNull();
+    expect(await laneTimeOff(Promise.resolve({ success: false, error: "You don't have permission to do this." }), "2026-11-01", "2026-11-07")).toBeNull();
     expect(await laneTimeOff(Promise.reject(new Error("connection dropped")), "2026-11-01", "2026-11-07")).toBeNull();
   });
 });

@@ -57,7 +57,7 @@ export default async function StaffDetailPage({
   }
 
   const can = (permission: string): Promise<boolean> => hasPermission(userRoleId, permission, isSuperAdmin, salonId, permUserId);
-  const [hasEditPermission, canManagePermissions, canUpdateAppt, canCancelAppt, canDeleteAppt, schedulePerms, schedulesOn] = await Promise.all([
+  const [hasEditPermission, canManagePermissions, canUpdateAppt, canCancelAppt, canDeleteAppt, schedulePerms, schedulesOn, canViewAppt] = await Promise.all([
     can("staff:update"),
     can("permissions:manage"),
     can("appointments:update"),
@@ -65,6 +65,7 @@ export default async function StaffDetailPage({
     can("appointments:delete"),
     Promise.all(["schedules:create", "schedules:update", "schedules:delete"].map(can)),
     salonId ? isModuleEnabled(salonId, "schedules") : Promise.resolve(false),
+    can("appointments:view"), // the recent appointments list (clients and times) is only for someone who may see appointments
   ]);
 
   const [result, settingsResult, branchesResult, neighbours, timeOff, timeOffCan] = await Promise.all([
@@ -166,7 +167,7 @@ export default async function StaffDetailPage({
         )}
 
         {/* Recent Appointments */}
-        <Card>
+        {canViewAppt && <Card>
           <CardHeader>
             <CardTitle>Recent Appointments</CardTitle>
             <CardDescription>Last 10 appointments handled by this staff member</CardDescription>
@@ -174,7 +175,7 @@ export default async function StaffDetailPage({
           <CardContent className="p-0">
             <StaffRecentAppointments appointments={user.appointments} timezone={tz} currencyCode={currencyCode} permissions={{ canUpdate: canUpdateAppt, canCancel: canCancelAppt, canDelete: canDeleteAppt }} />
           </CardContent>
-        </Card>
+        </Card>}
         {/* Only for an organization with more than one branch: with one, role and bookings are set above */}
         {branchRows && branchRows.length > 1 && <StaffBranchesEditor userId={user.id} personName={user.firstName} rows={branchRows} timezone={tz} />}
         {/* Permission Overrides (Owner/settings:manage only) */}

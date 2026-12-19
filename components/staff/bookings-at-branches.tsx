@@ -104,7 +104,7 @@ export function BookingsAtBranches({ userId, personName, timezone, within, noneT
             {status && (
               <p className="text-sm">
                 <span className="font-medium">{row.name}{row.isCurrent && all.length > 1 && " (this branch)"}</span>
-                <span className="text-muted-foreground">: {bookingsWord(status.left)}.{!status.canReassign && elsewhereHint(status.left, row)}</span>
+                <span className="text-muted-foreground">: {bookingsWord(status.left)}.{!status.canReassign && elsewhereHint(status.left, row, status.hidden)}</span>
               </p>
             )}
             <UpcomingBookingsList userId={userId} salonId={row.salonId} timezone={timezone} within={within} onStatus={onStatusFor(row.salonId)} />

@@ -60,14 +60,21 @@ describe("asking before a timezone change makes shifts overlap", () => {
     await screen.findByText("Answer: false");
   });
 
-  it("doesn't save, and says why, when the check fails or is refused", async () => {
-    mockPreview.mockResolvedValueOnce({ success: false, error: "Invalid timezone" }).mockRejectedValueOnce(new Error("offline"));
+  it("when the check fails, says so and still offers to save (the save checks everything again)", async () => {
+    mockPreview.mockRejectedValueOnce(new Error("offline")).mockResolvedValueOnce({ success: false, error: "Couldn't check the shifts for that timezone. Please try again." });
     render(<Harness />);
     fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    expect(await screen.findByText("Couldn't check for overlapping shifts")).toBeTruthy();
+    expect(screen.getByText(/Something went wrong, so we can.t tell/)).toBeTruthy();
+    expect(screen.getByText(/You can save anyway, then check the Schedules page or ask someone who manages schedules\./)).toBeTruthy(); // not known whether they can open it
+    fireEvent.click(screen.getByRole("button", { name: "Save anyway" }));
+    await screen.findByText("Answer: true");
+    await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull());
+    fireEvent.click(screen.getByRole("button", { name: "Save" })); // a refused check is offered the same way
+    expect(await screen.findByText("Couldn't check for overlapping shifts")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
     await screen.findByText("Answer: false");
-    expect(mockToastError).toHaveBeenCalledWith("Invalid timezone");
-    fireEvent.click(screen.getByRole("button", { name: "Save" }));
-    await waitFor(() => expect(mockToastError).toHaveBeenCalledWith("Couldn't check the shifts for that timezone. Please try again."));
+    expect(mockToastError).not.toHaveBeenCalled();
   });
 });
 
@@ -93,7 +100,7 @@ describe("savedSettingsToast", () => {
   it("says who to ask, with no link, for someone who can't open the Schedules page", () => {
     savedSettingsToast({ clashes: [clash], more: 0 }, false);
     expect(mockToastSuccess).toHaveBeenCalledWith("Settings updated successfully", {
-      duration: 15_000, description: "1 shift overlap with another branch to fix. Ask someone who manages schedules.",
+      duration: 8_000, description: "1 shift overlap with another branch to fix. Ask someone who manages schedules.",
     });
   });
 });

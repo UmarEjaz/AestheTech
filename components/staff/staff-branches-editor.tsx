@@ -32,8 +32,7 @@ export function StaffBranchesEditor({ userId, personName, rows, timezone }: Staf
       </CardHeader>
       <CardContent className="space-y-3">
         {rows.map((row) => (
-          // Keyed on the saved values, so a row starts fresh once a save comes back
-          <BranchRow key={`${row.salonId}:${row.membership?.roleId}:${row.membership?.isServiceProvider}`} userId={userId} personName={personName} row={row} timezone={timezone} />
+          <BranchRow key={row.salonId} userId={userId} personName={personName} row={row} timezone={timezone} />
         ))}
       </CardContent>
     </Card>
@@ -59,6 +58,23 @@ function BranchRow({ userId, personName, row, timezone }: { userId: string; pers
   const [triedSave, setTriedSave] = useState(false);
   const [isPending, startTransition] = useTransition();
   const router = useRouter();
+
+  // When the saved values change (this row's save, or a change made elsewhere), each field not being edited takes
+  // the new value, and one being edited keeps the draft. A field this row just saved takes what was saved, even if
+  // someone changed it again meanwhile (it's no longer a draft).
+  const saved = `${m === null}:${m?.roleId}:${m?.isServiceProvider}`;
+  const [seen, setSeen] = useState({ saved, m });
+  // What this row's last save sent: a field still showing what was sent isn't a draft any more
+  const [sent, setSent] = useState<{ place?: true; roleId?: string; bookable?: boolean } | null>(null);
+  if (seen.saved !== saved) {
+    const was = seen.m;
+    if ((sent?.place && worksHere) || worksHere === (was !== null)) setWorksHere(m !== null);
+    if ((sent?.roleId !== undefined && roleId === sent.roleId) || roleId === (was?.roleId ?? "")) setRoleId(m?.roleId ?? "");
+    if ((sent?.bookable !== undefined && bookable === sent.bookable) || bookable === (was?.isServiceProvider ?? true)) setBookable(m?.isServiceProvider ?? true);
+    setSent(null);
+    setTriedSave(false);
+    setSeen({ saved, m });
+  }
 
   // Their current role stays listed even when it isn't one you could give (e.g. a branch owner)
   const roles = m && !row.roles.some((r) => r.id === m.roleId) ? [{ id: m.roleId, name: m.roleName, slug: "" }, ...row.roles] : row.roles;
@@ -101,6 +117,7 @@ function BranchRow({ userId, personName, row, timezone }: { userId: string; pers
         toast.error(result.error);
         return;
       }
+      setSent({ ...(m === null && { place: true as const }), ...(change.roleId !== undefined && { roleId: change.roleId }), ...(change.isServiceProvider !== undefined && { bookable: change.isServiceProvider }) });
       const canBook = result.data.isServiceProvider; // as saved: someone may have changed it meanwhile
       if (m === null) toast.success(`${personName} now works at ${row.name} as ${roleName}${canBook ? " and can be booked there" : ""}.`);
       else if (change.roleId) toast.success(`${personName} is now ${roleName} at ${row.name}, ${canBook ? "and can be booked there" : "and can't be booked there"}.`);

@@ -4,7 +4,7 @@ import { useId, useState, type ReactElement, type ReactNode } from "react";
 import { cn } from "@/lib/utils";
 import { Button } from "@/components/ui/button";
 
-/** Shifts here that overlap shifts at another branch: the first hundred described, and how many more there are. */
+/** Shifts here that overlap shifts at another branch: those described (all of them, or the first hundred in a warning), and how many more. */
 export interface ShiftOverlaps { clashes: readonly string[]; more: number }
 
 /** How many show before "Show all": enough to see the problem, short enough to keep the page scannable. */
@@ -15,7 +15,7 @@ export const overlapCount = (found: ShiftOverlaps): number => found.clashes.leng
 
 interface ShiftOverlapListProps {
   found: ShiftOverlaps;
-  /** Said after the list, opened in full, when there are more than the hundred described. */
+  /** Said after the list, opened in full, when there are more than those described. */
   moreNote: (more: number) => ReactNode;
 }
 
@@ -34,7 +34,7 @@ export function ShiftOverlapList({ found, moreNote }: ShiftOverlapListProps): Re
         tabIndex={showAll ? 0 : undefined} // scrollable by keyboard once opened
         className={cn("list-disc space-y-1 pl-4", showAll && "max-h-64 overflow-y-auto pr-2")}
       >
-        {(showAll ? clashes : clashes.slice(0, OVERLAPS_SHOWN)).map((c) => <li key={c}>{c}</li>)}
+        {(showAll ? clashes : clashes.slice(0, OVERLAPS_SHOWN)).map((c, i) => <li key={`${i}:${c}`}>{c}</li>)}
       </ul>
       {showAll && more > 0 && <p>{moreNote(more)}</p>}
       {clashes.length > OVERLAPS_SHOWN && (

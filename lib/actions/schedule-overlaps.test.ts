@@ -36,18 +36,18 @@ describe("getShiftOverlaps", () => {
   it("checks this branch's shifts in its own timezone, for someone who can see schedules", async () => {
     expect(await getShiftOverlaps()).toEqual({ success: true, data: found });
     expect(mockCheckAuth).toHaveBeenCalledWith("schedules:view");
-    expect(mockOverlaps).toHaveBeenCalledWith(db, "karachi", "Asia/Karachi");
+    expect(mockOverlaps).toHaveBeenCalledWith(db, "karachi", "Asia/Karachi", { max: Infinity }); // every one, not only the first hundred
   });
 
   it("uses UTC for a branch with no timezone saved", async () => {
     db.settings.findUnique.mockResolvedValue(null);
     await getShiftOverlaps();
-    expect(mockOverlaps).toHaveBeenCalledWith(db, "karachi", "UTC");
+    expect(mockOverlaps).toHaveBeenCalledWith(db, "karachi", "UTC", { max: Infinity });
   });
 
   it("refuses someone who can't see schedules, and says so when the check fails", async () => {
     mockCheckAuth.mockResolvedValueOnce(null);
-    expect(await getShiftOverlaps()).toEqual({ success: false, error: "Unauthorized" });
+    expect(await getShiftOverlaps()).toEqual({ success: false, error: "You don't have permission to do this." });
     vi.spyOn(console, "error").mockImplementation(() => {});
     mockOverlaps.mockRejectedValueOnce(new Error("db down"));
     expect(await getShiftOverlaps()).toEqual({ success: false, error: "Couldn't check for overlapping shifts" });

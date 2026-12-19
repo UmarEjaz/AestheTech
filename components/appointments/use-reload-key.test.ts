@@ -28,12 +28,15 @@ describe("useReloadKey", () => {
     vi.setSystemTime(Date.now() + AWAY_MS);
     act(() => setVisibility("visible"));
     expect(result.current[0]).toBe(1);
+    expect(result.current[2]()).toBe(true); // that one reloads quietly
+    expect(result.current[2]()).toBe(false); // ...once
   });
 
   it("can still be bumped by hand (Try again, after a drag), and stops listening once gone", () => {
     const { result, unmount } = renderHook(() => useReloadKey());
     act(() => result.current[1]((k) => k + 1));
     expect(result.current[0]).toBe(1);
+    expect(result.current[2]()).toBe(false); // asked for, so it shows loading
     const removed = vi.spyOn(document, "removeEventListener");
     unmount();
     expect(removed).toHaveBeenCalledWith("visibilitychange", expect.any(Function));

@@ -51,12 +51,16 @@ export const phoneTaken = (p: { firstName: string; lastName: string }): string =
  * (nobody is above them) and a super admin. Your own name, email and phone are edited on your profile instead,
  * and your own account can never be switched off.
  */
-export async function everyBranchRefusal(actor: { userId: string; salonId: string; isSuperAdmin: boolean }, target: { id: string; firstName: string }): Promise<string | null> {
-  if (target.id !== actor.userId) return accountChangeRefusal(actor, target);
+export async function everyBranchRefusal(
+  actor: { userId: string; salonId: string; isSuperAdmin: boolean },
+  target: { id: string; firstName: string },
+  db?: Pick<Prisma.TransactionClient, "userSalon" | "salon" | "roleDefinition">, // inside a save, to decide under its locks
+): Promise<string | null> {
+  if (target.id !== actor.userId) return accountChangeRefusal(actor, target, db);
   if (actor.isSuperAdmin) return null;
-  const salon = await prisma.salon.findUnique({ where: { id: actor.salonId }, select: { id: true, parentSalonId: true } });
+  const salon = await (db ?? prisma).salon.findUnique({ where: { id: actor.salonId }, select: { id: true, parentSalonId: true } });
   const ownsOrg = salon
-    ? await prisma.userSalon.findFirst({
+    ? await (db ?? prisma).userSalon.findFirst({
         where: { userId: actor.userId, salonId: salon.parentSalonId ?? salon.id, isActive: true, roleDefinition: { isSystem: true, slug: SYSTEM_ROLES.OWNER } },
         select: { id: true },
       })

@@ -111,7 +111,7 @@ describe("schedule reads show only the actor's own salon's shifts", () => {
 
   it("asks for nothing when not signed in", async () => {
     mockCheckAuth.mockResolvedValue(null);
-    expect(await getSchedules()).toEqual({ success: false, error: "Unauthorized" });
+    expect(await getSchedules()).toEqual({ success: false, error: "You don't have permission to do this." });
     expect(db.schedule.findMany).not.toHaveBeenCalled();
   });
 });

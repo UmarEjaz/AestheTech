@@ -80,7 +80,7 @@ export async function getExpenses(
 > {
   const authResult = await checkAuth("expenses:view");
   if (!authResult) {
-    return { success: false, error: "Unauthorized" };
+    return { success: false, error: "You don't have permission to do this." };
   }
 
   const validation = expenseSearchSchema.safeParse(params);
@@ -146,7 +146,7 @@ export async function getExpenses(
 export async function getExpense(id: string): Promise<ActionResult<ExpenseListItem>> {
   const authResult = await checkAuth("expenses:view");
   if (!authResult) {
-    return { success: false, error: "Unauthorized" };
+    return { success: false, error: "You don't have permission to do this." };
   }
 
   try {
@@ -175,7 +175,7 @@ export async function createExpense(
 ): Promise<ActionResult<ExpenseListItem>> {
   const authResult = await checkAuth("expenses:create");
   if (!authResult) {
-    return { success: false, error: "Unauthorized" };
+    return { success: false, error: "You don't have permission to do this." };
   }
 
   const validation = createExpenseSchema.safeParse(data);
@@ -237,7 +237,7 @@ export async function updateExpense(
 ): Promise<ActionResult<ExpenseListItem>> {
   const authResult = await checkAuth("expenses:update");
   if (!authResult) {
-    return { success: false, error: "Unauthorized" };
+    return { success: false, error: "You don't have permission to do this." };
   }
 
   const validation = updateExpenseSchema.safeParse(data);
@@ -313,7 +313,7 @@ export async function updateExpense(
 export async function deleteExpense(id: string): Promise<ActionResult<void>> {
   const authResult = await checkAuth("expenses:delete");
   if (!authResult) {
-    return { success: false, error: "Unauthorized" };
+    return { success: false, error: "You don't have permission to do this." };
   }
 
   try {
@@ -365,7 +365,7 @@ export async function getIncomeExpenseSummary(): Promise<
 > {
   const authResult = await checkAuth("expenses:view");
   if (!authResult) {
-    return { success: false, error: "Unauthorized" };
+    return { success: false, error: "You don't have permission to do this." };
   }
 
   try {

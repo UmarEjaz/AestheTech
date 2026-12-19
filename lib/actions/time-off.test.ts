@@ -1,8 +1,7 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
 
-const { db, mockCheckAuth, mockHasPermission, mockLogAudit, mockModuleOn, mockLock, mockRefusal, mockPlaces, mockPlacesLock } = vi.hoisted(() => ({
+const { db, mockCheckAuth, mockHasPermission, mockLogAudit, mockModuleOn, mockLock, mockRefusal, mockPlacesLock } = vi.hoisted(() => ({
   mockLock: vi.fn(),
-  mockPlaces: vi.fn(async (..._a: unknown[]) => "main:staff,north:staff"), // where they work, read before the decision and again under the lock
   mockPlacesLock: vi.fn(),
   mockRefusal: vi.fn(),
   mockCheckAuth: vi.fn(),
@@ -28,8 +27,6 @@ vi.mock("./audit", () => ({ logAudit: (...a: unknown[]) => mockLogAudit(...a) })
 vi.mock("@/lib/branch-authority", () => ({
   loadOrg: vi.fn(async () => ({ rootId: "main", branches: [{ id: "main" }, { id: "north" }] })),
   lockStaffPlaces: (...a: unknown[]) => mockPlacesLock(...a),
-  placesOf: (...a: unknown[]) => mockPlaces(...a),
-  PLACES_CHANGED: "Their branches or roles changed in the meantime. Refresh the page and try again.",
 }));
 
 import { addTimeOff, getTimeOff, removeTimeOff, timeOffPermissions } from "./time-off";
@@ -43,10 +40,9 @@ beforeEach((): void => {
   mockCheckAuth.mockResolvedValue({ userId: "me", role: "admin", roleId: "admin", salonId: "main", isSuperAdmin: false });
   mockModuleOn.mockResolvedValue(true);
   mockRefusal.mockResolvedValue(null);
-  mockPlaces.mockImplementation(async () => "main:staff,north:staff"); // as judged and as read again: unchanged
   mockHasPermission.mockResolvedValue(true);
   db.settings.findFirst.mockResolvedValue({ timezone: "UTC" });
-  db.userSalon.findFirst.mockResolvedValue({ id: "us1", user: { firstName: "Emma" } });
+  db.userSalon.findFirst.mockResolvedValue({ id: "us1", roleDefinitionId: "admin", user: { firstName: "Emma" } }); // (also your own place here, unchanged)
   db.timeOff.findFirst.mockResolvedValue(null);
   db.$transaction.mockImplementation(async (fn: (tx: typeof db) => Promise<unknown>) => fn(db));
   db.timeOff.create.mockResolvedValue({ id: "t1", createdAt: new Date("2026-12-09T12:00:00Z"), createdBy: { firstName: "Sarah", lastName: "Johnson" } });
@@ -80,7 +76,7 @@ describe("addTimeOff", () => {
     const why = "Emma also works at North, where you either don't have a role or your role isn't higher than Emma's. Only someone with a higher role than Emma at every branch Emma works at can make this change.";
     mockRefusal.mockResolvedValue(why);
     expect(await addTimeOff(input)).toEqual({ success: false, error: why });
-    expect(mockRefusal).toHaveBeenCalledWith(expect.objectContaining({ userId: "me" }), { id: "emma", firstName: "Emma" });
+    expect(mockRefusal).toHaveBeenCalledWith(expect.objectContaining({ userId: "me" }), { id: "emma", firstName: "Emma" }, db);
     db.timeOff.findFirst.mockResolvedValue({ staffId: "emma", startDate: d("2026-12-24"), endDate: d("2026-12-26") });
     expect(await removeTimeOff("t1")).toEqual({ success: false, error: why });
     expect(db.timeOff.create).not.toHaveBeenCalled();
@@ -91,7 +87,7 @@ describe("addTimeOff", () => {
     mockModuleOn.mockResolvedValueOnce(false);
     expect(await addTimeOff(input)).toEqual({ success: false, error: "Schedules is not enabled for this salon." });
     mockCheckAuth.mockResolvedValueOnce(null);
-    expect(await addTimeOff(input)).toEqual({ success: false, error: "Unauthorized" });
+    expect(await addTimeOff(input)).toEqual({ success: false, error: "You don't have permission to do this." });
   });
 });
 
@@ -141,44 +137,47 @@ describe("getTimeOff and removeTimeOff", () => {
     expect(await removeTimeOff("t1")).toEqual({ success: false, error: "Schedules is not enabled for this salon." });
   });
 
-  /** Where each person works: first as judged, then as read again under the lock (`changedLater` for those who moved meanwhile). */
-  const placesSeen = (changedLater: Record<string, string>): void => {
-    const reads: Record<string, number> = {};
-    mockPlaces.mockImplementation(async (_db: unknown, userId: unknown) => {
-      const n = (reads[String(userId)] = (reads[String(userId)] ?? 0) + 1);
-      return n > 1 && changedLater[String(userId)] !== undefined ? changedLater[String(userId)] : "main:staff,north:staff";
-    });
-  };
-
-  it("adds or removes nothing when where they work changed after it was judged (checked again under their lock)", async () => {
-    placesSeen({ s1: "main:staff,north:staff,south:staff" }); // joined South meanwhile
-    expect(await addTimeOff({ staffId: "s1", from: "2099-01-05", to: "2099-01-06" })).toEqual({ success: false, error: "Their branches or roles changed in the meantime. Refresh the page and try again." });
+  it("decides only once both people are held, inside the save, so a role changed and changed back meanwhile can't slip through", async () => {
+    // The role read for the decision is the one at save time: lowered then restored before it is read, it refuses
+    const why = "You can only make this change for someone with a lower role than yours.";
+    mockRefusal.mockImplementation(async () => (mockPlacesLock.mock.calls.length >= 2 ? why : null)); // allowed only if asked before the hold
+    expect(await addTimeOff({ staffId: "s1", from: "2099-01-05", to: "2099-01-06" })).toEqual({ success: false, error: why });
     expect(db.timeOff.create).not.toHaveBeenCalled();
-    expect(mockPlacesLock.mock.invocationCallOrder[0]).toBeLessThan(mockLock.mock.invocationCallOrder[0] ?? Infinity);
+    // Both held, in a fixed order (so two people changing each other's time off can't wait on each other forever),
+    // before the shift lock, and the decision reads through the save
+    expect(mockPlacesLock.mock.calls.map((c) => c[1])).toEqual(["me", "s1"]);
+    expect(mockPlacesLock.mock.invocationCallOrder[1]).toBeLessThan(mockRefusal.mock.invocationCallOrder[0]);
+    expect(mockRefusal).toHaveBeenCalledWith(expect.objectContaining({ userId: "me" }), { id: "s1", firstName: "Emma" }, db);
+    mockPlacesLock.mockClear();
     db.timeOff.findFirst.mockResolvedValue({ staffId: "s1", startDate: new Date("2099-01-05"), endDate: new Date("2099-01-06") });
-    placesSeen({ s1: "main:staff" });
-    expect(await removeTimeOff("t1")).toEqual({ success: false, error: "Their branches or roles changed in the meantime. Refresh the page and try again." });
+    expect(await removeTimeOff("t1")).toEqual({ success: false, error: why });
     expect(db.timeOff.deleteMany).not.toHaveBeenCalled();
   });
 
-  it("adds or removes nothing when your own branches or role changed after it was judged (your roles allowed it)", async () => {
-    placesSeen({ me: "main:staff" }); // demoted meanwhile
-    expect(await addTimeOff({ staffId: "s1", from: "2099-01-05", to: "2099-01-06" })).toEqual({ success: false, error: "Your role or branch access changed while this was saving, so nothing was saved. Refresh the page and try again." });
+  it("adds or removes nothing when your own role here changed during the save (it may no longer allow Schedules changes)", async () => {
+    db.userSalon.findFirst.mockImplementation(async ({ where }: { where: { userId: string } }) => (where.userId === "me" ? { roleDefinitionId: "r_custom" } : { id: "us1", user: { firstName: "Emma" } }));
+    const why = "Your role or branch access changed while this was saving, so nothing was saved. Refresh the page and try again.";
+    expect(await addTimeOff({ staffId: "s1", from: "2099-01-05", to: "2099-01-06" })).toEqual({ success: false, error: why });
     expect(db.timeOff.create).not.toHaveBeenCalled();
-    // Both held, in a fixed order (so two people changing each other's time off can't wait on each other forever)
-    expect(mockPlacesLock.mock.calls.map((c) => c[1])).toEqual(["me", "s1"]);
     db.timeOff.findFirst.mockResolvedValue({ staffId: "s1", startDate: new Date("2099-01-05"), endDate: new Date("2099-01-06") });
-    placesSeen({ me: "main:staff" });
-    expect(await removeTimeOff("t1")).toEqual({ success: false, error: "Your role or branch access changed while this was saving, so nothing was saved. Refresh the page and try again." });
+    expect(await removeTimeOff("t1")).toEqual({ success: false, error: why });
+    expect(db.timeOff.deleteMany).not.toHaveBeenCalled();
+  });
+
+  it("adds or removes nothing when they were removed from this branch during the save (checked again while held)", async () => {
+    db.userSalon.findFirst.mockResolvedValueOnce({ id: "us1", roleDefinitionId: "admin", user: { firstName: "Emma" } }).mockResolvedValueOnce({ roleDefinitionId: "admin" }).mockResolvedValueOnce(null); // here at first, gone when held
+    expect(await addTimeOff({ staffId: "s1", from: "2099-01-05", to: "2099-01-06" })).toEqual({ success: false, error: "Staff member not found or inactive" });
+    expect(db.timeOff.create).not.toHaveBeenCalled();
+    db.timeOff.findFirst.mockResolvedValue({ staffId: "s1", startDate: new Date("2099-01-05"), endDate: new Date("2099-01-06") });
+    db.userSalon.findFirst.mockResolvedValueOnce({ id: "us1", roleDefinitionId: "admin", user: { firstName: "Emma" } }).mockResolvedValueOnce({ roleDefinitionId: "admin" }).mockResolvedValueOnce(null);
+    expect(await removeTimeOff("t1")).toEqual({ success: false, error: "Time off not found" });
     expect(db.timeOff.deleteMany).not.toHaveBeenCalled();
   });
 
   it("holds only the person for a super admin, who isn't judged by branch roles", async () => {
     mockCheckAuth.mockResolvedValue({ userId: "root", role: "owner", roleId: "", salonId: "main", isSuperAdmin: true });
-    placesSeen({ root: "anything" });
     expect((await addTimeOff({ staffId: "s1", from: "2099-01-05", to: "2099-01-06" })).success).toBe(true);
     expect(mockPlacesLock.mock.calls.map((c) => c[1])).toEqual(["s1"]);
-    expect(mockPlaces.mock.calls.map((c) => c[1])).toEqual(["s1", "s1"]);
   });
 
   it("says who may add and remove", async () => {
@@ -191,8 +190,8 @@ describe("getTimeOff and removeTimeOff", () => {
   it("refuses the signed-out and a bad id, and reports a database failure without crashing", async () => {
     vi.spyOn(console, "error").mockImplementation(() => {});
     mockCheckAuth.mockResolvedValue(null);
-    expect(await getTimeOff("emma")).toEqual({ success: false, error: "Unauthorized" });
-    expect(await removeTimeOff("t1")).toEqual({ success: false, error: "Unauthorized" });
+    expect(await getTimeOff("emma")).toEqual({ success: false, error: "You don't have permission to do this." });
+    expect(await removeTimeOff("t1")).toEqual({ success: false, error: "You don't have permission to do this." });
     expect(await timeOffPermissions()).toEqual({ canAdd: false, canRemove: false });
     mockCheckAuth.mockResolvedValue({ userId: "me", role: "admin", roleId: "admin", salonId: "main", isSuperAdmin: false });
     expect(await removeTimeOff("")).toEqual({ success: false, error: "Invalid request" });

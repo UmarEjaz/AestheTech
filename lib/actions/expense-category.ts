@@ -61,7 +61,7 @@ async function ensureDefaultCategories(orgRootSalonId: string): Promise<void> {
 export async function getAllExpenseCategories(): Promise<ActionResult<ExpenseCategoryItem[]>> {
   const authResult = await checkAuthBasic();
   if (!authResult) {
-    return { success: false, error: "Unauthorized" };
+    return { success: false, error: "You don't have permission to do this." };
   }
   // Shopify-style implicit bundling: any role authorised to manage expenses (create or
   // update) implicitly gets read access to the category catalog needed to fill the form.
@@ -74,7 +74,7 @@ export async function getAllExpenseCategories(): Promise<ActionResult<ExpenseCat
     authResult.userId
   );
   if (!canRead) {
-    return { success: false, error: "Unauthorized" };
+    return { success: false, error: "You don't have permission to do this." };
   }
 
   try {
@@ -110,7 +110,7 @@ export async function getActiveExpenseCategories(): Promise<
 > {
   const authResult = await checkAuthBasic();
   if (!authResult) {
-    return { success: false, error: "Unauthorized" };
+    return { success: false, error: "You don't have permission to do this." };
   }
   // Shopify-style implicit bundling: any role authorised to manage expenses (create or
   // update) implicitly gets read access to the category catalog needed to fill the form.
@@ -122,7 +122,7 @@ export async function getActiveExpenseCategories(): Promise<
     authResult.userId
   );
   if (!canRead) {
-    return { success: false, error: "Unauthorized" };
+    return { success: false, error: "You don't have permission to do this." };
   }
 
   try {
@@ -150,7 +150,7 @@ export async function createExpenseCategory(
 ): Promise<ActionResult<{ id: string }>> {
   const authResult = await checkAuth("expense-categories:create");
   if (!authResult) {
-    return { success: false, error: "Unauthorized" };
+    return { success: false, error: "You don't have permission to do this." };
   }
 
   const validation = categorySchema.safeParse(data);
@@ -206,7 +206,7 @@ export async function updateExpenseCategory(
 ): Promise<ActionResult<{ id: string }>> {
   const authResult = await checkAuth("expense-categories:update");
   if (!authResult) {
-    return { success: false, error: "Unauthorized" };
+    return { success: false, error: "You don't have permission to do this." };
   }
 
   const validation = categorySchema.safeParse(data);
@@ -278,7 +278,7 @@ export async function toggleExpenseCategory(
 ): Promise<ActionResult<{ isActive: boolean }>> {
   const authResult = await checkAuth("expense-categories:update");
   if (!authResult) {
-    return { success: false, error: "Unauthorized" };
+    return { success: false, error: "You don't have permission to do this." };
   }
 
   try {
@@ -334,7 +334,7 @@ export async function deleteExpenseCategory(
 ): Promise<ActionResult<{ hardDeleted: boolean }>> {
   const authResult = await checkAuth("expense-categories:delete");
   if (!authResult) {
-    return { success: false, error: "Unauthorized" };
+    return { success: false, error: "You don't have permission to do this." };
   }
 
   try {

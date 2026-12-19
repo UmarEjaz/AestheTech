@@ -118,7 +118,7 @@ export async function getPayrollRuns(
 > {
   const authResult = await checkAuth("payroll:view");
   if (!authResult) {
-    return { success: false, error: "Unauthorized" };
+    return { success: false, error: "You don't have permission to do this." };
   }
 
   const validation = payrollSearchSchema.safeParse(params);
@@ -184,7 +184,7 @@ export async function getPayrollRuns(
 export async function getPayrollRun(id: string): Promise<ActionResult<PayrollRunDetail>> {
   const authResult = await checkAuth("payroll:view");
   if (!authResult) {
-    return { success: false, error: "Unauthorized" };
+    return { success: false, error: "You don't have permission to do this." };
   }
 
   try {
@@ -253,7 +253,7 @@ export async function previewPayrollRun(
 ): Promise<ActionResult<PayrollPreview>> {
   const authResult = await checkAuth("payroll:create");
   if (!authResult) {
-    return { success: false, error: "Unauthorized" };
+    return { success: false, error: "You don't have permission to do this." };
   }
 
   const validation = createPayrollRunSchema.safeParse(data);
@@ -337,7 +337,7 @@ export async function createPayrollRun(
 ): Promise<ActionResult<{ id: string }>> {
   const authResult = await checkAuth("payroll:create");
   if (!authResult) {
-    return { success: false, error: "Unauthorized" };
+    return { success: false, error: "You don't have permission to do this." };
   }
 
   const validation = createPayrollRunSchema.safeParse(data);
@@ -473,7 +473,7 @@ export async function updatePayrollEntry(
 ): Promise<ActionResult<void>> {
   const authResult = await checkAuth("payroll:update");
   if (!authResult) {
-    return { success: false, error: "Unauthorized" };
+    return { success: false, error: "You don't have permission to do this." };
   }
 
   const validation = updatePayrollEntrySchema.safeParse(data);
@@ -568,7 +568,7 @@ export async function updatePayrollEntry(
 export async function finalizePayrollRun(id: string): Promise<ActionResult<void>> {
   const authResult = await checkAuth("payroll:update");
   if (!authResult) {
-    return { success: false, error: "Unauthorized" };
+    return { success: false, error: "You don't have permission to do this." };
   }
 
   try {
@@ -632,7 +632,7 @@ export async function markPayrollRunPaid(
 ): Promise<ActionResult<void>> {
   const authResult = await checkAuth("payroll:pay");
   if (!authResult) {
-    return { success: false, error: "Unauthorized" };
+    return { success: false, error: "You don't have permission to do this." };
   }
 
   try {
@@ -745,7 +745,7 @@ export async function markPayrollRunPaid(
 export async function cancelPayrollRun(id: string): Promise<ActionResult<void>> {
   const authResult = await checkAuth("payroll:cancel");
   if (!authResult) {
-    return { success: false, error: "Unauthorized" };
+    return { success: false, error: "You don't have permission to do this." };
   }
 
   try {
@@ -806,7 +806,7 @@ export async function cancelPayrollRun(id: string): Promise<ActionResult<void>> 
 export async function deletePayrollRun(id: string): Promise<ActionResult<void>> {
   const authResult = await checkAuth("payroll:delete");
   if (!authResult) {
-    return { success: false, error: "Unauthorized" };
+    return { success: false, error: "You don't have permission to do this." };
   }
 
   try {
@@ -861,7 +861,7 @@ export async function getPayrollSummary(
 ): Promise<ActionResult<PayrollSummary>> {
   const authResult = await checkAuth("payroll:view");
   if (!authResult) {
-    return { success: false, error: "Unauthorized" };
+    return { success: false, error: "You don't have permission to do this." };
   }
 
   try {
@@ -942,7 +942,7 @@ export async function getStaffPayrollHistory(
   const { checkAuthBasic } = await import("@/lib/auth-helpers");
   const authResult = await checkAuthBasic();
   if (!authResult) {
-    return { success: false, error: "Unauthorized" };
+    return { success: false, error: "You don't have permission to do this." };
   }
   const { isModuleEnabled } = await import("./modules");
   if (!authResult.isSuperAdmin && !(await isModuleEnabled(authResult.salonId, "payroll"))) {
@@ -953,7 +953,7 @@ export async function getStaffPayrollHistory(
   const targetUserId = userId || authResult.userId;
   if (targetUserId !== authResult.userId) {
     if (!await hasPermission(authResult.roleId, "payroll:view", authResult.isSuperAdmin, authResult.salonId, authResult.userId)) {
-      return { success: false, error: "Unauthorized" };
+      return { success: false, error: "You don't have permission to do this." };
     }
   }
 

@@ -59,8 +59,12 @@ beforeEach((): void => {
 });
 
 describe("getUpcomingBookings", () => {
+  const seesAppointments = (): void => void mockHasPermission.mockImplementation(async (_role: unknown, perm: string) => perm === "appointments:view");
+
   it("reads the first page, soonest first, with only their own services, and times as ISO", async () => {
+    seesAppointments();
     const result = await getUpcomingBookings({ userId: "sara", salonId: "north", after: null });
+    expect(mockHasPermission).toHaveBeenCalledWith(expect.anything(), "appointments:view", false, "north", "me"); // judged at that branch, by your role there
     expect(result).toEqual({
       success: true,
       data: { total: 25, hasMore: false, before: 0, reassignTo: null, timezone: "UTC", items: [{ id: "a1", startTime: "2027-01-05T10:00:00.000Z", clientName: "Maria Garcia", services: ["Haircut"], busyIds: [], offIds: [] }] },
@@ -70,7 +74,21 @@ describe("getUpcomingBookings", () => {
     expect(args.where).toMatchObject({ salonId: "north", services: { some: { staffId: "sara", active: true } } });
   });
 
+  it("gives only how many there are to someone who can see staff but not appointments (no client names or times)", async () => {
+    const result = await getUpcomingBookings({ userId: "sara", salonId: "north", after: null });
+    expect(result).toEqual({ success: true, data: { total: 25, items: [], hasMore: false, before: 0, reassignTo: null, timezone: "UTC", countOnly: true } });
+    expect(db.appointment.findMany).not.toHaveBeenCalled();
+  });
+
+  it("at your own branch too, without permission to see appointments: only how many", async () => {
+    const result = await getUpcomingBookings({ userId: "sara", salonId: "main", after: null });
+    expect(result.success && result.data).toMatchObject({ total: 25, items: [], countOnly: true });
+    expect(db.appointment.findMany).not.toHaveBeenCalled();
+    expect(mockHasPermission).toHaveBeenCalledWith("admin", "appointments:view", false, "main", "me"); // your role here
+  });
+
   it("continues just after the last booking shown, and says when there are more", async () => {
+    seesAppointments();
     db.appointment.findMany.mockResolvedValue(Array.from({ length: 11 }, (_, i) => row(`b${i}`)));
     const after = { startTime: "2027-01-04T09:00:00.000Z", id: "z9" };
     const result = await getUpcomingBookings({ userId: "sara", salonId: "north", after });
@@ -119,7 +137,7 @@ describe("getUpcomingBookings", () => {
 
   it("a branch you don't work at: only how many, no clients or times", async () => {
     const result = await getUpcomingBookings({ userId: "sara", salonId: "south", after: null });
-    expect(result).toEqual({ success: true, data: { total: 25, items: [], hasMore: false, before: 0, reassignTo: null, timezone: "UTC" } });
+    expect(result).toEqual({ success: true, data: { total: 25, items: [], hasMore: false, before: 0, reassignTo: null, timezone: "UTC", countOnly: true } });
     expect(db.appointment.findMany).not.toHaveBeenCalled();
   });
 
@@ -131,6 +149,7 @@ describe("getUpcomingBookings", () => {
   });
 
   it("doesn't read rows when there are none", async () => {
+    seesAppointments();
     db.appointment.count.mockResolvedValue(0);
     const result = await getUpcomingBookings({ userId: "sara", salonId: "north", after: null });
     expect(result).toEqual({ success: true, data: { total: 0, hasMore: false, before: 0, reassignTo: null, timezone: "UTC", items: [] } });
@@ -158,7 +177,7 @@ describe("getUpcomingBookings", () => {
     expect(await getUpcomingBookings({ userId: "sara", salonId: "elsewhere", after: null })).toEqual({ success: false, error: "Branch is not in your organization" });
     expect(await getUpcomingBookings({ userId: "sara", salonId: "north", after: { startTime: "not a time", id: "a1" } })).toEqual({ success: false, error: "Invalid request" });
     mockCheckAuth.mockResolvedValue(null);
-    expect(await getUpcomingBookings({ userId: "sara", salonId: "north", after: null })).toEqual({ success: false, error: "Unauthorized" });
+    expect(await getUpcomingBookings({ userId: "sara", salonId: "north", after: null })).toEqual({ success: false, error: "You don't have permission to do this." });
   });
 
   it("says so when the lookup fails", async () => {
@@ -252,7 +271,7 @@ describe("reassignBooking", () => {
     expect(await reassignBooking(input)).toEqual({ success: false, error: "This booking has already changed. Refresh the list and try again." });
     expect(await reassignBooking({ ...input, toStaffId: "sara" })).toEqual({ success: false, error: "Invalid request" });
     mockCheckAuth.mockResolvedValue(null);
-    expect(await reassignBooking(input)).toEqual({ success: false, error: "Unauthorized" });
+    expect(await reassignBooking(input)).toEqual({ success: false, error: "You don't have permission to do this." });
   });
 
   it("moves nothing when someone edited or reassigned it in the meantime", async () => {

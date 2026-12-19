@@ -143,7 +143,7 @@ export function SettingsForm({ settings, canManage }: SettingsFormProps): ReactE
         salonEmail: data.salonEmail || null,
         taxNumber: data.taxNumber?.trim() || null,
         receiptFooter: data.receiptFooter?.trim() || null,
-      });
+      }, settings.id); // only to the branch this page was opened on
       if (result.success) {
         savedToast(result.data.shiftClashes);
         reset(data); // what's saved is the new starting point: Save stays off until something else changes
@@ -159,7 +159,7 @@ export function SettingsForm({ settings, canManage }: SettingsFormProps): ReactE
   };
 
   return (
-    <form onSubmit={handleSubmit(onSubmit)} noValidate className="space-y-6">
+    <form onSubmit={handleSubmit(onSubmit)} noValidate><fieldset disabled={isSubmitting} className="m-0 min-w-0 space-y-6 border-0 p-0">{/* locked while saving, so no edit is lost when it's done */}
       {/* Salon Information */}
       <Card>
         <CardHeader>
@@ -224,7 +224,7 @@ export function SettingsForm({ settings, canManage }: SettingsFormProps): ReactE
             <Select
               value={watchedTimezone}
               onValueChange={(value) => setValue("timezone", value, { shouldDirty: true })}
-              disabled={!canManage}
+              disabled={!canManage || isSubmitting} // a dropdown opens on press, which the locked form doesn't stop
             >
               <SelectTrigger id="timezone">
                 <SelectValue placeholder="Select timezone" />
@@ -273,7 +273,7 @@ export function SettingsForm({ settings, canManage }: SettingsFormProps): ReactE
               <Select
                 value={watchedBusinessHoursStart}
                 onValueChange={(value) => setValue("businessHoursStart", value, { shouldDirty: true })}
-                disabled={!canManage}
+                disabled={!canManage || isSubmitting} // a dropdown opens on press, which the locked form doesn't stop
               >
                 <SelectTrigger id="businessHoursStart">
                   <SelectValue placeholder="Select opening time" />
@@ -295,7 +295,7 @@ export function SettingsForm({ settings, canManage }: SettingsFormProps): ReactE
               <Select
                 value={watchedBusinessHoursEnd}
                 onValueChange={(value) => setValue("businessHoursEnd", value, { shouldDirty: true })}
-                disabled={!canManage}
+                disabled={!canManage || isSubmitting} // a dropdown opens on press, which the locked form doesn't stop
               >
                 <SelectTrigger id="businessHoursEnd">
                   <SelectValue placeholder="Select closing time" />
@@ -318,7 +318,7 @@ export function SettingsForm({ settings, canManage }: SettingsFormProps): ReactE
             <Select
               value={watch("appointmentInterval").toString()}
               onValueChange={(value) => setValue("appointmentInterval", parseInt(value), { shouldDirty: true })}
-              disabled={!canManage}
+              disabled={!canManage || isSubmitting} // a dropdown opens on press, which the locked form doesn't stop
             >
               <SelectTrigger id="appointmentInterval" className="w-full sm:w-[200px]">
                 <SelectValue />
@@ -340,7 +340,7 @@ export function SettingsForm({ settings, canManage }: SettingsFormProps): ReactE
               onValueChange={(value) =>
                 setValue("defaultBookingMode", value as BookingMode, { shouldDirty: true })
               }
-              disabled={!canManage}
+              disabled={!canManage || isSubmitting} // a dropdown opens on press, which the locked form doesn't stop
             >
               <SelectTrigger id="defaultBookingMode" className="w-full sm:w-[220px]">
                 <SelectValue />
@@ -450,7 +450,7 @@ export function SettingsForm({ settings, canManage }: SettingsFormProps): ReactE
       </Card>
 
       <ReceiptSettingsCard
-        canManage={canManage}
+        canManage={canManage && !isSubmitting} // locked while saving, as the rest of the form
         receiptSize={watch("receiptSize")}
         onReceiptSizeChange={(size) => setValue("receiptSize", size, { shouldDirty: true })}
         footerField={register("receiptFooter")}
@@ -783,6 +783,6 @@ export function SettingsForm({ settings, canManage }: SettingsFormProps): ReactE
         </p>
       )}
       {timezoneDialog}
-    </form>
+    </fieldset></form>
   );
 }

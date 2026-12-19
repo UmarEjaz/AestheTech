@@ -44,6 +44,8 @@ export interface UpcomingBookingsPage {
   reassignTo: { id: string; name: string }[] | null;
   /** That branch's timezone, to show the times in (a branch can be in another timezone). */
   timezone: string;
+  /** Only how many: you may not see appointments there. */
+  countOnly?: true;
 }
 
 const PAGE_SIZE = 10;
@@ -115,12 +117,12 @@ async function busyByBooking(salonIds: string[], candidates: string[], slices: M
  * A page of a person's upcoming bookings at a branch of your organization, soonest first, starting just after
  * `after`. Pages continue from the last booking shown rather than counting rows, so bookings reassigned
  * meanwhile can't make a page skip any, and it stays quick however many there are. For a branch you don't work
- * at (unless you're the org owner), only the count is given. At the branch you're using,
+ * at, or where you may not see appointments (unless you're the org owner), only the count is given. At the branch you're using,
  * and if you may change appointments, it also says who each could go to instead, and who is busy or off then.
  */
 export async function getUpcomingBookings(input: { userId: string; salonId: string; after: BookingsCursor | null; within?: DayRange | null }): Promise<ActionResult<UpcomingBookingsPage>> {
   const authResult = await checkAuth("staff:view");
-  if (!authResult) return { success: false, error: "Unauthorized" };
+  if (!authResult) return { success: false, error: "You don't have permission to do this." };
   const parsed = inputSchema.safeParse(input);
   if (!parsed.success) return { success: false, error: "Invalid request" };
   const { userId, salonId } = parsed.data;
@@ -135,11 +137,14 @@ export async function getUpcomingBookings(input: { userId: string; salonId: stri
     const where: Prisma.AppointmentWhereInput = within
       ? { AND: [upcomingBookingsWhere(userId, salonId, new Date()), { startTime: { lt: dayStartInTz(within.to, tz, 1) }, endTime: { gt: dayStartInTz(within.from, tz) } }] }
       : upcomingBookingsWhere(userId, salonId, new Date());
-    // Another branch's bookings (clients, times) are shown only to someone who works there (or the org owner);
-    // anyone else is told only how many there are, so the box can still say to switch there
+    // A branch's bookings (clients, times) are shown only to someone who may see appointments there (or the org owner);
+    // anyone else is told only how many there are, so the box can still say to switch there, or who to ask
     const there = salonId === authResult.salonId ? null : (await branchAuthorities(authResult, org.rootId, [salonId])).get(salonId);
-    if (there && !there.superAdmin && !there.orgOwner && there.roleId === null) {
-      return { success: true, data: { total: await prisma.appointment.count({ where }), items: [], hasMore: false, before: 0, reassignTo: null, timezone: tz } };
+    const seesDetails = there
+      ? there.superAdmin || there.orgOwner || (there.roleId !== null && (await hasPermission(there.roleId, "appointments:view", false, salonId, authResult.userId)))
+      : await hasPermission(authResult.roleId, "appointments:view", authResult.isSuperAdmin, authResult.salonId, authResult.userId);
+    if (!seesDetails) {
+      return { success: true, data: { total: await prisma.appointment.count({ where }), items: [], hasMore: false, before: 0, reassignTo: null, timezone: tz, countOnly: true } };
     }
     const canReassign =
       salonId === authResult.salonId &&
@@ -213,7 +218,7 @@ const reassignSchema = z.object({ appointmentId: z.string().min(1), fromStaffId:
  */
 export async function reassignBooking(input: { appointmentId: string; fromStaffId: string; toStaffId: string }): Promise<ActionResult<{ toName: string }>> {
   const authResult = await checkAuth("appointments:update");
-  if (!authResult) return { success: false, error: "Unauthorized" };
+  if (!authResult) return { success: false, error: "You don't have permission to do this." };
   const parsed = reassignSchema.safeParse(input);
   if (!parsed.success || parsed.data.fromStaffId === parsed.data.toStaffId) return { success: false, error: "Invalid request" };
   const { appointmentId, fromStaffId, toStaffId } = parsed.data;

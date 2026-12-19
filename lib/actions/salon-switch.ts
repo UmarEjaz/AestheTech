@@ -13,7 +13,7 @@ export type UserSalonItem = {
 export async function getUserSalons(): Promise<ActionResult<UserSalonItem[]>> {
   const authResult = await checkSignedIn(); // not checkAuthBasic: someone removed from the branch they're using must still be able to leave it
   if (!authResult) {
-    return { success: false, error: "Unauthorized" };
+    return { success: false, error: "You don't have permission to do this." };
   }
 
   try {
@@ -53,7 +53,7 @@ export async function switchSalon(
 ): Promise<ActionResult<{ salonId: string; role: string }>> {
   const authResult = await checkSignedIn(); // not checkAuthBasic: someone removed from the branch they're using must still be able to leave it
   if (!authResult) {
-    return { success: false, error: "Unauthorized" };
+    return { success: false, error: "You don't have permission to do this." };
   }
 
   try {

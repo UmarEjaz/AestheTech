@@ -44,21 +44,22 @@ export async function laneTimeOff(load: Promise<ActionResult<Record<string, Days
 /**
  * The lanes to show: everyone who can be booked here, plus a closed lane for anyone else who still has
  * bookings in view (bookings switched off, or no longer at this branch), so those bookings stay visible.
- * When the view is filtered to chosen staff, only those are shown.
+ * When the view is filtered to chosen staff, only those are shown. When who can be booked couldn't be loaded
+ * (`known` false), the others' lanes show their bookings without saying they're closed: that isn't known.
  */
-export function lanesFor(bookable: LaneStaff[], appointments: AppointmentListItem[], filter: string[]): LaneStaff[] {
+export function lanesFor(bookable: LaneStaff[], appointments: AppointmentListItem[], filter: string[], known = true): LaneStaff[] {
   if (filter.length > 0) return bookable.filter((s) => filter.includes(s.id));
-  const known = new Set(bookable.map((s) => s.id));
-  const closed: LaneStaff[] = [];
+  const listed = new Set(bookable.map((s) => s.id));
+  const others: LaneStaff[] = []; // not bookable here, with bookings in view
   for (const appt of appointments) {
     for (const { staff } of appt.services) {
-      if (known.has(staff.id)) continue;
-      known.add(staff.id);
-      closed.push({ id: staff.id, firstName: staff.firstName, lastName: staff.lastName ?? "", closed: true, daysOff: staff.daysOff });
+      if (listed.has(staff.id)) continue;
+      listed.add(staff.id);
+      others.push({ id: staff.id, firstName: staff.firstName, lastName: staff.lastName ?? "", closed: known, daysOff: staff.daysOff });
     }
   }
-  closed.sort((a, b) => a.firstName.localeCompare(b.firstName));
-  return [...bookable, ...closed];
+  others.sort((a, b) => a.firstName.localeCompare(b.firstName));
+  return [...bookable, ...others];
 }
 
 /** How a manager turns someone's bookings back on (shown in the lane's note, and read out by screen readers). */

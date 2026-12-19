@@ -51,6 +51,15 @@ beforeEach((): void => {
 });
 
 describe("accountChangeRefusal", () => {
+  it("inside a save, reads where they work and the role levels through it, not a second connection", async () => {
+    const tx = { userSalon: { findMany: vi.fn(async () => [member("bob", "north", "admin"), member("alice", "north", "staff")]) }, roleDefinition: { findMany: vi.fn((q: never) => roleDefs.getMockImplementation()!(q)) } };
+    expect(await accountChangeRefusal(bob, alice, tx as never)).toBeNull();
+    expect(tx.userSalon.findMany).toHaveBeenCalled();
+    expect(memberships).not.toHaveBeenCalled(); // the shared connection's reads
+    expect(tx.roleDefinition.findMany).toHaveBeenCalled(); // the levels too, read fresh (not from the cache)
+    expect(roleDefs).not.toHaveBeenCalled();
+  });
+
   it("refuses a branch admin taking over someone who is an admin at the main salon, naming it", async () => {
     memberships.mockResolvedValue([member("bob", "north", "admin"), member("alice", "north", "staff"), member("alice", "main", "admin")]);
     expect(await accountChangeRefusal(bob, alice)).toBe(refusedAt("Main"));

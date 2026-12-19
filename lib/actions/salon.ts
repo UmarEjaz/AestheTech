@@ -71,7 +71,7 @@ export async function getSalons(
 ): Promise<ActionResult<{ salons: SalonListItem[]; total: number; page: number; totalPages: number }>> {
   const session = await auth();
   if (!session?.user?.isSuperAdmin) {
-    return { success: false, error: "Unauthorized" };
+    return { success: false, error: "You don't have permission to do this." };
   }
 
   // Paginate + server-side search so this scales to thousands of salons instead of
@@ -167,7 +167,7 @@ export type PlatformStats = {
 export async function getPlatformStats(): Promise<ActionResult<PlatformStats>> {
   const session = await auth();
   if (!session?.user?.isSuperAdmin) {
-    return { success: false, error: "Unauthorized" };
+    return { success: false, error: "You don't have permission to do this." };
   }
 
   try {
@@ -297,7 +297,7 @@ export async function getSalonById(
 ): Promise<ActionResult<SalonDetail>> {
   const session = await auth();
   if (!session?.user?.isSuperAdmin) {
-    return { success: false, error: "Unauthorized" };
+    return { success: false, error: "You don't have permission to do this." };
   }
 
   try {
@@ -373,7 +373,7 @@ export async function createSalon(data: {
 }): Promise<ActionResult<{ id: string }>> {
   const session = await auth();
   if (!session?.user?.isSuperAdmin) {
-    return { success: false, error: "Unauthorized" };
+    return { success: false, error: "You don't have permission to do this." };
   }
 
   const parsed = createSalonSchema.safeParse(data);
@@ -469,7 +469,7 @@ export async function setSalonMaxStaff(
 ): Promise<ActionResult<{ maxStaff: number | null }>> {
   const session = await auth();
   if (!session?.user?.isSuperAdmin) {
-    return { success: false, error: "Unauthorized" };
+    return { success: false, error: "You don't have permission to do this." };
   }
 
   const salon = await prisma.salon.findUnique({

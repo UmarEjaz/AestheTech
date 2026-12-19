@@ -75,9 +75,8 @@ interface AppointmentCalendarProps {
   canUpdate?: boolean;
   canCancel?: boolean;
   canDelete?: boolean; staffYouManage?: string[]; // whose bookings you may switch back on
-  staff?: LaneStaff[]; // with their days off, so the staff view can mark them
-  businessHoursStart?: string;
-  businessHoursEnd?: string;
+  staff?: LaneStaff[] | null; // with their days off, so the staff view can mark them; null: they couldn't be loaded
+  businessHoursStart?: string; businessHoursEnd?: string;
   timezone: string;
   currencyCode: string;
 }
@@ -88,13 +87,13 @@ export function AppointmentCalendar({
   canUpdate = false,
   canCancel = false,
   canDelete = false, staffYouManage = [],
-  staff = [],
+  staff: staffGiven = [],
   businessHoursStart = "08:00",
   businessHoursEnd = "20:00",
   timezone,
   currencyCode,
 }: AppointmentCalendarProps): ReactElement {
-  const router = useRouter();
+  const router = useRouter(), staff = staffGiven ?? [];
   const calendarRef = useRef<FullCalendar>(null);
   const [appointments, setAppointments] = useState<AppointmentListItem[]>(initialAppointments);
   // Which providers to show. Empty = all staff. (Multi-select: view several providers at once.)
@@ -130,7 +129,7 @@ export function AppointmentCalendar({
   const [laneDate, setLaneDate] = useState<Date>(() => new Date());
   const [laneAppointments, setLaneAppointments] = useState<AppointmentListItem[]>([]);
   const [laneDaysOff, setLaneDaysOff] = useState<TimeOffInView | null>(null); // time off on the days in view (null: not loaded)
-  const [laneRefreshKey, setLaneRefreshKey] = useReloadKey(); // also reloads on coming back to this tab
+  const [laneRefreshKey, setLaneRefreshKey, quietReload] = useReloadKey(); // also reloads (quietly) on coming back to this tab
   const [laneLoading, setLaneLoading] = useState(false);
   const laneSeqRef = useRef(0);
   const [calendarLoading, setCalendarLoading] = useState(false);
@@ -164,6 +163,7 @@ export function AppointmentCalendar({
   // Fetch the lane view's appointments (one day, or the whole week) — kept in its own state so
   // switching between the FullCalendar views and the lane view never clobbers the other's data.
   useEffect(() => {
+    const quiet = quietReload(); // taken first, so a tab return while on the Calendar view never hides a later spinner
     if (!isLaneView) return;
     let rangeStart: Date;
     let rangeEnd: Date;
@@ -179,7 +179,7 @@ export function AppointmentCalendar({
       rangeEnd = new Date(dayEnd.getTime());
     }
     const seq = ++laneSeqRef.current;
-    setLaneLoading(true);
+    if (!quiet) setLaneLoading(true); // coming back to the tab: no dimming, the notes just update
     // Only fetch the selected providers' appointments (empty = all) so the payload matches the lanes
     // actually shown when the staff filter narrows the view.
     // ...and everyone's time off on those days, so a lane says "Off" on a past day too (with a warning if it can't load)
@@ -1111,7 +1111,7 @@ export function AppointmentCalendar({
       {isLaneView && (
         <StaffLaneGrid
           appointments={laneAppointments}
-          staff={lanesFor(withDaysOff(staff, laneDaysOff), laneAppointments, selectedStaffIds)}
+          staff={lanesFor(withDaysOff(staff, laneDaysOff), laneAppointments, selectedStaffIds, staffGiven !== null)}
           date={laneDate}
           span={laneSpan}
           businessHoursStart={businessHoursStart}

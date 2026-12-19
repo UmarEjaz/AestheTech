@@ -37,7 +37,7 @@ export type StaffListPage = { users: UserListItem[]; total: number; page: number
 export async function getUsers(params: UserSearchParams = {}): Promise<ActionResult<StaffListPage>> {
   const authResult = await checkAuth("staff:view");
   if (!authResult) {
-    return { success: false, error: "Unauthorized" };
+    return { success: false, error: "You don't have permission to do this." };
   }
   const parsed = userSearchSchema.safeParse(params);
   if (!parsed.success) return { success: false, error: "Invalid request" };

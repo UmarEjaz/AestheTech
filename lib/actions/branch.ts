@@ -67,7 +67,7 @@ export type BranchListItem = {
 export async function getBranches(): Promise<ActionResult<BranchListItem[]>> {
   const authResult = await checkAuth("branches:view");
   if (!authResult) {
-    return { success: false, error: "Unauthorized" };
+    return { success: false, error: "You don't have permission to do this." };
   }
 
   try {
@@ -123,7 +123,7 @@ export async function createBranch(
 ): Promise<ActionResult<{ id: string }>> {
   const authResult = await checkAuth("branches:create");
   if (!authResult) {
-    return { success: false, error: "Unauthorized" };
+    return { success: false, error: "You don't have permission to do this." };
   }
 
   const validationResult = branchSchema.safeParse(data);

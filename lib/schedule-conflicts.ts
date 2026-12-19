@@ -100,14 +100,14 @@ export async function checkScheduleConflictTx(
 
 /**
  * Each working shift of branch `salonId`'s people that overlaps one of theirs at another branch, with this branch
- * on timezone `tz` (its own, or one it is about to change to): none when nothing overlaps; past the first hundred,
- * only how many more. With `except` (its current timezone), only those that don't overlap already: what a change adds. Saving shifts refuses overlaps, so these come from a timezone change here or there; the
+ * on timezone `tz` (its own, or one it is about to change to): none when nothing overlaps; past the first `max`
+ * (a hundred unless asked), only how many more. With `except` (its current timezone), only those that don't overlap already: what a change adds. Saving shifts refuses overlaps, so these come from a timezone change here or there; the
  * Schedules page lists them, and Settings asks before a change makes more. Bookings stay safe: they're checked on their own.
  */
 export async function shiftsOverlappingElsewhere(
-  db: Prisma.TransactionClient, salonId: string, tz: string, { from = new Date(), except }: { from?: Date; except?: string } = {},
+  db: Prisma.TransactionClient, salonId: string, tz: string, { from = new Date(), except, max = 100 }: { from?: Date; except?: string; max?: number } = {},
 ): Promise<{ clashes: string[]; more: number }> {
-  const here = await db.schedule.findMany({ where: { salonId, isAvailable: true }, include: { staff: { select: { firstName: true, lastName: true } } } });
+  const here = await db.schedule.findMany({ where: { salonId, isAvailable: true }, include: { staff: { select: { firstName: true, lastName: true, email: true } } } });
   if (here.length === 0) return { clashes: [], more: 0 };
   const elsewhere = await db.schedule.findMany({
     where: { staffId: { in: [...new Set(here.map((s) => s.staffId))] }, salonId: { not: salonId }, isAvailable: true, salon: { ...sameOrganizationAs(salonId), isActive: true } },
@@ -115,6 +115,15 @@ export async function shiftsOverlappingElsewhere(
   });
   const theirs = new Map<string, typeof elsewhere>(); // each person's shifts elsewhere, so each shift here is compared with theirs only
   for (const b of elsewhere) theirs.set(b.staffId, [...(theirs.get(b.staffId) ?? []), b]);
+  // A name two people here share gets their email too, so the two lines can be told apart
+  // (compared ignoring capitals and extra spaces, as a reader would)
+  const sameAs = (a: (typeof here)[number]): string => `${a.staff.firstName} ${a.staff.lastName}`.trim().replace(/\s+/g, " ").toLowerCase();
+  const idsByName = new Map<string, Set<string>>();
+  for (const a of here) idsByName.set(sameAs(a), (idsByName.get(sameAs(a)) ?? new Set()).add(a.staffId));
+  const who = (a: (typeof here)[number]): string => {
+    const name = `${a.staff.firstName} ${a.staff.lastName}`;
+    return idsByName.get(sameAs(a))!.size > 1 ? `${name} (${a.staff.email})` : name;
+  };
   const clashes: string[] = [];
   for (const a of here) {
     for (const b of theirs.get(a.staffId) ?? []) {
@@ -122,13 +131,13 @@ export async function shiftsOverlappingElsewhere(
       const there = { ...b, tz: theirTz };
       if (weeklyShiftsOverlap({ ...a, tz }, there, from) && !(except && weeklyShiftsOverlap({ ...a, tz: except }, there, from))) {
         const clock = theirTz === tz ? "" : ` (${b.salon.name} time)`;
-        clashes.push(`${a.staff.firstName} ${a.staff.lastName}'s ${DAY_NAMES[a.dayOfWeek]} ${a.startTime}–${a.endTime} shift here overlaps their ${DAY_NAMES[b.dayOfWeek]} ${b.startTime}–${b.endTime} shift at ${b.salon.name}${clock}.`);
+        clashes.push(`${who(a)}'s ${DAY_NAMES[a.dayOfWeek]} ${a.startTime}–${a.endTime} shift here overlaps their ${DAY_NAMES[b.dayOfWeek]} ${b.startTime}–${b.endTime} shift at ${b.salon.name}${clock}.`);
       }
     }
   }
-  // Every one, for the lists; capped so a very large organization's reply stays small, with how many more
-  const MAX = 100, unique = [...new Set(clashes)];
-  return { clashes: unique.slice(0, MAX), more: Math.max(0, unique.length - MAX) };
+  // Every one (each pair of shifts once, so two people with the same name and hours are both listed), for the lists;
+  // `max` caps a warning's reply so it stays small (with how many more); the Schedules page asks for all of them
+  return { clashes: clashes.slice(0, max), more: Math.max(0, clashes.length - max) };
 }
 
 /** A normal refusal of a schedule save (not a fault): its message is safe to show as is. */

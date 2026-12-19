@@ -34,7 +34,7 @@ export function BranchMovedNotice(): null {
     const key = `${moved.from}>${salonId}`;
     if (toldFor.current !== key) {
       toldFor.current = key;
-      toast.info(movedMessage(moved), { id: "branch-moved", duration: 10_000 });
+      toast.info(movedMessage(moved), { id: "branch-moved", duration: 8_000 }); // a longer message
     }
     if (saving.current) return; // still saving; if it doesn't stick, the next session read still shows the move and it's tried again
     saving.current = true;
@@ -49,10 +49,14 @@ export function BranchMovedNotice(): null {
 /**
  * Saves the new branch in their sign-in, checking it stuck: a session read already on its way when it was saved
  * can write the old one back, so it's saved again (a few times at most) until a fresh read no longer shows the move.
+ * Only while that move is still the latest: once they've picked a branch themselves (the switcher), it stops.
  */
 export async function keep(salonId: string, update: (data: { salonId: string }) => Promise<unknown>): Promise<void> {
   for (let tries = 0; tries < 3; tries++) {
+    if (tries > 0) {
+      const now = (await getSession())?.user;
+      if (!now?.moved || now.salonId !== salonId) return; // it stuck, or a newer choice replaced it
+    }
     await update({ salonId });
-    if (!(await getSession())?.user?.moved) return;
   }
 }

@@ -68,4 +68,16 @@ describe("changes that count at every branch", () => {
     expect(await everyBranchRefusal({ ...me, isSuperAdmin: true }, { id: "me", firstName: "Me" })).toBeNull();
     expect(mockAccountRefusal).not.toHaveBeenCalled();
   });
+
+  it("inside a save, reads everything through it (for someone else, and for yourself)", async () => {
+    const tx = { salon: { findUnique: vi.fn(async () => ({ id: "north", parentSalonId: "main" })) }, userSalon: { findFirst: vi.fn(async () => ({ id: "us1" })) }, roleDefinition: { findMany: vi.fn() } };
+    mockAccountRefusal.mockResolvedValue(null);
+    await everyBranchRefusal(me, { id: "emma", firstName: "Emma" }, tx as never);
+    expect(mockAccountRefusal).toHaveBeenCalledWith(me, { id: "emma", firstName: "Emma" }, tx);
+    expect(await everyBranchRefusal(me, { id: "me", firstName: "Me" }, tx as never)).toBeNull();
+    expect(tx.salon.findUnique).toHaveBeenCalled();
+    expect(tx.userSalon.findFirst).toHaveBeenCalled();
+    expect(db.salon.findUnique).not.toHaveBeenCalled();
+    expect(db.userSalon.findFirst).not.toHaveBeenCalled();
+  });
 });

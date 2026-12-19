@@ -77,6 +77,47 @@ describe("StaffBranchesEditor", () => {
     expect(mockToastSuccess).toHaveBeenCalledWith("Sara is now Admin at South, and can be booked there.");
   });
 
+  it("keeps a role being picked when the page refreshes with another change (bookings switched off elsewhere)", () => {
+    const { rerender } = render(<StaffBranchesEditor userId="sara" personName="Sara" rows={rows} timezone="UTC" />);
+    const south = within(card("South"));
+    fireEvent.pointerDown(south.getByRole("combobox"), { button: 0, ctrlKey: false, pointerType: "mouse" });
+    fireEvent.click(screen.getByRole("option", { name: "Admin" }));
+    const refreshed = rows.map((r) => (r.salonId === "south" ? { ...r, membership: { ...r.membership!, isServiceProvider: false } } : r));
+    rerender(<StaffBranchesEditor userId="sara" personName="Sara" rows={refreshed} timezone="UTC" />);
+    expect(within(card("South")).getByRole("combobox").textContent).toContain("Admin"); // the draft stays
+    expect(within(card("South")).getByRole("switch").getAttribute("aria-checked")).toBe("false"); // the other field takes the new value
+  });
+
+  it("after its own save, a field it saved shows what's saved now, even if changed again meanwhile (no Save offered)", async () => {
+    const { rerender } = render(<StaffBranchesEditor userId="sara" personName="Sara" rows={rows} timezone="UTC" />);
+    const south = within(card("South"));
+    fireEvent.pointerDown(south.getByRole("combobox"), { button: 0, ctrlKey: false, pointerType: "mouse" });
+    fireEvent.click(screen.getByRole("option", { name: "Admin" }));
+    fireEvent.click(south.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(mockToastSuccess).toHaveBeenCalled());
+    // Someone else made her Staff again before the page refreshed: that's what's saved, so that's what shows
+    const refreshed = rows.map((r) => (r.salonId === "south" ? { ...r, membership: { ...r.membership!, isServiceProvider: false } } : r));
+    rerender(<StaffBranchesEditor userId="sara" personName="Sara" rows={refreshed} timezone="UTC" />);
+    expect(within(card("South")).getByRole("combobox").textContent).toContain("Staff");
+    expect(within(card("South")).queryByRole("button", { name: "Save" })).toBeNull();
+  });
+
+  it("a new pick made after its own save stays a draft when another change comes in later", async () => {
+    const { rerender } = render(<StaffBranchesEditor userId="sara" personName="Sara" rows={rows} timezone="UTC" />);
+    const pick = (name: string): void => {
+      fireEvent.pointerDown(within(card("South")).getByRole("combobox"), { button: 0, ctrlKey: false, pointerType: "mouse" });
+      fireEvent.click(screen.getByRole("option", { name }));
+    };
+    pick("Admin");
+    fireEvent.click(within(card("South")).getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(mockToastSuccess).toHaveBeenCalled());
+    const at = (roleId: string, isServiceProvider: boolean): StaffBranchRow[] => rows.map((r) => (r.salonId === "south" ? { ...r, membership: { ...r.membership!, roleId, isServiceProvider } } : r));
+    rerender(<StaffBranchesEditor userId="sara" personName="Sara" rows={at("r_admin", true)} timezone="UTC" />); // the save comes back
+    pick("Staff"); // a new draft
+    rerender(<StaffBranchesEditor userId="sara" personName="Sara" rows={at("r_admin", false)} timezone="UTC" />); // bookings switched off elsewhere
+    expect(within(card("South")).getByRole("combobox").textContent).toContain("Staff");
+  });
+
   it("can't be changed while a save is on its way, and can again if it's refused", async () => {
     let finish: (v: unknown) => void = () => {};
     mockSave.mockReturnValueOnce(new Promise((r) => { finish = r; }));
@@ -219,5 +260,13 @@ describe("StaffBranchesEditor", () => {
     fireEvent.click(within(card("North")).getByRole("checkbox"));
     await waitFor(() => expect(screen.getByText(/before removing Sara from North\. To reassign this booking, switch to North\./)).toBeTruthy());
     expect(screen.getByText("1 left to reassign")).toBeTruthy();
+  });
+
+  it("at another branch where you may not see appointments (only the count comes back), says who to ask instead", async () => {
+    mockUpcoming.mockResolvedValue({ success: true, data: { total: 2, hasMore: false, items: [], reassignTo: null, countOnly: true } });
+    const both = rows.map((r) => (r.salonId === "north" ? { ...r, membership: { roleId: "r_staff", roleName: "Staff", isServiceProvider: true } } : r));
+    render(<StaffBranchesEditor userId="sara" personName="Sara" rows={both} timezone="UTC" />);
+    fireEvent.click(within(card("North")).getByRole("checkbox"));
+    await waitFor(() => expect(screen.getByText(/before removing Sara from North\. Ask someone who can change appointments at North to reassign them\./)).toBeTruthy());
   });
 });

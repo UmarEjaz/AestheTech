@@ -59,12 +59,18 @@ describe("BranchMovedNotice", () => {
   });
 
   it("saves the branch again if a session read in flight wrote the old one back, and gives up after a few tries", async () => {
-    mockGetSession.mockResolvedValueOnce({ user: { moved } }).mockResolvedValueOnce({ user: { moved: null } });
+    mockGetSession.mockResolvedValueOnce({ user: { moved, salonId: "north" } }).mockResolvedValueOnce({ user: { moved: null, salonId: "north" } });
     await keep("north", mockUpdate);
     expect(mockUpdate).toHaveBeenCalledTimes(2);
     mockUpdate.mockClear();
-    mockGetSession.mockResolvedValue({ user: { moved } });
+    mockGetSession.mockResolvedValue({ user: { moved, salonId: "north" } });
     await keep("north", mockUpdate);
     expect(mockUpdate).toHaveBeenCalledTimes(3);
+  });
+
+  it("stops saving it once they've picked another branch themselves (the switcher's choice wins)", async () => {
+    mockGetSession.mockResolvedValue({ user: { moved, salonId: "uptown" } });
+    await keep("north", mockUpdate);
+    expect(mockUpdate).toHaveBeenCalledTimes(1);
   });
 });

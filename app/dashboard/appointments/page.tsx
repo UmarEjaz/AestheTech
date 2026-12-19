@@ -6,6 +6,7 @@ import { Plus } from "lucide-react";
 import Link from "next/link";
 import { Button } from "@/components/ui/button";
 import { AppointmentCalendar } from "@/components/appointments/appointment-calendar";
+import { StaffLoadWarning } from "@/components/appointments/staff-load-warning";
 import { getAppointmentsForCalendar, getStaffForAppointments } from "@/lib/actions/appointment";
 import { getSettings } from "@/lib/actions/settings";
 import { getWeekRange } from "@/lib/utils/timezone";
@@ -59,7 +60,7 @@ export default async function AppointmentsPage(): Promise<ReactElement> {
     }),
     getStaffForAppointments(),
   ]);
-  const staff = staffResult.success ? staffResult.data : [];
+  const staff = staffResult.success ? staffResult.data : null; // null: couldn't be loaded (said, with Try again)
 
   if (!appointmentsResult.success) {
     return (
@@ -102,6 +103,7 @@ export default async function AppointmentsPage(): Promise<ReactElement> {
           )}
         </div>
 
+        {!staff && <StaffLoadWarning />}
         {/* Calendar View */}
         <div className="rounded-lg border bg-card p-4">
           <AppointmentCalendar

@@ -53,7 +53,7 @@ const salaryConfigSelect = {
 export async function getSalaryConfigs(): Promise<ActionResult<SalaryConfigListItem[]>> {
   const authResult = await checkAuth("salary-config:view");
   if (!authResult) {
-    return { success: false, error: "Unauthorized" };
+    return { success: false, error: "You don't have permission to do this." };
   }
 
   try {
@@ -76,7 +76,7 @@ export async function getSalaryConfigs(): Promise<ActionResult<SalaryConfigListI
 export async function getSalaryConfig(id: string): Promise<ActionResult<SalaryConfigListItem>> {
   const authResult = await checkAuth("salary-config:view");
   if (!authResult) {
-    return { success: false, error: "Unauthorized" };
+    return { success: false, error: "You don't have permission to do this." };
   }
 
   try {
@@ -105,14 +105,14 @@ export async function getStaffCurrentConfig(
 ): Promise<ActionResult<SalaryConfigListItem | null>> {
   const authResult = await checkAuth("salary-config:view");
   if (!authResult) {
-    return { success: false, error: "Unauthorized" };
+    return { success: false, error: "You don't have permission to do this." };
   }
 
   try {
     // Operational reads are branch-scoped: callers must be on the same branch as the
     // requested salonId. To view a staff member's config at another branch, switch first.
     if (salonId !== authResult.salonId) {
-      return { success: false, error: "Unauthorized" };
+      return { success: false, error: "You don't have permission to do this." };
     }
 
     // "Effective as of today" in the salon timezone. effectiveDate is a date-only field stored
@@ -147,7 +147,7 @@ export async function createSalaryConfig(
 ): Promise<ActionResult<{ id: string }>> {
   const authResult = await checkAuth("salary-config:create");
   if (!authResult) {
-    return { success: false, error: "Unauthorized" };
+    return { success: false, error: "You don't have permission to do this." };
   }
 
   const validation = salaryConfigSchema.safeParse(data);
@@ -211,7 +211,7 @@ export async function updateSalaryConfig(
 ): Promise<ActionResult<{ id: string }>> {
   const authResult = await checkAuth("salary-config:update");
   if (!authResult) {
-    return { success: false, error: "Unauthorized" };
+    return { success: false, error: "You don't have permission to do this." };
   }
 
   const validation = salaryConfigSchema.safeParse(data);
@@ -295,7 +295,7 @@ export async function updateSalaryConfig(
 export async function toggleSalaryConfigActive(id: string): Promise<ActionResult<void>> {
   const authResult = await checkAuth("salary-config:update");
   if (!authResult) {
-    return { success: false, error: "Unauthorized" };
+    return { success: false, error: "You don't have permission to do this." };
   }
 
   try {
@@ -347,7 +347,7 @@ export async function toggleSalaryConfigActive(id: string): Promise<ActionResult
 export async function deleteSalaryConfig(id: string): Promise<ActionResult<void>> {
   const authResult = await checkAuth("salary-config:delete");
   if (!authResult) {
-    return { success: false, error: "Unauthorized" };
+    return { success: false, error: "You don't have permission to do this." };
   }
 
   try {
@@ -399,7 +399,7 @@ export async function getBranchStaff(): Promise<
 > {
   const authResult = await checkAuth("salary-config:view");
   if (!authResult) {
-    return { success: false, error: "Unauthorized" };
+    return { success: false, error: "You don't have permission to do this." };
   }
 
   try {
