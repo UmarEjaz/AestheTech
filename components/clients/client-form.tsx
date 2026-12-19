@@ -1,6 +1,6 @@
 "use client";
 
-import { useRef, useState } from "react";
+import { useRef, useState, type ReactElement } from "react";
 import { useRouter } from "next/navigation";
 import { useForm } from "react-hook-form";
 import { zodResolver } from "@hookform/resolvers/zod";
@@ -34,7 +34,7 @@ interface ClientFormProps {
   mode: "create" | "edit";
 }
 
-export function ClientForm({ client, mode }: ClientFormProps) {
+export function ClientForm({ client, mode }: ClientFormProps): ReactElement {
   const router = useRouter();
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [tagInput, setTagInput] = useState("");
@@ -64,7 +64,7 @@ export function ClientForm({ client, mode }: ClientFormProps) {
     },
   });
 
-  const addTag = () => {
+  const addTag = (): void => {
     const trimmed = tagInput.trim();
     if (trimmed && !tags.includes(trimmed)) {
       setTags([...tags, trimmed]);
@@ -72,18 +72,18 @@ export function ClientForm({ client, mode }: ClientFormProps) {
     }
   };
 
-  const removeTag = (tag: string) => {
+  const removeTag = (tag: string): void => {
     setTags(tags.filter((t) => t !== tag));
   };
 
-  const handleKeyDown = (e: React.KeyboardEvent) => {
+  const handleKeyDown = (e: React.KeyboardEvent): void => {
     if (e.key === "Enter") {
       e.preventDefault();
       addTag();
     }
   };
 
-  const handlePhotoUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+  const handlePhotoUpload = async (e: React.ChangeEvent<HTMLInputElement>): Promise<void> => {
     const file = e.target.files?.[0];
     if (!file) return;
 
@@ -118,7 +118,7 @@ export function ClientForm({ client, mode }: ClientFormProps) {
     }
   };
 
-  const onSubmit = async (data: ClientFormData) => {
+  const onSubmit = async (data: ClientFormData): Promise<void> => {
     if (isUploading) {
       toast.error("Please wait for the photo upload to finish");
       return;
@@ -411,7 +411,7 @@ export function ClientForm({ client, mode }: ClientFormProps) {
         </CardContent>
       </Card>
 
-      <div className="flex gap-4">
+      <div className="flex justify-end gap-4">
         <Button
           type="button"
           variant="outline"

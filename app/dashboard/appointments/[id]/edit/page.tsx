@@ -8,12 +8,14 @@ import { redirectAccessDenied } from "@/lib/redirect-access-denied";
 import { requireModule } from "@/lib/require-module";
 import { getActiveServices } from "@/lib/actions/service";
 import { prisma } from "@/lib/prisma";
+import type { ReactElement } from "react";
+import { activeMemberAt, bookableStaffAt, familiarStaffIds } from "@/lib/bookable-staff";
 
 interface PageProps {
   params: Promise<{ id: string }>;
 }
 
-export default async function EditAppointmentPage({ params }: PageProps) {
+export default async function EditAppointmentPage({ params }: PageProps): Promise<ReactElement> {
   const session = await auth();
 
   if (!session) {
@@ -58,13 +60,11 @@ export default async function EditAppointmentPage({ params }: PageProps) {
     getActiveServices(appointment.salonId),
     // Resolve providers via branch membership (UserSalon) so staff assigned to
     // this branch are included even when it isn't their home branch.
+    // ...plus whoever is on this booking or had it before, even if they no longer take new bookings
     prisma.userSalon.findMany({
-      where: {
-        salonId: appointment.salonId,
-        isActive: true,
-        user: { isActive: true, isServiceProvider: true },
-      },
+      where: { OR: [bookableStaffAt(appointment.salonId), { ...activeMemberAt(appointment.salonId), userId: { in: familiarStaffIds({ services: appointment.services.map((s) => ({ staffId: s.staff.id })), pastStaffIds: appointment.pastStaffIds }) } }] },
       select: {
+        isServiceProvider: true,
         user: { select: { id: true, firstName: true, lastName: true } },
       },
       distinct: ["userId"],
@@ -76,7 +76,7 @@ export default async function EditAppointmentPage({ params }: PageProps) {
     }),
   ]);
   const services = servicesResult.success ? servicesResult.data : [];
-  const staff = staffRows.map((row) => row.user);
+  const staff = staffRows.map((row) => ({ ...row.user, note: row.isServiceProvider ? undefined : "not taking new bookings" }));
   const timezone = settingsRow?.timezone || "UTC";
 
   return (

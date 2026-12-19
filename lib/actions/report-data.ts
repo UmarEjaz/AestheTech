@@ -57,7 +57,7 @@ export async function getReportData(params: {
 }): Promise<ActionResult<ReportData>> {
   const authResult = await checkAuthBasic();
   if (!authResult) {
-    return { success: false, error: "Unauthorized" };
+    return { success: false, error: "You don't have permission to do this." };
   }
 
   // Module gate: Reports must be enabled for this salon (effective super admin

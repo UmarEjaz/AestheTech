@@ -39,7 +39,7 @@ export async function getServices(params: ServiceSearchParams = {}): Promise<Act
 }>> {
   const authResult = await checkAuth("services:view");
   if (!authResult) {
-    return { success: false, error: "Unauthorized" };
+    return { success: false, error: "You don't have permission to do this." };
   }
 
   const { query, category, isActive = true, page = 1, limit = 12 } = params;
@@ -116,7 +116,7 @@ export async function getActiveServices(salonId?: string): Promise<ActionResult<
 }[]>> {
   const authResult = await checkAuth("services:view");
   if (!authResult) {
-    return { success: false, error: "Unauthorized" };
+    return { success: false, error: "You don't have permission to do this." };
   }
 
   try {
@@ -171,7 +171,7 @@ export async function getActiveServices(salonId?: string): Promise<ActionResult<
 export async function getService(id: string): Promise<ActionResult<ServiceListItem | null>> {
   const authResult = await checkAuth("services:view");
   if (!authResult) {
-    return { success: false, error: "Unauthorized" };
+    return { success: false, error: "You don't have permission to do this." };
   }
 
   try {
@@ -194,7 +194,7 @@ export async function getService(id: string): Promise<ActionResult<ServiceListIt
 export async function createService(data: ServiceFormData): Promise<ActionResult<{ id: string }>> {
   const authResult = await checkAuth("services:create");
   if (!authResult) {
-    return { success: false, error: "Unauthorized" };
+    return { success: false, error: "You don't have permission to do this." };
   }
 
   const validationResult = serviceSchema.safeParse(data);
@@ -231,6 +231,7 @@ export async function createService(data: ServiceFormData): Promise<ActionResult
     entityId: service.id,
     userId: authResult.userId,
     userRole: authResult.role,
+    salonId: authResult.salonId,
     details: { name: rest.name, price: rest.price, cost: cost ?? null, duration: rest.duration },
   });
 
@@ -243,7 +244,7 @@ export async function updateService(
 ): Promise<ActionResult> {
   const authResult = await checkAuth("services:update");
   if (!authResult) {
-    return { success: false, error: "Unauthorized" };
+    return { success: false, error: "You don't have permission to do this." };
   }
 
   const validationResult = serviceUpdateSchema.safeParse(data);
@@ -295,6 +296,7 @@ export async function updateService(
     entityId: id,
     userId: authResult.userId,
     userRole: authResult.role,
+    salonId: authResult.salonId,
     details: changes,
   });
 
@@ -305,7 +307,7 @@ export async function updateService(
 export async function deleteService(id: string): Promise<ActionResult> {
   const authResult = await checkAuth("services:delete");
   if (!authResult) {
-    return { success: false, error: "Unauthorized" };
+    return { success: false, error: "You don't have permission to do this." };
   }
 
   const service = await prisma.service.findFirst({
@@ -336,6 +338,7 @@ export async function deleteService(id: string): Promise<ActionResult> {
     entityId: id,
     userId: authResult.userId,
     userRole: authResult.role,
+    salonId: authResult.salonId,
     details: { name: service.name },
   });
 
@@ -346,7 +349,7 @@ export async function deleteService(id: string): Promise<ActionResult> {
 export async function restoreService(id: string): Promise<ActionResult> {
   const authResult = await checkAuth("services:delete");
   if (!authResult) {
-    return { success: false, error: "Unauthorized" };
+    return { success: false, error: "You don't have permission to do this." };
   }
 
   const service = await prisma.service.findFirst({
@@ -368,6 +371,7 @@ export async function restoreService(id: string): Promise<ActionResult> {
     entityId: id,
     userId: authResult.userId,
     userRole: authResult.role,
+    salonId: authResult.salonId,
     details: { name: service.name },
   });
 

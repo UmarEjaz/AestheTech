@@ -13,7 +13,13 @@ interface LogAuditParams {
   entityId?: string | null;
   userId: string;
   userRole: string;
-  salonId?: string | null;
+  /**
+   * Required, so no call can leave it out: it decides whose audit log shows the row. Use the salon
+   * whose data changed: usually the actor's branch, but the record's own branch when acting on another
+   * branch's record (a client, a staff assignment), and the main salon for organization-wide records
+   * (categories, a new branch). `null` only for platform-wide super-admin actions with no salon.
+   */
+  salonId: string | null;
   details?: Prisma.InputJsonValue | null;
   /**
    * Real super admin behind the action (AS_USER mode). Usually left unset — when
@@ -60,7 +66,7 @@ export async function logAudit(params: LogAuditParams): Promise<void> {
         entityId: params.entityId ?? null,
         userId: params.userId,
         userRole: params.userRole,
-        salonId: params.salonId ?? null,
+        salonId: params.salonId,
         details: params.details ?? undefined,
         impersonatorId,
         isPlatformAction,
@@ -107,15 +113,15 @@ export async function getAuditLogs(
   params: GetAuditLogsParams = {}
 ): Promise<ActionResult<{ logs: AuditLogEntry[]; total: number; page: number; pageSize: number }>> {
   const session = await auth();
-  if (!session?.user) return { success: false, error: "Unauthorized" };
-  if (!session.user.salonRole && !session.user.isSuperAdmin) return { success: false, error: "Unauthorized" };
+  if (!session?.user) return { success: false, error: "You don't have permission to do this." };
+  if (!session.user.salonRole && !session.user.isSuperAdmin) return { success: false, error: "You don't have permission to do this." };
 
   const roleId = session.user.salonRoleId ?? null;
   const salonId = session.user.salonId;
   const userId = session.user.id;
   const isSuperAdmin = session.user.isSuperAdmin === true;
   if (!await hasPermission(roleId, "audit:view", isSuperAdmin, salonId, userId)) {
-    return { success: false, error: "Unauthorized" };
+    return { success: false, error: "You don't have permission to do this." };
   }
 
   const page = params.page ?? 1;
@@ -190,15 +196,15 @@ export async function getAuditLogs(
  */
 export async function getAuditActions(branchFilter: "current" | "all" = "current"): Promise<ActionResult<string[]>> {
   const session = await auth();
-  if (!session?.user) return { success: false, error: "Unauthorized" };
-  if (!session.user.salonRole && !session.user.isSuperAdmin) return { success: false, error: "Unauthorized" };
+  if (!session?.user) return { success: false, error: "You don't have permission to do this." };
+  if (!session.user.salonRole && !session.user.isSuperAdmin) return { success: false, error: "You don't have permission to do this." };
 
   const roleId = session.user.salonRoleId ?? null;
   const salonId = session.user.salonId;
   const userId = session.user.id;
   const isSuperAdmin = session.user.isSuperAdmin === true;
   if (!await hasPermission(roleId, "audit:view", isSuperAdmin, salonId, userId)) {
-    return { success: false, error: "Unauthorized" };
+    return { success: false, error: "You don't have permission to do this." };
   }
 
   try {
@@ -229,15 +235,15 @@ export async function getAuditActions(branchFilter: "current" | "all" = "current
  */
 export async function getAuditEntityTypes(branchFilter: "current" | "all" = "current"): Promise<ActionResult<string[]>> {
   const session = await auth();
-  if (!session?.user) return { success: false, error: "Unauthorized" };
-  if (!session.user.salonRole && !session.user.isSuperAdmin) return { success: false, error: "Unauthorized" };
+  if (!session?.user) return { success: false, error: "You don't have permission to do this." };
+  if (!session.user.salonRole && !session.user.isSuperAdmin) return { success: false, error: "You don't have permission to do this." };
 
   const roleId = session.user.salonRoleId ?? null;
   const salonId = session.user.salonId;
   const userId = session.user.id;
   const isSuperAdmin = session.user.isSuperAdmin === true;
   if (!await hasPermission(roleId, "audit:view", isSuperAdmin, salonId, userId)) {
-    return { success: false, error: "Unauthorized" };
+    return { success: false, error: "You don't have permission to do this." };
   }
 
   try {

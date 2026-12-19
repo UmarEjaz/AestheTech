@@ -87,7 +87,7 @@ describe("createRefund", () => {
 
   it("refuses without the refund permission", async () => {
     mockCheckAuth.mockResolvedValueOnce(null);
-    expect(await createRefund(input)).toEqual({ success: false, error: "Unauthorized" });
+    expect(await createRefund(input)).toEqual({ success: false, error: "You don't have permission to do this." });
     expect(mockFindFirst).not.toHaveBeenCalled();
   });
 });

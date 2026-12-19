@@ -2,11 +2,14 @@
 
 import { revalidatePath } from "next/cache";
 import { prisma } from "@/lib/prisma";
-import { checkAuth, checkAuthBasic } from "@/lib/auth-helpers";
+import { auditActor } from "@/lib/effective-actor";
+import { checkAuth, checkAuthBasic, type AuthResult } from "@/lib/auth-helpers";
 import { hasPermission } from "@/lib/permissions";
 import {
   scheduleSchema,
   weekScheduleSchema,
+  ALL_DAYS_OFF_MESSAGE,
+  LAST_SHIFT_MESSAGE,
   ScheduleFormData,
   WeekScheduleFormData,
 } from "@/lib/validations/schedule";
@@ -14,6 +17,7 @@ import { Prisma, ShiftType } from "@prisma/client";
 import { ActionResult } from "@/lib/types";
 import { logAudit } from "./audit";
 import { isModuleEnabled } from "./modules";
+import { DAY_NAMES, timeToMinutes, checkScheduleConflictTx, assertNoClashElsewhere, lockStaffSchedule, ScheduleRefusal, shiftsOverlappingElsewhere } from "@/lib/schedule-conflicts";
 
 // Include relations for schedule list
 const scheduleListInclude = Prisma.validator<Prisma.ScheduleInclude>()({
@@ -23,8 +27,6 @@ const scheduleListInclude = Prisma.validator<Prisma.ScheduleInclude>()({
       firstName: true,
       lastName: true,
       email: true,
-      roleDefinitionId: true,
-      roleDefinition: { select: { name: true } },
     },
   },
 });
@@ -33,17 +35,6 @@ export type ScheduleListItem = Prisma.ScheduleGetPayload<{
   include: typeof scheduleListInclude;
 }>;
 
-// Day names for internal use
-const DAY_NAMES = [
-  "Sunday",
-  "Monday",
-  "Tuesday",
-  "Wednesday",
-  "Thursday",
-  "Friday",
-  "Saturday",
-];
-
 // Get all schedules (optionally filtered by staff)
 export async function getSchedules(params: {
   staffId?: string;
@@ -51,7 +42,7 @@ export async function getSchedules(params: {
 } = {}): Promise<ActionResult<ScheduleListItem[]>> {
   const authResult = await checkAuth("schedules:view");
   if (!authResult) {
-    return { success: false, error: "Unauthorized" };
+    return { success: false, error: "You don't have permission to do this." };
   }
 
   const { staffId, dayOfWeek } = params;
@@ -80,7 +71,7 @@ export async function getSchedules(params: {
 export async function getStaffSchedule(staffId: string): Promise<ActionResult<ScheduleListItem[]>> {
   const authResult = await checkAuth("schedules:view");
   if (!authResult) {
-    return { success: false, error: "Unauthorized" };
+    return { success: false, error: "You don't have permission to do this." };
   }
 
   try {
@@ -101,7 +92,7 @@ export async function getStaffSchedule(staffId: string): Promise<ActionResult<Sc
 export async function getSchedule(id: string): Promise<ActionResult<ScheduleListItem>> {
   const authResult = await checkAuth("schedules:view");
   if (!authResult) {
-    return { success: false, error: "Unauthorized" };
+    return { success: false, error: "You don't have permission to do this." };
   }
 
   try {
@@ -121,52 +112,22 @@ export async function getSchedule(id: string): Promise<ActionResult<ScheduleList
   }
 }
 
-// Check for schedule time overlap — accepts a Prisma transaction client for atomic operations
-async function checkScheduleConflictTx(
-  tx: Prisma.TransactionClient,
-  staffId: string,
-  dayOfWeek: number,
-  startTime: string,
-  endTime: string,
-  excludeId?: string
-): Promise<{ hasConflict: boolean; conflictWith?: string }> {
-  const startMinutes = timeToMinutes(startTime);
-  const endMinutes = timeToMinutes(endTime);
-
-  const existing = await tx.schedule.findMany({
-    where: {
-      staffId,
-      dayOfWeek,
-      ...(excludeId && { id: { not: excludeId } }),
-    },
-  });
-
-  for (const schedule of existing) {
-    const existStart = timeToMinutes(schedule.startTime);
-    const existEnd = timeToMinutes(schedule.endTime);
-
-    // Check overlap: two ranges overlap if start < otherEnd AND end > otherStart
-    if (startMinutes < existEnd && endMinutes > existStart) {
-      return {
-        hasConflict: true,
-        conflictWith: `${schedule.startTime} - ${schedule.endTime} on ${DAY_NAMES[dayOfWeek]}`,
-      };
-    }
-  }
-
-  return { hasConflict: false };
+/** True for an active staff member who belongs to this salon, not just any user in any salon. */
+async function isActiveStaffHere(staffId: string, salonId: string, db: Prisma.TransactionClient = prisma): Promise<boolean> {
+  return (await db.user.count({ where: { id: staffId, isActive: true, isSuperAdmin: false, userSalons: { some: { salonId, isActive: true } } } })) > 0;
 }
 
-function timeToMinutes(time: string): number {
-  const [h, m] = time.split(":").map(Number);
-  return h * 60 + m;
+/** Checked again under the person's shift lock: a removal from this branch (which takes the same lock to clear
+ *  their shifts here) may have finished since the first check, and must not be followed by new shifts here. */
+async function assertStillHere(tx: Prisma.TransactionClient, staffId: string, salonId: string): Promise<void> {
+  if (!(await isActiveStaffHere(staffId, salonId, tx))) throw new ScheduleRefusal("Staff member not found or inactive");
 }
 
 // Create a single schedule entry
 export async function createSchedule(data: ScheduleFormData): Promise<ActionResult<ScheduleListItem>> {
   const authResult = await checkAuth("schedules:create");
   if (!authResult) {
-    return { success: false, error: "Unauthorized" };
+    return { success: false, error: "You don't have permission to do this." };
   }
 
   const validationResult = scheduleSchema.safeParse(data);
@@ -177,24 +138,19 @@ export async function createSchedule(data: ScheduleFormData): Promise<ActionResu
   const { staffId, dayOfWeek, startTime, endTime, shiftType, isAvailable } = validationResult.data;
 
   try {
-    // Verify staff exists
-    const staff = await prisma.user.findUnique({
-      where: { id: staffId },
-      select: { isActive: true },
-    });
-
-    if (!staff || !staff.isActive) {
+    if (!(await isActiveStaffHere(staffId, authResult.salonId))) {
       return { success: false, error: "Staff member not found or inactive" };
     }
 
     // Atomic conflict check + create inside a transaction
     const schedule = await prisma.$transaction(async (tx) => {
-      const conflict = await checkScheduleConflictTx(tx, staffId, dayOfWeek, startTime, endTime);
+      const conflict = await checkScheduleConflictTx(tx, authResult.salonId, staffId, dayOfWeek, startTime, endTime, undefined, isAvailable); // takes their lock
       if (conflict.hasConflict) {
-        throw new Error(`Schedule overlaps with existing shift (${conflict.conflictWith})`);
+        throw new ScheduleRefusal(`Schedule overlaps with existing shift (${conflict.conflictWith})`);
       }
+      await assertStillHere(tx, staffId, authResult.salonId);
 
-      return tx.schedule.create({
+      const created = await tx.schedule.create({
         data: {
           salonId: authResult.salonId,
           staffId,
@@ -206,23 +162,24 @@ export async function createSchedule(data: ScheduleFormData): Promise<ActionResu
         },
         include: scheduleListInclude,
       });
+      await assertWorkingWeekLeft(tx, staffId, authResult.salonId, false); // a lone day off would leave them never bookable
+      return created;
     });
 
     await logAudit({
       action: "SCHEDULE_CREATED",
       entityType: "Schedule",
       entityId: schedule.id,
-      userId: authResult.userId,
-      userRole: authResult.role,
+      ...auditActor(authResult),
       details: { staffId, dayOfWeek, startTime, endTime, shiftType },
     });
 
     revalidatePath("/dashboard/schedules");
     return { success: true, data: schedule };
   } catch (error) {
+    if (error instanceof ScheduleRefusal) return { success: false, error: error.message }; // a normal refusal, not a fault
     console.error("Error creating schedule:", error);
-    const message = error instanceof Error ? error.message : "Failed to create schedule";
-    return { success: false, error: message };
+    return { success: false, error: "Failed to create schedule" };
   }
 }
 
@@ -233,7 +190,7 @@ export async function updateSchedule(
 ): Promise<ActionResult<ScheduleListItem>> {
   const authResult = await checkAuth("schedules:update");
   if (!authResult) {
-    return { success: false, error: "Unauthorized" };
+    return { success: false, error: "You don't have permission to do this." };
   }
 
   const validationResult = scheduleSchema.safeParse(data);
@@ -246,21 +203,24 @@ export async function updateSchedule(
   try {
     // Atomic conflict check + update inside a transaction
     const schedule = await prisma.$transaction(async (tx) => {
+      // Whose shift it is, then their lock, then the shift again: another save may have changed it meanwhile.
+      const owner = await tx.schedule.findUnique({ where: { id, salonId: authResult.salonId }, select: { staffId: true } });
+      if (owner) await lockStaffSchedule(tx, owner.staffId);
       const existing = await tx.schedule.findUnique({
-        where: { id },
+        where: { id, salonId: authResult.salonId },
       });
 
       if (!existing) {
-        throw new Error("Schedule not found");
+        throw new ScheduleRefusal("Schedule not found");
       }
 
-      const conflict = await checkScheduleConflictTx(tx, existing.staffId, existing.dayOfWeek, startTime, endTime, id);
+      const conflict = await checkScheduleConflictTx(tx, authResult.salonId, existing.staffId, existing.dayOfWeek, startTime, endTime, id, isAvailable); // turning it back on is checked here
       if (conflict.hasConflict) {
-        throw new Error(`Schedule overlaps with existing shift (${conflict.conflictWith})`);
+        throw new ScheduleRefusal(`Schedule overlaps with existing shift (${conflict.conflictWith})`);
       }
 
-      return tx.schedule.update({
-        where: { id },
+      const updated = await tx.schedule.update({
+        where: { id, salonId: authResult.salonId },
         data: {
           startTime,
           endTime,
@@ -269,93 +229,90 @@ export async function updateSchedule(
         },
         include: scheduleListInclude,
       });
+      await assertWorkingWeekLeft(tx, existing.staffId, authResult.salonId); // e.g. "Mark Off" on their last working day
+      return updated;
     });
 
     await logAudit({
       action: "SCHEDULE_UPDATED",
       entityType: "Schedule",
       entityId: id,
-      userId: authResult.userId,
-      userRole: authResult.role,
+      ...auditActor(authResult),
       details: { startTime, endTime, shiftType },
     });
 
     revalidatePath("/dashboard/schedules");
     return { success: true, data: schedule };
   } catch (error) {
+    if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === "P2025") return { success: false, error: "Schedule not found" }; // deleted meanwhile
+    if (error instanceof ScheduleRefusal) return { success: false, error: error.message }; // a normal refusal, not a fault
     console.error("Error updating schedule:", error);
-    const message = error instanceof Error ? error.message : "Failed to update schedule";
-    return { success: false, error: message };
+    return { success: false, error: "Failed to update schedule" };
   }
+}
+
+/**
+ * The one rule every shift save ends with: checked on their week here as it will be saved (inside the save, after
+ * the change), so it holds however the change was made, today's buttons or a new one. Someone with hours here
+ * keeps a working day: no shifts at all would mean "no hours set" (bookable any time the salon is open), and only
+ * days off would mean never bookable. `hadShifts`: they had shifts here before this save.
+ */
+async function assertWorkingWeekLeft(tx: Prisma.TransactionClient, staffId: string, salonId: string, hadShifts = true): Promise<void> {
+  const left = await tx.schedule.findMany({ where: { staffId, salonId }, select: { isAvailable: true } });
+  if (left.length === 0) {
+    if (hadShifts) throw new ScheduleRefusal(LAST_SHIFT_MESSAGE);
+    return;
+  }
+  if (!left.some((x) => x.isAvailable)) throw new ScheduleRefusal(ALL_DAYS_OFF_MESSAGE);
 }
 
 // Delete a schedule entry
 export async function deleteSchedule(id: string): Promise<ActionResult<void>> {
   const authResult = await checkAuth("schedules:delete");
   if (!authResult) {
-    return { success: false, error: "Unauthorized" };
+    return { success: false, error: "You don't have permission to do this." };
   }
 
   try {
-    const schedule = await prisma.schedule.delete({
-      where: { id },
-      select: { staffId: true, dayOfWeek: true, startTime: true, endTime: true },
+    const schedule = await prisma.$transaction(async (tx) => {
+      const row = await tx.schedule.findUniqueOrThrow({ where: { id, salonId: authResult.salonId }, select: { id: true, staffId: true, isAvailable: true } });
+      await lockStaffSchedule(tx, row.staffId); // two removals at once can't both pass the check below
+      const deleted = await tx.schedule.delete({
+        where: { id, salonId: authResult.salonId },
+        select: { staffId: true, dayOfWeek: true, startTime: true, endTime: true },
+      });
+      await assertWorkingWeekLeft(tx, row.staffId, authResult.salonId);
+      return deleted;
     });
 
     await logAudit({
       action: "SCHEDULE_DELETED",
       entityType: "Schedule",
       entityId: id,
-      userId: authResult.userId,
-      userRole: authResult.role,
+      ...auditActor(authResult),
       details: { staffId: schedule.staffId, dayOfWeek: schedule.dayOfWeek },
     });
 
     revalidatePath("/dashboard/schedules");
     return { success: true, data: undefined };
   } catch (error) {
+    if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === "P2025") return { success: false, error: "Schedule not found" };
+    if (error instanceof ScheduleRefusal) return { success: false, error: error.message }; // a normal refusal, not a fault
     console.error("Error deleting schedule:", error);
     return { success: false, error: "Failed to delete schedule" };
   }
 }
 
-// Toggle availability for a schedule
-export async function toggleScheduleAvailability(id: string): Promise<ActionResult<ScheduleListItem>> {
-  const authResult = await checkAuth("schedules:update");
-  if (!authResult) {
-    return { success: false, error: "Unauthorized" };
-  }
-
+/** For the Schedules page: the shifts here that overlap shifts at another branch (after a timezone change), worked out fresh each time. */
+export async function getShiftOverlaps(): Promise<ActionResult<{ clashes: string[]; more: number }>> {
+  const authResult = await checkAuth("schedules:view");
+  if (!authResult) return { success: false, error: "You don't have permission to do this." };
   try {
-    const existing = await prisma.schedule.findUnique({
-      where: { id },
-      select: { isAvailable: true },
-    });
-
-    if (!existing) {
-      return { success: false, error: "Schedule not found" };
-    }
-
-    const rawSchedule = await prisma.schedule.update({
-      where: { id },
-      data: { isAvailable: !existing.isAvailable },
-      include: scheduleListInclude,
-    });
-
-    await logAudit({
-      action: "SCHEDULE_AVAILABILITY_TOGGLED",
-      entityType: "Schedule",
-      entityId: id,
-      userId: authResult.userId,
-      userRole: authResult.role,
-      details: { isAvailable: !existing.isAvailable },
-    });
-
-    revalidatePath("/dashboard/schedules");
-    return { success: true, data: rawSchedule };
+    const settings = await prisma.settings.findUnique({ where: { salonId: authResult.salonId }, select: { timezone: true } });
+    return { success: true, data: await shiftsOverlappingElsewhere(prisma, authResult.salonId, settings?.timezone || "UTC", { max: Infinity }) }; // all of them, to fix
   } catch (error) {
-    console.error("Error toggling availability:", error);
-    return { success: false, error: "Failed to toggle availability" };
+    console.error("Error checking shifts that overlap another branch:", error);
+    return { success: false, error: "Couldn't check for overlapping shifts" };
   }
 }
 
@@ -378,19 +335,18 @@ export async function getStaffWithSchedules(): Promise<ActionResult<{
 }[]>> {
   const authResult = await checkAuth("schedules:view");
   if (!authResult) {
-    return { success: false, error: "Unauthorized" };
+    return { success: false, error: "You don't have permission to do this." };
   }
 
   try {
     // Resolve staff via branch membership (UserSalon). `User.salonId` is volatile (it's
     // the user's last-used branch), so it can't be used to determine who works here.
-    // Pulling the role from UserSalon also gives us this user's role AT THIS BRANCH
-    // (which can differ from their primary `User.roleDefinitionId`).
+    // Pulling the role from UserSalon also gives us this user's role AT THIS BRANCH.
     const userSalons = await prisma.userSalon.findMany({
       where: {
         salonId: authResult.salonId,
         isActive: true,
-        user: { isActive: true },
+        user: { isActive: true, isSuperAdmin: false },
       },
       select: {
         user: {
@@ -436,11 +392,49 @@ export async function getStaffWithSchedules(): Promise<ActionResult<{
   }
 }
 
-// Set entire week schedule for a staff member (bulk replace)
+/** Asked first by the week saves, so someone with no say over schedules learns nothing and holds no lock. */
+async function mayChangeSchedules(auth: AuthResult): Promise<boolean> {
+  for (const permission of ["schedules:create", "schedules:update", "schedules:delete"]) {
+    if (await hasPermission(auth.roleId || null, permission, auth.isSuperAdmin, auth.salonId, auth.userId)) return true;
+  }
+  return false;
+}
+
+/**
+ * Replacing a person's week needs "update" for days they already have a shift here, "create" for new days,
+ * and "delete" for days that lose their shifts. Which days those are is read inside the save, after their
+ * lock, so a save that finished while this one waited counts. Throws a ScheduleRefusal naming what's missing.
+ */
+type SchedulePermissions = { update: boolean; create: boolean; delete: boolean };
+
+/**
+ * Asked before the save opens: the permission check reads the database on its own connection, and waiting for one
+ * from inside the save could stall it when only one connection is free.
+ */
+async function schedulePermissions(auth: AuthResult): Promise<SchedulePermissions> {
+  const can = (permission: string): Promise<boolean> => hasPermission(auth.roleId || null, permission, auth.isSuperAdmin, auth.salonId, auth.userId);
+  const [update, create, del] = await Promise.all([can("schedules:update"), can("schedules:create"), can("schedules:delete")]);
+  return { update, create, delete: del };
+}
+
+function assertWeekSavePermitted(
+  current: ReadonlyArray<{ dayOfWeek: number }>,
+  perms: SchedulePermissions,
+  shifts: ReadonlyArray<{ dayOfWeek: number }>
+): void {
+  const haveDays = new Set(current.map((s) => s.dayOfWeek));
+  const missing: string[] = [];
+  if (shifts.some((s) => haveDays.has(s.dayOfWeek)) && !perms.update) missing.push("update schedules");
+  if (shifts.some((s) => !haveDays.has(s.dayOfWeek)) && !perms.create) missing.push("create schedules");
+  const dropped = [...haveDays].some((day) => !shifts.some((s) => s.dayOfWeek === day));
+  if (dropped && !perms.delete) missing.push("delete schedules");
+  if (missing.length > 0) throw new ScheduleRefusal(`You don't have permission to ${missing.join(", ").replace(/, ([^,]*)$/, " and $1")}`);
+}
+
 export async function setWeekSchedule(data: WeekScheduleFormData): Promise<ActionResult<ScheduleListItem[]>> {
   const authResult = await checkAuthBasic();
   if (!authResult) {
-    return { success: false, error: "Unauthorized" };
+    return { success: false, error: "You don't have permission to do this." };
   }
   if (!authResult.isSuperAdmin && !(await isModuleEnabled(authResult.salonId, "schedules"))) {
     return { success: false, error: "Schedules is not enabled for this salon." };
@@ -452,30 +446,8 @@ export async function setWeekSchedule(data: WeekScheduleFormData): Promise<Actio
   }
 
   const { staffId, schedules } = validationResult.data;
-
-  // Determine required permissions based on existing schedules
-  const existingSchedules = await prisma.schedule.findMany({
-    where: { staffId, salonId: authResult.salonId },
-    select: { dayOfWeek: true },
-  });
-  const existingDays = new Set(existingSchedules.map((s) => s.dayOfWeek));
-  const newDays = new Set(schedules.map((s) => s.dayOfWeek));
-
-  const hasOverlap = [...newDays].some((d) => existingDays.has(d));
-  const hasNew = [...newDays].some((d) => !existingDays.has(d)) || existingDays.size === 0;
-
-  const missingPerms: string[] = [];
-  if (hasOverlap) {
-    const canUpdate = await hasPermission(authResult.roleId || null, "schedules:update", authResult.isSuperAdmin, authResult.salonId, authResult.userId);
-    if (!canUpdate) missingPerms.push("update schedules");
-  }
-  if (hasNew) {
-    const canCreate = await hasPermission(authResult.roleId || null, "schedules:create", authResult.isSuperAdmin, authResult.salonId, authResult.userId);
-    if (!canCreate) missingPerms.push("create schedules");
-  }
-
-  if (missingPerms.length > 0) {
-    return { success: false, error: `You don't have permission to ${missingPerms.join(" and ")}` };
+  if (!(await mayChangeSchedules(authResult))) {
+    return { success: false, error: "You don't have permission to change schedules" };
   }
 
   // Check for intra-batch overlaps
@@ -496,19 +468,20 @@ export async function setWeekSchedule(data: WeekScheduleFormData): Promise<Actio
   }
 
   try {
-    const staff = await prisma.user.findUnique({
-      where: { id: staffId },
-      select: { isActive: true },
-    });
-
-    if (!staff || !staff.isActive) {
+    if (!(await isActiveStaffHere(staffId, authResult.salonId))) {
       return { success: false, error: "Staff member not found or inactive" };
     }
 
+    const perms = await schedulePermissions(authResult);
     const createdSchedules = await prisma.$transaction(async (tx) => {
+      await lockStaffSchedule(tx, staffId); // first, before touching their shifts
+      await assertStillHere(tx, staffId, authResult.salonId);
+      // Which days they have now is read under the lock, so the check matches what's replaced
+      assertWeekSavePermitted(await tx.schedule.findMany({ where: { staffId, salonId: authResult.salonId }, select: { dayOfWeek: true } }), perms, schedules);
       await tx.schedule.deleteMany({
         where: { staffId, salonId: authResult.salonId },
       });
+      await assertNoClashElsewhere(tx, authResult.salonId, staffId, schedules);
 
       const results: ScheduleListItem[] = [];
       for (const schedule of schedules) {
@@ -526,23 +499,23 @@ export async function setWeekSchedule(data: WeekScheduleFormData): Promise<Actio
         });
         results.push(created);
       }
+      await assertWorkingWeekLeft(tx, staffId, authResult.salonId);
       return results;
     });
 
     await logAudit({
       action: "WEEK_SCHEDULE_SET",
       entityType: "Schedule",
-      userId: authResult.userId,
-      userRole: authResult.role,
+      ...auditActor(authResult),
       details: { staffId, shiftsCount: createdSchedules.length },
     });
 
     revalidatePath("/dashboard/schedules");
     return { success: true, data: createdSchedules };
   } catch (error) {
+    if (error instanceof ScheduleRefusal) return { success: false, error: error.message }; // a normal mistake, not a fault
     console.error("Error setting week schedule:", error);
-    const message = error instanceof Error ? error.message : "Failed to set week schedule";
-    return { success: false, error: message };
+    return { success: false, error: "Failed to set week schedule" };
   }
 }
 
@@ -553,10 +526,14 @@ export async function copySchedule(
 ): Promise<ActionResult<ScheduleListItem[]>> {
   const authResult = await checkAuthBasic();
   if (!authResult) {
-    return { success: false, error: "Unauthorized" };
+    return { success: false, error: "You don't have permission to do this." };
   }
   if (!authResult.isSuperAdmin && !(await isModuleEnabled(authResult.salonId, "schedules"))) {
     return { success: false, error: "Schedules is not enabled for this salon." };
+  }
+
+  if (!(await mayChangeSchedules(authResult))) {
+    return { success: false, error: "You don't have permission to change schedules" };
   }
 
   try {
@@ -568,39 +545,22 @@ export async function copySchedule(
     if (sourceSchedules.length === 0) {
       return { success: false, error: "Source staff has no schedules to copy" };
     }
-
-    // Determine required permissions based on target staff's existing schedules
-    const existingSchedules = await prisma.schedule.findMany({
-      where: { staffId: toStaffId, salonId: authResult.salonId },
-      select: { dayOfWeek: true },
-    });
-    const existingDays = new Set(existingSchedules.map((s) => s.dayOfWeek));
-    const sourceDays = new Set(sourceSchedules.map((s) => s.dayOfWeek));
-
-    const hasOverlap = [...sourceDays].some((d) => existingDays.has(d));
-    const hasNew = [...sourceDays].some((d) => !existingDays.has(d)) || existingDays.size === 0;
-
-    const missingPerms: string[] = [];
-    if (hasOverlap) {
-      const canUpdate = await hasPermission(authResult.roleId || null, "schedules:update", authResult.isSuperAdmin, authResult.salonId, authResult.userId);
-      if (!canUpdate) missingPerms.push("update schedules");
-    }
-    if (hasNew) {
-      const canCreate = await hasPermission(authResult.roleId || null, "schedules:create", authResult.isSuperAdmin, authResult.salonId, authResult.userId);
-      if (!canCreate) missingPerms.push("create schedules");
-    }
-
-    if (missingPerms.length > 0) {
-      return { success: false, error: `You don't have permission to ${missingPerms.join(" and ")}` };
+    if (!(await isActiveStaffHere(toStaffId, authResult.salonId))) {
+      return { success: false, error: "Staff member not found or inactive" };
     }
 
     // Atomic delete + copy inside a transaction
+    const perms = await schedulePermissions(authResult);
     const copiedSchedules = await prisma.$transaction(async (tx) => {
+      await lockStaffSchedule(tx, toStaffId); // first, before touching their shifts
+      await assertStillHere(tx, toStaffId, authResult.salonId);
+      assertWeekSavePermitted(await tx.schedule.findMany({ where: { staffId: toStaffId, salonId: authResult.salonId }, select: { dayOfWeek: true } }), perms, sourceSchedules);
       await tx.schedule.deleteMany({
         where: { staffId: toStaffId, salonId: authResult.salonId },
       });
+      await assertNoClashElsewhere(tx, authResult.salonId, toStaffId, sourceSchedules);
 
-      return Promise.all(
+      const copied = await Promise.all(
         sourceSchedules.map((schedule) =>
           tx.schedule.create({
             data: {
@@ -616,19 +576,21 @@ export async function copySchedule(
           })
         )
       );
+      await assertWorkingWeekLeft(tx, toStaffId, authResult.salonId);
+      return copied;
     });
 
     await logAudit({
       action: "SCHEDULE_COPIED",
       entityType: "Schedule",
-      userId: authResult.userId,
-      userRole: authResult.role,
+      ...auditActor(authResult),
       details: { fromStaffId, toStaffId, shiftsCount: copiedSchedules.length },
     });
 
     revalidatePath("/dashboard/schedules");
     return { success: true, data: copiedSchedules };
   } catch (error) {
+    if (error instanceof ScheduleRefusal) return { success: false, error: error.message };
     console.error("Error copying schedule:", error);
     return { success: false, error: "Failed to copy schedule" };
   }
@@ -641,7 +603,7 @@ export async function reassignSchedule(
 ): Promise<ActionResult<ScheduleListItem>> {
   const authResult = await checkAuth("schedules:update");
   if (!authResult) {
-    return { success: false, error: "Unauthorized" };
+    return { success: false, error: "You don't have permission to do this." };
   }
 
   if (newDayOfWeek < 0 || newDayOfWeek > 6) {
@@ -651,28 +613,33 @@ export async function reassignSchedule(
   try {
     // Atomic conflict check + update inside a transaction
     const schedule = await prisma.$transaction(async (tx) => {
+      // Whose shift it is, then their lock, then the shift again: another save may have changed it meanwhile.
+      const owner = await tx.schedule.findUnique({ where: { id, salonId: authResult.salonId }, select: { staffId: true } });
+      if (owner) await lockStaffSchedule(tx, owner.staffId);
       const existing = await tx.schedule.findUnique({
-        where: { id },
+        where: { id, salonId: authResult.salonId },
       });
 
       if (!existing) {
-        throw new Error("Schedule not found");
+        throw new ScheduleRefusal("Schedule not found");
       }
 
       const conflict = await checkScheduleConflictTx(
         tx,
+        authResult.salonId,
         existing.staffId,
         newDayOfWeek,
         existing.startTime,
         existing.endTime,
-        id
+        id,
+        existing.isAvailable
       );
       if (conflict.hasConflict) {
-        throw new Error(`Cannot move: overlaps with existing shift (${conflict.conflictWith})`);
+        throw new ScheduleRefusal(`Cannot move: overlaps with existing shift (${conflict.conflictWith})`);
       }
 
       return tx.schedule.update({
-        where: { id },
+        where: { id, salonId: authResult.salonId },
         data: { dayOfWeek: newDayOfWeek },
         include: scheduleListInclude,
       });
@@ -682,17 +649,17 @@ export async function reassignSchedule(
       action: "SCHEDULE_REASSIGNED",
       entityType: "Schedule",
       entityId: id,
-      userId: authResult.userId,
-      userRole: authResult.role,
+      ...auditActor(authResult),
       details: { newDayOfWeek },
     });
 
     revalidatePath("/dashboard/schedules");
     return { success: true, data: schedule };
   } catch (error) {
+    if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === "P2025") return { success: false, error: "Schedule not found" }; // deleted meanwhile
+    if (error instanceof ScheduleRefusal) return { success: false, error: error.message }; // a normal refusal, not a fault
     console.error("Error reassigning schedule:", error);
-    const message = error instanceof Error ? error.message : "Failed to reassign schedule";
-    return { success: false, error: message };
+    return { success: false, error: "Failed to reassign schedule" };
   }
 }
 
@@ -706,7 +673,7 @@ export async function getAvailabilityForDate(date: Date): Promise<ActionResult<{
 }[]>> {
   const authResult = await checkAuth("schedules:view");
   if (!authResult) {
-    return { success: false, error: "Unauthorized" };
+    return { success: false, error: "You don't have permission to do this." };
   }
 
   const dayOfWeek = date.getDay();

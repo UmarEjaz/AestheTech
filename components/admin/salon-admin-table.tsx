@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, type ReactElement } from "react";
 import Link from "next/link";
 import { Search, Loader2, ChevronLeft, ChevronRight } from "lucide-react";
 import { Input } from "@/components/ui/input";
@@ -24,17 +24,17 @@ import {
 import { SalonImpersonationActions } from "@/components/admin/salon-impersonation-actions";
 import { getSalons, type SalonListItem } from "@/lib/actions/salon";
 
-function statusVariant(status: string) {
+function statusVariant(status: string): "success" | "warning" | "destructive" | "secondary" {
   switch (status) {
     case "ACTIVE":
-      return "success" as const;
+      return "success";
     case "TRIAL":
-      return "warning" as const;
+      return "warning";
     case "SUSPENDED":
     case "CANCELLED":
-      return "destructive" as const;
+      return "destructive";
     default:
-      return "secondary" as const;
+      return "secondary";
   }
 }
 
@@ -52,7 +52,7 @@ export function SalonAdminTable({
   initialPage,
   initialTotalPages,
   pageSize,
-}: SalonAdminTableProps) {
+}: SalonAdminTableProps): ReactElement {
   const [salons, setSalons] = useState(initialSalons);
   const [total, setTotal] = useState(initialTotal);
   const [page, setPage] = useState(initialPage);
@@ -63,7 +63,7 @@ export function SalonAdminTable({
   const firstRender = useRef(true);
   const requestIdRef = useRef(0);
 
-  async function load(q: string, p: number, size: number = perPage) {
+  async function load(q: string, p: number, size: number = perPage): Promise<void> {
     const requestId = ++requestIdRef.current;
     setLoading(true);
     const res = await getSalons({ query: q.trim() || undefined, page: p, limit: size });
@@ -181,7 +181,7 @@ export function SalonAdminTable({
                 <TableCell className="hidden md:table-cell">
                   {salon.subscriptionPlan ?? <span className="text-muted-foreground">--</span>}
                 </TableCell>
-                <TableCell className="hidden md:table-cell">{salon._count.users}</TableCell>
+                <TableCell className="hidden md:table-cell">{salon._count.userSalons}</TableCell>
                 <TableCell className="hidden lg:table-cell text-muted-foreground">
                   {new Date(salon.createdAt).toLocaleDateString()}
                 </TableCell>

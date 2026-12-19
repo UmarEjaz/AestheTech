@@ -1,0 +1,46 @@
+import "server-only";
+import { Prisma } from "@prisma/client";
+import { prisma } from "@/lib/prisma";
+import { activeMemberAt, bookableStaffAt } from "@/lib/bookable-staff";
+
+export const NOT_A_PROVIDER = "Staff member not found, inactive, or doesn't take bookings";
+
+/**
+ * Checks every staff id is someone who can be booked at the branch: works there, active, and takes bookings
+ * there. `familiar` = who is on, or had, the booking being changed: they may stay on or go back to it even if
+ * they no longer take new bookings, as long as they still work at the branch. Used by single bookings and
+ * repeat bookings alike, so both follow the same rule.
+ */
+export async function verifyStaffProviders(
+  staffIds: string[],
+  salonId: string,
+  familiar: string[] = []
+): Promise<{ ok: true } | { ok: false; error: string }> {
+  const valid = await prisma.userSalon.findMany({
+    where: { userId: { in: staffIds }, ...(familiar.length > 0 ? { OR: [bookableStaffAt(salonId), { ...activeMemberAt(salonId), userId: { in: familiar } }] } : bookableStaffAt(salonId)) },
+    select: { userId: true },
+  });
+  const validIds = new Set(valid.map((v) => v.userId));
+  return staffIds.every((sid) => validIds.has(sid)) ? { ok: true } : { ok: false, error: NOT_A_PROVIDER };
+}
+
+/** Someone on the booking was removed from the branch while it was being saved. */
+export class StaffGone extends Error {
+  constructor() {
+    super("Someone on this booking no longer works at this branch. Refresh the page and pick someone else.");
+  }
+}
+
+/**
+ * Inside a booking's save: refuses (StaffGone) unless all these people still work at the branch, and holds their
+ * place there until the save ends. Removing someone from a branch holds the same place before counting their
+ * bookings, so whichever comes second sees the other: the removal sees the new booking, or the booking sees the
+ * removal (when the removal lands after a strict save started, the database stops that save and it is tried
+ * again). A shared hold: bookings for the same person don't wait on each other.
+ */
+export async function holdStaffAtBranch(tx: Prisma.TransactionClient, staffIds: string[], salonId: string): Promise<void> {
+  const ids = [...new Set(staffIds)];
+  if (ids.length === 0) return;
+  const held = await tx.$queryRaw<{ userId: string }[]>`SELECT "userId" FROM user_salons WHERE "userId" IN (${Prisma.join(ids)}) AND "salonId" = ${salonId} AND "isActive" = true FOR SHARE`;
+  if (held.length !== ids.length) throw new StaffGone();
+}

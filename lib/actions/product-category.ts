@@ -57,7 +57,7 @@ async function ensureDefaultCategories(orgRootSalonId: string): Promise<void> {
 export async function getAllProductCategories(): Promise<ActionResult<ProductCategoryItem[]>> {
   const authResult = await checkAuthBasic();
   if (!authResult) {
-    return { success: false, error: "Unauthorized" };
+    return { success: false, error: "You don't have permission to do this." };
   }
   // Shopify-style implicit bundling: any role authorised to manage products (create or
   // update) implicitly gets read access to the category catalog needed to fill the form.
@@ -70,7 +70,7 @@ export async function getAllProductCategories(): Promise<ActionResult<ProductCat
     authResult.userId
   );
   if (!canRead) {
-    return { success: false, error: "Unauthorized" };
+    return { success: false, error: "You don't have permission to do this." };
   }
 
   try {
@@ -106,7 +106,7 @@ export async function getActiveProductCategories(): Promise<
 > {
   const authResult = await checkAuthBasic();
   if (!authResult) {
-    return { success: false, error: "Unauthorized" };
+    return { success: false, error: "You don't have permission to do this." };
   }
   // Shopify-style implicit bundling: any role authorised to manage products (create or
   // update) implicitly gets read access to the category catalog needed to fill the form.
@@ -118,7 +118,7 @@ export async function getActiveProductCategories(): Promise<
     authResult.userId
   );
   if (!canRead) {
-    return { success: false, error: "Unauthorized" };
+    return { success: false, error: "You don't have permission to do this." };
   }
 
   try {
@@ -146,7 +146,7 @@ export async function createProductCategory(
 ): Promise<ActionResult<{ id: string }>> {
   const authResult = await checkAuth("product-categories:create");
   if (!authResult) {
-    return { success: false, error: "Unauthorized" };
+    return { success: false, error: "You don't have permission to do this." };
   }
 
   const validation = productCategorySchema.safeParse(data);
@@ -174,6 +174,7 @@ export async function createProductCategory(
       entityId: category.id,
       userId: authResult.userId,
       userRole: authResult.role,
+      salonId: orgRootId,
       details: { name },
     });
 
@@ -201,7 +202,7 @@ export async function updateProductCategory(
 ): Promise<ActionResult<{ id: string }>> {
   const authResult = await checkAuth("product-categories:update");
   if (!authResult) {
-    return { success: false, error: "Unauthorized" };
+    return { success: false, error: "You don't have permission to do this." };
   }
 
   const validation = productCategorySchema.safeParse(data);
@@ -246,6 +247,7 @@ export async function updateProductCategory(
       entityId: id,
       userId: authResult.userId,
       userRole: authResult.role,
+      salonId: orgRootId,
       details: { name, previousName: existing.name },
     });
 
@@ -272,7 +274,7 @@ export async function toggleProductCategory(
 ): Promise<ActionResult<{ isActive: boolean }>> {
   const authResult = await checkAuth("product-categories:update");
   if (!authResult) {
-    return { success: false, error: "Unauthorized" };
+    return { success: false, error: "You don't have permission to do this." };
   }
 
   try {
@@ -304,6 +306,7 @@ export async function toggleProductCategory(
       entityId: id,
       userId: authResult.userId,
       userRole: authResult.role,
+      salonId: orgRootId,
       details: { name: existing.name },
     });
 
@@ -327,7 +330,7 @@ export async function deleteProductCategory(
 ): Promise<ActionResult<{ hardDeleted: boolean }>> {
   const authResult = await checkAuth("product-categories:delete");
   if (!authResult) {
-    return { success: false, error: "Unauthorized" };
+    return { success: false, error: "You don't have permission to do this." };
   }
 
   try {
@@ -392,6 +395,7 @@ export async function deleteProductCategory(
       entityId: id,
       userId: authResult.userId,
       userRole: authResult.role,
+      salonId: orgRootId,
       details: { hardDeleted, snapshot },
     });
 

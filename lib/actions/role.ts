@@ -44,7 +44,7 @@ function slugify(name: string): string {
 export async function getRoleDefinitions(): Promise<ActionResult<RoleInfo[]>> {
   const authResult = await checkAuthBasic();
   if (!authResult) {
-    return { success: false, error: "Unauthorized" };
+    return { success: false, error: "You don't have permission to do this." };
   }
 
   try {
@@ -80,12 +80,12 @@ export async function getRoleDefinitions(): Promise<ActionResult<RoleInfo[]>> {
     const [orgCounts, branchCounts] = await Promise.all([
       prisma.userSalon.groupBy({
         by: ["roleDefinitionId"],
-        where: { salonId: { in: orgSalonIds }, isActive: true },
+        where: { salonId: { in: orgSalonIds }, isActive: true, user: { isSuperAdmin: false } },
         _count: true,
       }),
       prisma.userSalon.groupBy({
         by: ["roleDefinitionId"],
-        where: { salonId: authResult.salonId, isActive: true },
+        where: { salonId: authResult.salonId, isActive: true, user: { isSuperAdmin: false } },
         _count: true,
       }),
     ]);
@@ -127,7 +127,7 @@ export async function getAvailableRoles(): Promise<ActionResult<RoleInfo[]>> {
 export async function createRole(input: CreateRoleInput): Promise<ActionResult<RoleInfo>> {
   const authResult = await checkAuth("roles:manage");
   if (!authResult) {
-    return { success: false, error: "Unauthorized" };
+    return { success: false, error: "You don't have permission to do this." };
   }
 
   const parsed = createRoleSchema.safeParse(input);
@@ -243,7 +243,7 @@ export async function createRole(input: CreateRoleInput): Promise<ActionResult<R
 export async function updateRole(input: UpdateRoleInput): Promise<ActionResult<null>> {
   const authResult = await checkAuth("roles:manage");
   if (!authResult) {
-    return { success: false, error: "Unauthorized" };
+    return { success: false, error: "You don't have permission to do this." };
   }
 
   const parsed = updateRoleSchema.safeParse(input);
@@ -357,7 +357,7 @@ export async function updateRole(input: UpdateRoleInput): Promise<ActionResult<n
 export async function deleteRole(id: string): Promise<ActionResult<null>> {
   const authResult = await checkAuth("roles:manage");
   if (!authResult) {
-    return { success: false, error: "Unauthorized" };
+    return { success: false, error: "You don't have permission to do this." };
   }
 
   try {
@@ -444,7 +444,7 @@ export async function getRoleBySlug(slug: string): Promise<
 > {
   const authResult = await checkAuth("permissions:manage");
   if (!authResult) {
-    return { success: false, error: "Unauthorized" };
+    return { success: false, error: "You don't have permission to do this." };
   }
 
   try {
