@@ -1,17 +1,8 @@
 "use client";
 
-import { useState } from "react";
+import { useState, type ReactElement } from "react";
 import { useRouter } from "next/navigation";
-import {
-  Clock,
-  Plus,
-  Trash2,
-  Check,
-  X,
-  Copy,
-  Users,
-  CalendarDays,
-} from "lucide-react";
+import { Clock, Plus, Trash2, Check, X, Copy, Users, CalendarDays, CalendarOff } from "lucide-react";
 import { toast } from "sonner";
 import { ShiftType } from "@prisma/client";
 
@@ -47,19 +38,16 @@ import {
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import {
-  Tooltip,
-  TooltipContent,
-  TooltipProvider,
-  TooltipTrigger,
-} from "@/components/ui/tooltip";
-import {
   deleteSchedule,
   createSchedule,
   updateSchedule,
   copySchedule,
-  setWeekSchedule,
 } from "@/lib/actions/schedule";
-import { Switch } from "@/components/ui/switch";
+import { WeekScheduleDialog, type WeekScheduleTarget } from "./week-schedule-dialog";
+import { AddTimeOffDialog } from "@/components/staff/add-time-off-dialog";
+import type { TimeOffContext } from "./schedule-page-client";
+import { formatClockTime } from "@/lib/utils/timezone";
+import { orOffline } from "@/lib/types";
 
 const DAY_NAMES = [
   "Sunday",
@@ -93,6 +81,7 @@ interface StaffWithSchedules {
 interface ScheduleWeekViewProps {
   staffWithSchedules: StaffWithSchedules[];
   canManage: boolean;
+  timeOff?: TimeOffContext; // set when you may add time off
 }
 
 const SHIFT_COLORS: Record<ShiftType, string> = {
@@ -102,7 +91,7 @@ const SHIFT_COLORS: Record<ShiftType, string> = {
   SPLIT: "bg-orange-100 text-orange-800 dark:bg-orange-900/30 dark:text-orange-400",
 };
 
-export function ScheduleWeekView({ staffWithSchedules, canManage }: ScheduleWeekViewProps) {
+export function ScheduleWeekView({ staffWithSchedules, canManage, timeOff }: ScheduleWeekViewProps): ReactElement {
   const router = useRouter();
   const [editingSchedule, setEditingSchedule] = useState<{
     staffId: string;
@@ -114,18 +103,9 @@ export function ScheduleWeekView({ staffWithSchedules, canManage }: ScheduleWeek
   const [copyToStaffId, setCopyToStaffId] = useState<string>("");
   const [isSubmitting, setIsSubmitting] = useState(false);
 
-  // Bulk week schedule state
-  type ShiftEntry = { startTime: string; endTime: string; shiftType: ShiftType };
-  type DayEntry = { enabled: boolean; shifts: ShiftEntry[] };
-  const defaultShift = (): ShiftEntry => ({
-    startTime: "09:00",
-    endTime: "17:00",
-    shiftType: ShiftType.REGULAR,
-  });
-  const [weekDialog, setWeekDialog] = useState<{ staffId: string; staffName: string } | null>(null);
-  const [weekDays, setWeekDays] = useState<DayEntry[]>(() =>
-    DAY_NAMES.map(() => ({ enabled: false, shifts: [defaultShift()] }))
-  );
+  // Whose whole week is being set (the box shows only while this is set)
+  const [weekTarget, setWeekTarget] = useState<WeekScheduleTarget | null>(null);
+  const [timeOffFor, setTimeOffFor] = useState<StaffWithSchedules | null>(null);
 
   // Form state
   const [startTime, setStartTime] = useState("09:00");
@@ -135,11 +115,11 @@ export function ScheduleWeekView({ staffWithSchedules, canManage }: ScheduleWeek
   // Avoids the old behaviour where "Mark Off" mutated the server immediately.
   const [pendingIsAvailable, setPendingIsAvailable] = useState(true);
 
-  const getInitials = (firstName: string, lastName: string) => {
+  const getInitials = (firstName: string, lastName: string): string => {
     return `${firstName[0] || ""}${lastName[0] || ""}`.toUpperCase();
   };
 
-  const openEditDialog = (staffId: string, dayOfWeek: number, schedule?: Schedule) => {
+  const openEditDialog = (staffId: string, dayOfWeek: number, schedule?: Schedule): void => {
     if (schedule) {
       setStartTime(schedule.startTime);
       setEndTime(schedule.endTime);
@@ -154,7 +134,7 @@ export function ScheduleWeekView({ staffWithSchedules, canManage }: ScheduleWeek
     setEditingSchedule({ staffId, dayOfWeek, schedule });
   };
 
-  const handleSaveSchedule = async () => {
+  const handleSaveSchedule = async (): Promise<void> => {
     if (!editingSchedule) return;
 
     setIsSubmitting(true);
@@ -170,9 +150,9 @@ export function ScheduleWeekView({ staffWithSchedules, canManage }: ScheduleWeek
 
       let result;
       if (editingSchedule.schedule) {
-        result = await updateSchedule(editingSchedule.schedule.id, data);
+        result = await orOffline(updateSchedule(editingSchedule.schedule.id, data));
       } else {
-        result = await createSchedule(data);
+        result = await orOffline(createSchedule(data));
       }
 
       if (result.success) {
@@ -187,10 +167,10 @@ export function ScheduleWeekView({ staffWithSchedules, canManage }: ScheduleWeek
     }
   };
 
-  const handleDelete = async () => {
+  const handleDelete = async (): Promise<void> => {
     if (!deleteId) return;
 
-    const result = await deleteSchedule(deleteId);
+    const result = await orOffline(deleteSchedule(deleteId));
     if (result.success) {
       toast.success("Schedule deleted");
       setDeleteId(null);
@@ -201,12 +181,12 @@ export function ScheduleWeekView({ staffWithSchedules, canManage }: ScheduleWeek
   };
 
 
-  const handleCopySchedule = async () => {
+  const handleCopySchedule = async (): Promise<void> => {
     if (!copyDialog || !copyToStaffId) return;
 
     setIsSubmitting(true);
     try {
-      const result = await copySchedule(copyDialog.fromStaffId, copyToStaffId);
+      const result = await orOffline(copySchedule(copyDialog.fromStaffId, copyToStaffId));
       if (result.success) {
         toast.success("Schedule copied successfully");
         setCopyDialog(null);
@@ -220,168 +200,10 @@ export function ScheduleWeekView({ staffWithSchedules, canManage }: ScheduleWeek
     }
   };
 
-  const openWeekDialog = (staff: StaffWithSchedules) => {
-    const days: DayEntry[] = DAY_NAMES.map((_, dayIndex) => {
-      // Skip shifts marked off (isAvailable: false) so re-saving the week doesn't
-      // silently un-mark-off days the admin previously hid via the single-shift dialog.
-      const shifts = staff.schedules
-        .filter((s) => s.dayOfWeek === dayIndex && s.isAvailable)
-        .sort((a, b) => a.startTime.localeCompare(b.startTime))
-        .map<ShiftEntry>((s) => ({
-          startTime: s.startTime,
-          endTime: s.endTime,
-          shiftType: s.shiftType,
-        }));
-      if (shifts.length > 0) {
-        return { enabled: true, shifts };
-      }
-      return { enabled: false, shifts: [defaultShift()] };
-    });
-    setWeekDays(days);
-    setWeekDialog({ staffId: staff.id, staffName: `${staff.firstName} ${staff.lastName}` });
-  };
+  const openWeekDialog = (staff: StaffWithSchedules): void =>
+    setWeekTarget({ staffId: staff.id, name: `${staff.firstName} ${staff.lastName}`, shifts: staff.schedules });
 
-  const setDayEnabled = (dayIndex: number, enabled: boolean) => {
-    setWeekDays((prev) =>
-      prev.map((d, i) => {
-        if (i !== dayIndex) return d;
-        // When enabling a day with no shifts, seed a default shift
-        const shifts = enabled && d.shifts.length === 0 ? [defaultShift()] : d.shifts;
-        return { ...d, enabled, shifts };
-      })
-    );
-  };
-
-  const addShift = (dayIndex: number) => {
-    setWeekDays((prev) =>
-      prev.map((d, i) => {
-        if (i !== dayIndex) return d;
-        // Auto-relabel: a day becoming multi-shift can no longer carry "Regular" labels
-        // (Regular means "the one continuous shift that day"). Opening/Closing/Split stay.
-        const relabeledExisting = d.shifts.map((s) =>
-          s.shiftType === ShiftType.REGULAR ? { ...s, shiftType: ShiftType.SPLIT } : s
-        );
-        const newShift: ShiftEntry = { ...defaultShift(), shiftType: ShiftType.SPLIT };
-        return { ...d, shifts: [...relabeledExisting, newShift] };
-      })
-    );
-  };
-
-  const removeShift = (dayIndex: number, shiftIndex: number) => {
-    setWeekDays((prev) =>
-      prev.map((d, i) => {
-        if (i !== dayIndex) return d;
-        const nextShifts = d.shifts.filter((_, si) => si !== shiftIndex);
-        // Removing the last shift auto-unchecks the day; reseed a default so re-enable works
-        if (nextShifts.length === 0) {
-          return { ...d, enabled: false, shifts: [defaultShift()] };
-        }
-        // Auto-relabel: if exactly one Split shift remains, flip it back to Regular
-        // (it's no longer "part of a split" — it's the day's only shift now).
-        // Opening/Closing labels are preserved (user picked them explicitly).
-        if (nextShifts.length === 1 && nextShifts[0].shiftType === ShiftType.SPLIT) {
-          return { ...d, shifts: [{ ...nextShifts[0], shiftType: ShiftType.REGULAR }] };
-        }
-        return { ...d, shifts: nextShifts };
-      })
-    );
-  };
-
-  const updateShift = (dayIndex: number, shiftIndex: number, updates: Partial<ShiftEntry>) => {
-    setWeekDays((prev) =>
-      prev.map((d, i) => {
-        if (i !== dayIndex) return d;
-        return {
-          ...d,
-          shifts: d.shifts.map((s, si) => (si === shiftIndex ? { ...s, ...updates } : s)),
-        };
-      })
-    );
-  };
-
-  const applyToWeekdays = () => {
-    const monday = weekDays[1];
-    setWeekDays((prev) =>
-      prev.map((d, i) =>
-        i >= 1 && i <= 5
-          ? {
-              ...d,
-              enabled: monday.enabled,
-              shifts: monday.shifts.map((s) => ({ ...s })),
-            }
-          : d
-      )
-    );
-  };
-
-  // Convert "HH:mm" to minutes since midnight for overlap checks
-  const toMinutes = (t: string) => {
-    const [h, m] = t.split(":").map(Number);
-    return (h || 0) * 60 + (m || 0);
-  };
-
-  // Per-day client-side overlap detection. Returns an array of error messages indexed by day.
-  const dayOverlapErrors: (string | null)[] = weekDays.map((day) => {
-    if (!day.enabled) return null;
-    for (let i = 0; i < day.shifts.length; i++) {
-      const a = day.shifts[i];
-      const aStart = toMinutes(a.startTime);
-      const aEnd = toMinutes(a.endTime);
-      if (aEnd <= aStart) {
-        return "End time must be after start time";
-      }
-      if (day.shifts.length < 2) continue;
-      for (let j = i + 1; j < day.shifts.length; j++) {
-        const b = day.shifts[j];
-        const bStart = toMinutes(b.startTime);
-        const bEnd = toMinutes(b.endTime);
-        if (aStart < bEnd && aEnd > bStart) {
-          return "Shifts overlap";
-        }
-      }
-    }
-    return null;
-  });
-  const hasAnyOverlap = dayOverlapErrors.some((e) => e !== null);
-
-  const handleSaveWeekSchedule = async () => {
-    if (!weekDialog) return;
-
-    const schedules = weekDays.flatMap((day, index) =>
-      day.enabled
-        ? day.shifts.map((shift) => ({
-            dayOfWeek: index,
-            startTime: shift.startTime,
-            endTime: shift.endTime,
-            shiftType: shift.shiftType,
-            isAvailable: true,
-          }))
-        : []
-    );
-
-    setIsSubmitting(true);
-    try {
-      const result = await setWeekSchedule({ staffId: weekDialog.staffId, schedules });
-      if (result.success) {
-        toast.success("Week schedule saved");
-        setWeekDialog(null);
-        router.refresh();
-      } else {
-        toast.error(result.error);
-      }
-    } finally {
-      setIsSubmitting(false);
-    }
-  };
-
-  const formatTime = (time: string) => {
-    const [h, m] = time.split(":").map(Number);
-    const period = h >= 12 ? "PM" : "AM";
-    const hour12 = h === 0 ? 12 : h > 12 ? h - 12 : h;
-    return `${hour12}:${m.toString().padStart(2, "0")} ${period}`;
-  };
-
-  const getSchedulesForDay = (staff: StaffWithSchedules, dayOfWeek: number) => {
+  const getSchedulesForDay = (staff: StaffWithSchedules, dayOfWeek: number): Schedule[] => {
     return staff.schedules
       .filter((s) => s.dayOfWeek === dayOfWeek)
       .sort((a, b) => a.startTime.localeCompare(b.startTime));
@@ -489,7 +311,7 @@ export function ScheduleWeekView({ staffWithSchedules, canManage }: ScheduleWeek
                               >
                                 <div>
                                   <p className="text-xs font-medium">
-                                    {formatTime(schedule.startTime)} - {formatTime(schedule.endTime)}
+                                    {formatClockTime(schedule.startTime)} - {formatClockTime(schedule.endTime)}
                                   </p>
                                   {!schedule.isAvailable && (
                                     <p className="text-xs italic">Off</p>
@@ -514,24 +336,9 @@ export function ScheduleWeekView({ staffWithSchedules, canManage }: ScheduleWeek
                     {canManage && (
                       <td className="p-2 text-center">
                         <div className="flex items-center justify-center gap-0.5">
-                          <Button
-                            variant="ghost"
-                            size="sm"
-                            className="h-8 w-8 p-0"
-                            onClick={() => openWeekDialog(staff)}
-                            title="Set week schedule"
-                          >
-                            <CalendarDays className="h-4 w-4" />
-                          </Button>
-                          <Button
-                            variant="ghost"
-                            size="sm"
-                            className="h-8 w-8 p-0"
-                            onClick={() => setCopyDialog({ fromStaffId: staff.id, fromName: `${staff.firstName} ${staff.lastName}` })}
-                            title="Copy schedule"
-                          >
-                            <Copy className="h-4 w-4" />
-                          </Button>
+                          <Button variant="ghost" size="sm" className="h-8 w-8 p-0" onClick={() => openWeekDialog(staff)} title="Set week schedule" aria-label={`Set week schedule for ${staff.firstName} ${staff.lastName}`}><CalendarDays className="h-4 w-4" /></Button>
+                          <Button variant="ghost" size="sm" className="h-8 w-8 p-0" onClick={() => setCopyDialog({ fromStaffId: staff.id, fromName: `${staff.firstName} ${staff.lastName}` })} title="Copy schedule" aria-label={`Copy ${staff.firstName} ${staff.lastName}'s schedule`}><Copy className="h-4 w-4" /></Button>
+                          {timeOff && <Button variant="ghost" size="sm" className="h-8 w-8 p-0" onClick={() => setTimeOffFor(staff)} title="Add time off" aria-label={`Add time off for ${staff.firstName} ${staff.lastName}`}><CalendarOff className="h-4 w-4" /></Button>}
                         </div>
                       </td>
                     )}
@@ -686,138 +493,8 @@ export function ScheduleWeekView({ staffWithSchedules, canManage }: ScheduleWeek
       </Dialog>
 
       {/* Set Week Schedule Dialog */}
-      <Dialog open={!!weekDialog} onOpenChange={() => setWeekDialog(null)}>
-        <DialogContent className="sm:max-w-fit max-h-[90vh] overflow-y-auto">
-          <DialogHeader>
-            <DialogTitle>Set Week Schedule</DialogTitle>
-            <DialogDescription>
-              Set {weekDialog?.staffName}&apos;s entire week at once. This will replace their current schedule.
-            </DialogDescription>
-          </DialogHeader>
-          <div className="space-y-3 py-2">
-            <div className="flex justify-end">
-              <TooltipProvider>
-                <Tooltip>
-                  <TooltipTrigger asChild>
-                    <span tabIndex={!weekDays[1]?.enabled ? 0 : -1}>
-                      <Button
-                        variant="outline"
-                        size="sm"
-                        onClick={applyToWeekdays}
-                        disabled={!weekDays[1]?.enabled}
-                      >
-                        Apply Monday to all weekdays
-                      </Button>
-                    </span>
-                  </TooltipTrigger>
-                  <TooltipContent>
-                    {!weekDays[1]?.enabled
-                      ? "Enable Monday first to apply it to other weekdays"
-                      : "Copy Monday's shifts to Tuesday through Friday"}
-                  </TooltipContent>
-                </Tooltip>
-              </TooltipProvider>
-            </div>
-            {DAY_NAMES.map((day, index) => {
-              const dayEntry = weekDays[index];
-              const overlapError = dayOverlapErrors[index];
-              return (
-                <div
-                  key={index}
-                  className={`p-3 rounded-lg border ${
-                    dayEntry.enabled ? "bg-background" : "bg-muted/50"
-                  }`}
-                >
-                  <div className="flex items-start gap-3">
-                    <div className="flex items-center gap-3 w-24 shrink-0 pt-1">
-                      <Switch
-                        checked={dayEntry.enabled}
-                        onCheckedChange={(checked) => setDayEnabled(index, checked)}
-                        aria-label={`Enable ${day}`}
-                      />
-                      <span className="text-sm font-medium">{day.slice(0, 3)}</span>
-                    </div>
-                    <div className="flex-1 min-w-0">
-                      {dayEntry.enabled ? (
-                        <div className="space-y-2">
-                          {dayEntry.shifts.map((shift, shiftIndex) => (
-                            <div key={shiftIndex} className="flex items-center gap-2">
-                              <Input
-                                type="time"
-                                value={shift.startTime}
-                                onChange={(e) =>
-                                  updateShift(index, shiftIndex, { startTime: e.target.value })
-                                }
-                                className="w-[120px] h-8 text-sm"
-                              />
-                              <span className="text-muted-foreground text-xs">to</span>
-                              <Input
-                                type="time"
-                                value={shift.endTime}
-                                onChange={(e) =>
-                                  updateShift(index, shiftIndex, { endTime: e.target.value })
-                                }
-                                className="w-[120px] h-8 text-sm"
-                              />
-                              <Select
-                                value={shift.shiftType}
-                                onValueChange={(v) =>
-                                  updateShift(index, shiftIndex, { shiftType: v as ShiftType })
-                                }
-                              >
-                                <SelectTrigger className="w-[110px] h-8 text-sm">
-                                  <SelectValue />
-                                </SelectTrigger>
-                                <SelectContent>
-                                  <SelectItem value="OPENING">Opening</SelectItem>
-                                  <SelectItem value="REGULAR">Regular</SelectItem>
-                                  <SelectItem value="CLOSING">Closing</SelectItem>
-                                  <SelectItem value="SPLIT">Split</SelectItem>
-                                </SelectContent>
-                              </Select>
-                              <Button
-                                variant="ghost"
-                                size="icon"
-                                className="h-8 w-8 text-destructive hover:text-destructive shrink-0"
-                                onClick={() => removeShift(index, shiftIndex)}
-                                aria-label="Remove shift"
-                              >
-                                <Trash2 className="h-4 w-4" />
-                              </Button>
-                            </div>
-                          ))}
-                          <Button
-                            variant="outline"
-                            size="sm"
-                            className="h-7 text-xs border-dashed text-primary hover:text-primary"
-                            onClick={() => addShift(index)}
-                          >
-                            <Plus className="h-3 w-3 mr-1" />
-                            Add shift
-                          </Button>
-                          {overlapError && (
-                            <p className="text-xs text-destructive mt-1">{overlapError}</p>
-                          )}
-                        </div>
-                      ) : (
-                        <span className="text-sm text-muted-foreground italic">Day off</span>
-                      )}
-                    </div>
-                  </div>
-                </div>
-              );
-            })}
-          </div>
-          <DialogFooter>
-            <Button variant="ghost" onClick={() => setWeekDialog(null)}>
-              Cancel
-            </Button>
-            <Button onClick={handleSaveWeekSchedule} disabled={isSubmitting || hasAnyOverlap}>
-              {isSubmitting ? "Saving..." : "Save Week Schedule"}
-            </Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
+      {weekTarget && <WeekScheduleDialog target={weekTarget} onClose={() => setWeekTarget(null)} onSaved={() => router.refresh()} />}
+      {timeOff && timeOffFor && <AddTimeOffDialog staffId={timeOffFor.id} personName={timeOffFor.firstName} {...timeOff} onClose={() => setTimeOffFor(null)} onAdded={() => router.refresh()} />}
 
       {/* Delete Confirmation Dialog */}
       <AlertDialog open={!!deleteId} onOpenChange={() => setDeleteId(null)}>

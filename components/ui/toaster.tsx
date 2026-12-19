@@ -2,17 +2,22 @@
 
 import { Toaster as SonnerToaster } from "sonner";
 import { useTheme } from "next-themes";
+import type { ReactElement } from "react";
 
-export function Toaster() {
+/** How long a toast stays: long enough to read a sentence (hovering it keeps it open). Longer ones set their own. */
+export const TOAST_MS = 5_000;
+
+export function Toaster(): ReactElement {
   const { theme } = useTheme();
 
   return (
     <SonnerToaster
       theme={theme as "light" | "dark" | "system"}
-      position="top-right"
+      position="bottom-right"
       richColors
       closeButton
       toastOptions={{
+        duration: TOAST_MS,
         classNames: {
           toast:
             "group toast group-[.toaster]:bg-background group-[.toaster]:text-foreground group-[.toaster]:border-border group-[.toaster]:shadow-lg",
@@ -21,7 +26,7 @@ export function Toaster() {
             "group-[.toast]:bg-primary group-[.toast]:text-primary-foreground",
           cancelButton:
             "group-[.toast]:bg-muted group-[.toast]:text-muted-foreground",
-          // Close-button positioning (top-right + hover reveal) lives in app/globals.css.
+          // Close-button position (top-right of the toast; on hover with a mouse, always on touch) lives in app/globals.css.
         },
       }}
     />

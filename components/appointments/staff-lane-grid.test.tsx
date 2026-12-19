@@ -1,8 +1,10 @@
 // @vitest-environment jsdom
 import { describe, it, expect, vi, beforeEach, afterEach, type Mock } from "vitest";
-import { render, screen, fireEvent } from "@testing-library/react";
+import { render, screen, fireEvent, waitFor } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { StaffLaneGrid } from "./staff-lane-grid";
 import type { AppointmentListItem } from "@/lib/actions/appointment";
+import type { LaneStaff } from "./lane-staff";
 
 // Asia/Karachi is UTC+5 with no DST; 04:00Z = 09:00 local.
 const TZ = "Asia/Karachi";
@@ -29,7 +31,7 @@ function makeAppt(over: Partial<AppointmentListItem> = {}): AppointmentListItem 
 }
 
 interface BaseProps {
-  staff: Array<{ id: string; firstName: string; lastName: string }>;
+  staff: Array<{ id: string; firstName: string; lastName: string; closed?: boolean }>;
   date: Date;
   span: "day";
   businessHoursStart: string;
@@ -236,12 +238,12 @@ describe("StaffLaneGrid — drag to reschedule", () => {
   afterEach(() => vi.restoreAllMocks());
 
   type OnReschedule = (apptId: string, staffId: string, startISO: string) => void;
-  function renderDraggable(): { onReschedule: Mock<OnReschedule>; block: HTMLElement } {
+  function renderDraggable(staff: LaneStaff[] = twoStaff): { onReschedule: Mock<OnReschedule>; block: HTMLElement } {
     const onReschedule = vi.fn<OnReschedule>();
     render(
       <StaffLaneGrid
         {...baseProps}
-        staff={twoStaff}
+        staff={staff}
         appointments={[makeAppt()]}
         canDrag
         onReschedule={onReschedule}
@@ -264,6 +266,14 @@ describe("StaffLaneGrid — drag to reschedule", () => {
     expect(typeof startISO).toBe("string");
     // Dropped at the top of the lane → 09:00 on 2026-08-17 in the salon tz (+05:00).
     expect(startISO).toBe("2026-08-17T09:00:00+05:00");
+  });
+
+  it("won't drop a booking onto someone's day off", () => {
+    const { onReschedule, block } = renderDraggable([twoStaff[0], { ...twoStaff[1], daysOff: [{ from: "2026-08-17", to: "2026-08-17", reason: "Holiday" }] }]);
+    fireEvent.pointerDown(block, { clientX: 50, clientY: 10, pointerId: 1 });
+    fireEvent.pointerMove(block, { clientX: 150, clientY: 10, pointerId: 1 }); // over stf_2's lane: a day off
+    fireEvent.pointerUp(block, { clientX: 150, clientY: 10, pointerId: 1 });
+    expect(onReschedule).not.toHaveBeenCalledWith("apt_1", "stf_2", expect.any(String));
   });
 
   it("does not reschedule when dropped back on the original slot", () => {
@@ -316,5 +326,69 @@ describe("StaffLaneGrid — drag to reschedule", () => {
     fireEvent.click(block);
     expect(onReschedule).not.toHaveBeenCalled();
     expect(baseProps.onSelectAppointment).toHaveBeenCalledWith("apt_1");
+  });
+
+  it("labels a closed lane and won't book into it by double-click or keyboard", () => {
+    const onBookSlot = vi.fn();
+    const staff = [{ id: "stf_1", firstName: "Emma", lastName: "Wilson", closed: true }, { id: "stf_2", firstName: "Liam", lastName: "Brown" }];
+    const { container } = render(<StaffLaneGrid {...baseProps} staff={staff} appointments={[makeAppt()]} canCreate onBookSlot={onBookSlot} />);
+    expect(screen.getByText("Doesn't take bookings")).toBeTruthy();
+    const [emmaLane, liamLane] = Array.from(container.querySelectorAll<HTMLElement>("[data-lane]"));
+    expect(emmaLane.dataset.closed).toBe("");
+    expect(liamLane.dataset.closed).toBeUndefined();
+    fireEvent.doubleClick(emmaLane.children[emmaLane.children.length - 1]);
+    expect(onBookSlot).not.toHaveBeenCalled();
+    const grid = screen.getByLabelText(/^Staff schedule\./);
+    fireEvent.keyDown(grid, { key: "Enter" }); // cursor starts on the first lane: Emma's, closed
+    expect(onBookSlot).not.toHaveBeenCalled();
+    expect(screen.getByRole("status").textContent).toContain("Emma Wilson"); // and says why Enter did nothing
+    expect(screen.getByRole("status").textContent).toContain(", doesn't take bookings");
+    fireEvent.keyDown(grid, { key: "ArrowRight" });
+    fireEvent.keyDown(grid, { key: "Enter" });
+    expect(onBookSlot).toHaveBeenCalledWith("stf_2", expect.any(String));
+  });
+
+  it("reached by Tab, opens each kind of lane note as the arrow keys move into its lane, and says the same out loud", async () => {
+    const user = userEvent.setup();
+    const staff = [
+      { id: "stf_1", firstName: "Emma", lastName: "Wilson", closed: true },
+      { id: "stf_2", firstName: "Liam", lastName: "Brown", daysOff: [{ from: "2026-08-17", to: "2026-08-17", reason: "Holiday", addedBy: "Sarah Johnson" }] },
+      { id: "stf_3", firstName: "Zoe", lastName: "King" },
+    ];
+    render(<StaffLaneGrid {...baseProps} staff={staff} appointments={[]} staffYouManage={["stf_1"]} />);
+    const grid = screen.getByLabelText(/^Staff schedule\./);
+    await user.tab(); // real keyboard focus, not a click
+    expect(document.activeElement).toBe(grid);
+    const said = (): string => screen.getByRole("status").textContent ?? "";
+    await user.keyboard("{ArrowDown}"); // the highlight starts in the first lane: Emma's, who doesn't take bookings
+    expect((await screen.findAllByText(/Emma doesn't take bookings\./)).length).toBeGreaterThan(0); // seen...
+    expect(screen.getAllByText(/turn on "Takes bookings"/).length).toBeGreaterThan(0);
+    expect(said()).toContain(`Emma Wilson`); // ...and heard
+    expect(said()).toContain(`, doesn't take bookings. To allow bookings again, open Emma's profile under Staff and turn on "Takes bookings".`);
+    await user.keyboard("{ArrowRight}"); // into Liam's day off
+    expect((await screen.findAllByText(/Liam is off this day \(Holiday\), so they can't be booked/)).length).toBeGreaterThan(0);
+    expect(screen.getAllByText("Time off added by Sarah Johnson.").length).toBeGreaterThan(0);
+    await waitFor(() => expect(screen.queryByText(/Emma doesn't take bookings\./)).toBeNull()); // the other lane's note closed
+    expect(said()).toContain("Liam Brown");
+    expect(said()).toContain(", day off (Holiday)");
+    await user.keyboard("{Escape}"); // Escape closes it
+    await waitFor(() => expect(screen.queryByText(/Liam is off this day/)).toBeNull());
+    await user.keyboard("{ArrowRight}"); // a lane with no note: nothing more is said
+    expect(said()).toContain("Zoe King");
+    expect(said()).not.toContain("day off");
+    expect(said()).not.toContain("doesn't take bookings");
+  });
+
+  it("opens no lane note on a click, only for the keyboard, and closes it on leaving the calendar", async () => {
+    const staff = [{ id: "stf_1", firstName: "Emma", lastName: "Wilson", closed: true }, { id: "stf_2", firstName: "Liam", lastName: "Brown" }];
+    render(<><StaffLaneGrid {...baseProps} staff={staff} appointments={[]} staffYouManage={["stf_1"]} /><button>After the calendar</button></>);
+    const grid = screen.getByLabelText(/^Staff schedule\./);
+    await userEvent.click(grid); // a click doesn't open it
+    expect(screen.queryAllByText(/Emma doesn't take bookings\./)).toHaveLength(0);
+    await userEvent.keyboard("{ArrowDown}");
+    expect((await screen.findAllByText(/Emma doesn't take bookings\./)).length).toBeGreaterThan(0);
+    await userEvent.tab(); // and leaving the calendar closes it
+    expect(document.activeElement).toBe(screen.getByRole("button", { name: "After the calendar" }));
+    await waitFor(() => expect(screen.queryAllByText(/Emma doesn't take bookings\./)).toHaveLength(0));
   });
 });

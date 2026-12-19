@@ -1,3 +1,4 @@
+import type { ReactElement } from "react";
 import { auth } from "@/lib/auth";
 import { getEffectiveActor } from "@/lib/effective-actor";
 import { redirect } from "next/navigation";
@@ -5,14 +6,16 @@ import { Plus } from "lucide-react";
 import Link from "next/link";
 import { Button } from "@/components/ui/button";
 import { AppointmentCalendar } from "@/components/appointments/appointment-calendar";
+import { StaffLoadWarning } from "@/components/appointments/staff-load-warning";
 import { getAppointmentsForCalendar, getStaffForAppointments } from "@/lib/actions/appointment";
 import { getSettings } from "@/lib/actions/settings";
 import { getWeekRange } from "@/lib/utils/timezone";
 import { hasPermission } from "@/lib/permissions";
+import { bookingsSwitchableAt } from "@/lib/branch-authority";
 import { redirectAccessDenied } from "@/lib/redirect-access-denied";
 import { requireModule } from "@/lib/require-module";
 
-export default async function AppointmentsPage() {
+export default async function AppointmentsPage(): Promise<ReactElement> {
   const session = await auth();
 
   if (!session) {
@@ -39,6 +42,8 @@ export default async function AppointmentsPage() {
   if (!canView) {
     redirectAccessDenied(["appointments:view"]);
   }
+  // Only once they may see the calendar: whose closed lane may show how to reopen it
+  const staffYouManage = salonId ? await bookingsSwitchableAt(actor, salonId) : [];
 
   // Get settings first to determine timezone, then compute week range
   const settingsResult = await getSettings();
@@ -55,7 +60,7 @@ export default async function AppointmentsPage() {
     }),
     getStaffForAppointments(),
   ]);
-  const staff = staffResult.success ? staffResult.data : [];
+  const staff = staffResult.success ? staffResult.data : null; // null: couldn't be loaded (said, with Try again)
 
   if (!appointmentsResult.success) {
     return (
@@ -98,6 +103,7 @@ export default async function AppointmentsPage() {
           )}
         </div>
 
+        {!staff && <StaffLoadWarning />}
         {/* Calendar View */}
         <div className="rounded-lg border bg-card p-4">
           <AppointmentCalendar
@@ -106,6 +112,7 @@ export default async function AppointmentsPage() {
             canUpdate={canUpdate}
             canCancel={canCancel}
             canDelete={canDelete}
+            staffYouManage={staffYouManage}
             staff={staff}
             businessHoursStart={settings.businessHoursStart}
             businessHoursEnd={settings.businessHoursEnd}
