@@ -1,4 +1,5 @@
 import "server-only";
+import type { Prisma } from "@prisma/client";
 import { prisma } from "@/lib/prisma";
 import { canManageRole } from "@/lib/permissions";
 import { SYSTEM_ROLES } from "@/lib/roles";
@@ -23,10 +24,11 @@ import { SYSTEM_ROLES } from "@/lib/roles";
  */
 export async function accountChangeRefusal(
   actor: { userId: string; salonId: string; isSuperAdmin: boolean },
-  target: { id: string; firstName: string }
+  target: { id: string; firstName: string },
+  db?: Pick<Prisma.TransactionClient, "userSalon" | "roleDefinition"> // inside a save: read through it, under its locks
 ): Promise<string | null> {
   if (actor.isSuperAdmin) return null;
-  const memberships = await prisma.userSalon.findMany({
+  const memberships = await (db ?? prisma).userSalon.findMany({
     where: { userId: { in: [actor.userId, target.id] }, isActive: true },
     select: {
       userId: true,
@@ -53,7 +55,7 @@ export async function accountChangeRefusal(
     const org = m.salon.parentSalonId ?? m.salonId;
     if (actorOwns.has(org)) return !targetOwns.has(org); // the owner manages everyone but a co-owner
     const actorRole = roleAt.get(m.salonId);
-    return actorRole !== undefined && (await canManageRole(actorRole, m.roleDefinitionId, false, m.salonId));
+    return actorRole !== undefined && (await canManageRole(actorRole, m.roleDefinitionId, false, m.salonId, db));
   };
   const verdicts = await Promise.all(targetAt.map(allowedAt));
   const blocked = targetAt.filter((_, i) => !verdicts[i]);

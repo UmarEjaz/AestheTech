@@ -370,6 +370,6 @@ describe("Add Staff: is this someone already in the organization?", () => {
     expect(await findExistingStaff({ phone: "12-34" })).toEqual({ success: true, data: null });
     expect(db.user.findFirst).not.toHaveBeenCalled();
     mockCheckAuth.mockResolvedValue(null);
-    expect(await findExistingStaff({ email: "sara@example.com" })).toEqual({ success: false, error: "Unauthorized" });
+    expect(await findExistingStaff({ email: "sara@example.com" })).toEqual({ success: false, error: "You don't have permission to do this." });
   });
 });

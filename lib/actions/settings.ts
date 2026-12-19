@@ -57,7 +57,7 @@ export interface SettingsData {
 export async function getSettings(): Promise<ActionResult<SettingsData>> {
   const authResult = await checkAuthBasic();
   if (!authResult) {
-    return { success: false, error: "Unauthorized" };
+    return { success: false, error: "You don't have permission to do this." };
   }
 
   try {
@@ -153,7 +153,7 @@ function normalizeDocumentFields<T extends DocumentFields>(input: T): Omit<T, ke
  */
 export async function previewTimezoneOverlaps(timezone: string): Promise<ActionResult<{ clashes: string[]; more: number; canSeeSchedules: boolean }>> {
   const authResult = await checkAuth("settings:manage");
-  if (!authResult) return { success: false, error: "Unauthorized" };
+  if (!authResult) return { success: false, error: "You don't have permission to do this." };
   try {
     new Intl.DateTimeFormat("en-US", { timeZone: timezone });
   } catch {
@@ -162,26 +162,39 @@ export async function previewTimezoneOverlaps(timezone: string): Promise<ActionR
   try {
     const current = await prisma.settings.findUnique({ where: { salonId: authResult.salonId }, select: { timezone: true } });
     if (!current) return { success: false, error: "Settings not found" };
-    const [found, canView, schedulesOn] = await Promise.all([
+    const [found, canSeeSchedules] = await Promise.all([
       current.timezone === timezone ? { clashes: [], more: 0 } : shiftsOverlappingElsewhere(prisma, authResult.salonId, timezone, { except: current.timezone }),
-      hasPermission(authResult.roleId || null, "schedules:view", authResult.isSuperAdmin, authResult.salonId, authResult.userId),
-      isModuleEnabled(authResult.salonId, "schedules"),
+      seesSchedules(authResult),
     ]);
-    return { success: true, data: { ...found, canSeeSchedules: canView && (authResult.isSuperAdmin || schedulesOn) } }; // a super admin opens it even with the module off
+    return { success: true, data: { ...(canSeeSchedules ? found : countOnly(found)), canSeeSchedules } };
   } catch (error) {
     console.error("Error checking shifts for a timezone change:", error);
     return { success: false, error: "Couldn't check the shifts for that timezone. Please try again." };
   }
 }
 
+/** Only how many overlaps, for someone who can't open Schedules: whose shifts and when are the Schedules page's to show. */
+const countOnly = (found: { clashes: string[]; more: number }): { clashes: string[]; more: number } => ({ clashes: [], more: found.clashes.length + found.more });
+
+/** Can this person open the Schedules page (where overlaps are listed)? A super admin can even with the module off. */
+async function seesSchedules(auth: { roleId: string | null; isSuperAdmin: boolean; salonId: string; userId: string }): Promise<boolean> {
+  const [canView, schedulesOn] = await Promise.all([
+    hasPermission(auth.roleId || null, "schedules:view", auth.isSuperAdmin, auth.salonId, auth.userId),
+    isModuleEnabled(auth.salonId, "schedules"),
+  ]);
+  return canView && (auth.isSuperAdmin || schedulesOn);
+}
+
 /** Updates salon settings with server-side validation for thresholds, multipliers, and loyalty fields. */
 export async function updateSettings(
-  input: Partial<Omit<SettingsData, "id">>
+  input: Partial<Omit<SettingsData, "id">>,
+  /** The settings the form was opened on: refused if the branch you're using has changed since (e.g. in another tab). */
+  forSettingsId?: string
 ): Promise<ActionResult<SettingsData & { shiftClashes?: { clashes: string[]; more: number } }>> {
   const data = normalizeDocumentFields(input);
   const authResult = await checkAuth("settings:manage");
   if (!authResult) {
-    return { success: false, error: "Unauthorized" };
+    return { success: false, error: "You don't have permission to do this." };
   }
 
   try {
@@ -191,6 +204,9 @@ export async function updateSettings(
 
     if (!existingSettings) {
       return { success: false, error: "Settings not found" };
+    }
+    if (forSettingsId !== undefined && forSettingsId !== existingSettings.id) {
+      return { success: false, error: "You've switched to another branch since this page was opened, so nothing was saved. Refresh the page and try again." };
     }
 
     // Validate timezone if provided. Use Intl.DateTimeFormat (accepts "UTC" and all
@@ -327,14 +343,17 @@ export async function updateSettings(
     revalidatePath("/dashboard/settings");
     await invalidateDashboardCache(authResult.salonId);
     // A new timezone can make someone's shifts here overlap theirs at another branch: saved anyway, and said
-    const shiftClashes = data.timezone !== undefined && data.timezone !== existingSettings.timezone
+    const clashesFound = data.timezone !== undefined && data.timezone !== existingSettings.timezone
       ? await shiftsOverlappingElsewhere(prisma, authResult.salonId, updatedSettings.timezone).catch((e: unknown): { clashes: string[]; more: number } => { console.error("Couldn't check shifts after a timezone change:", e); return { clashes: [], more: 0 }; })
       : { clashes: [], more: 0 };
+    // Already saved: if checking who may see the list fails, give only the count
+    const listed = clashesFound.clashes.length + clashesFound.more === 0 || (await seesSchedules(authResult).catch((e: unknown): boolean => { console.error("Couldn't check Schedules access after saving settings:", e); return false; }));
+    const shiftClashes = listed ? clashesFound : countOnly(clashesFound);
 
     return {
       success: true,
       data: {
-        ...(shiftClashes.clashes.length > 0 && { shiftClashes }),
+        ...(shiftClashes.clashes.length + shiftClashes.more > 0 && { shiftClashes }),
         ...updatedSettings,
         defaultBookingMode: asBookingMode(updatedSettings.defaultBookingMode),
         receiptSize: asReceiptSize(updatedSettings.receiptSize),

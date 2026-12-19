@@ -34,7 +34,7 @@ export interface PermissionMatrixData {
 export async function getPermissionMatrix(): Promise<ActionResult<PermissionMatrixData>> {
   const authResult = await checkAuth("permissions:manage");
   if (!authResult) {
-    return { success: false, error: "Unauthorized" };
+    return { success: false, error: "You don't have permission to do this." };
   }
 
   try {
@@ -118,7 +118,7 @@ export async function updateRolePermissions(input: {
 }): Promise<ActionResult<null>> {
   const authResult = await checkAuth("permissions:manage");
   if (!authResult) {
-    return { success: false, error: "Unauthorized" };
+    return { success: false, error: "You don't have permission to do this." };
   }
 
   // Validate input shape
@@ -317,7 +317,7 @@ export async function updateRolePermissions(input: {
 export async function resetRolePermissionsToDefaults(roleDefinitionId: string): Promise<ActionResult<null>> {
   const authResult = await checkAuth("permissions:manage");
   if (!authResult) {
-    return { success: false, error: "Unauthorized" };
+    return { success: false, error: "You don't have permission to do this." };
   }
 
   try {
@@ -428,7 +428,7 @@ export async function getUserPermissionOverrides(
 ): Promise<ActionResult<UserPermissionOverrideData>> {
   const authResult = await checkAuth("permissions:manage");
   if (!authResult) {
-    return { success: false, error: "Unauthorized" };
+    return { success: false, error: "You don't have permission to do this." };
   }
 
   try {
@@ -522,7 +522,7 @@ export async function updateUserPermissions(
 ): Promise<ActionResult<null>> {
   const authResult = await checkAuth("permissions:manage");
   if (!authResult) {
-    return { success: false, error: "Unauthorized" };
+    return { success: false, error: "You don't have permission to do this." };
   }
 
   // Validate input
@@ -670,7 +670,7 @@ export async function clearUserPermissionOverrides(
 ): Promise<ActionResult<null>> {
   const authResult = await checkAuth("permissions:manage");
   if (!authResult) {
-    return { success: false, error: "Unauthorized" };
+    return { success: false, error: "You don't have permission to do this." };
   }
 
   try {

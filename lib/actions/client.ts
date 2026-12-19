@@ -34,7 +34,7 @@ export async function getClients(params: ClientSearchParams = {}): Promise<Actio
 }>> {
   const authResult = await checkAuth("clients:view");
   if (!authResult) {
-    return { success: false, error: "Unauthorized" };
+    return { success: false, error: "You don't have permission to do this." };
   }
 
   const { query, tags, isActive = true, isWalkIn, page = 1, limit = 10 } = params;
@@ -185,7 +185,7 @@ export async function getClientHeldDeposits(clientId: string): Promise<number> {
 export async function getClient(id: string): Promise<ActionResult<ClientWithRelations | null>> {
   const authResult = await checkAuth("clients:view");
   if (!authResult) {
-    return { success: false, error: "Unauthorized" };
+    return { success: false, error: "You don't have permission to do this." };
   }
 
   try {
@@ -211,7 +211,7 @@ export async function getClient(id: string): Promise<ActionResult<ClientWithRela
 export async function createClient(data: ClientFormData): Promise<ActionResult<{ id: string }>> {
   const authResult = await checkAuth("clients:create");
   if (!authResult) {
-    return { success: false, error: "Unauthorized" };
+    return { success: false, error: "You don't have permission to do this." };
   }
 
   const validationResult = clientSchema.safeParse(data);
@@ -268,7 +268,7 @@ export async function createClient(data: ClientFormData): Promise<ActionResult<{
 export async function createWalkInClient(data: WalkInClientData): Promise<ActionResult<{ id: string; firstName: string }>> {
   const authResult = await checkAuth("clients:create");
   if (!authResult) {
-    return { success: false, error: "Unauthorized" };
+    return { success: false, error: "You don't have permission to do this." };
   }
 
   const validationResult = walkInClientSchema.safeParse(data);
@@ -333,7 +333,7 @@ export async function createWalkInClient(data: WalkInClientData): Promise<Action
 export async function createBookingClient(data: BookingClientData): Promise<ActionResult<{ id: string; firstName: string }>> {
   const authResult = await checkAuth("clients:create");
   if (!authResult) {
-    return { success: false, error: "Unauthorized" };
+    return { success: false, error: "You don't have permission to do this." };
   }
 
   const validationResult = bookingClientSchema.safeParse(data);
@@ -382,7 +382,7 @@ export async function createBookingClient(data: BookingClientData): Promise<Acti
 export async function updateClient(data: { id: string } & Partial<ClientFormData>): Promise<ActionResult> {
   const authResult = await checkAuth("clients:update");
   if (!authResult) {
-    return { success: false, error: "Unauthorized" };
+    return { success: false, error: "You don't have permission to do this." };
   }
 
   const validationResult = clientUpdateSchema.safeParse(data);
@@ -471,7 +471,7 @@ export async function getClientBookingContext(
 ): Promise<ActionResult<ClientBookingContext>> {
   const authResult = await checkAuth("clients:view");
   if (!authResult) {
-    return { success: false, error: "Unauthorized" };
+    return { success: false, error: "You don't have permission to do this." };
   }
 
   const orgSalonIds = await getOrganizationSalonIds(authResult.salonId);
@@ -529,7 +529,7 @@ export async function getClientBookingContext(
 export async function deleteClient(id: string): Promise<ActionResult> {
   const authResult = await checkAuth("clients:delete");
   if (!authResult) {
-    return { success: false, error: "Unauthorized" };
+    return { success: false, error: "You don't have permission to do this." };
   }
 
   // Allow deleting clients from any branch in the org
@@ -574,7 +574,7 @@ export async function deleteClient(id: string): Promise<ActionResult> {
 export async function restoreClient(id: string): Promise<ActionResult> {
   const authResult = await checkAuth("clients:update");
   if (!authResult) {
-    return { success: false, error: "Unauthorized" };
+    return { success: false, error: "You don't have permission to do this." };
   }
 
   const orgSalonIds = await getOrganizationSalonIds(authResult.salonId);
@@ -609,7 +609,7 @@ export async function restoreClient(id: string): Promise<ActionResult> {
 export async function getAllTags(): Promise<ActionResult<string[]>> {
   const authResult = await checkAuth("clients:view");
   if (!authResult) {
-    return { success: false, error: "Unauthorized" };
+    return { success: false, error: "You don't have permission to do this." };
   }
 
   try {

@@ -50,6 +50,26 @@ describe("changing a branch's timezone", () => {
     const moved = await updateSettings({ timezone: "Europe/London" });
     expect(moved.success && moved.data.shiftClashes).toBeUndefined();
   });
+
+  it("gives only how many overlaps to someone who can't open Schedules (not whose shifts or when)", async () => {
+    mockClashes.mockResolvedValueOnce({ clashes: [CLASH], more: 2 });
+    vi.mocked(hasPermission).mockResolvedValueOnce(false);
+    const result = await updateSettings({ timezone: "Europe/London" });
+    expect(result.success && result.data.shiftClashes).toEqual({ clashes: [], more: 3 });
+  });
+
+  it("still says it's saved when checking who may see the list fails after saving (giving only the count)", async () => {
+    mockClashes.mockResolvedValueOnce({ clashes: [CLASH], more: 0 });
+    vi.mocked(isModuleEnabled).mockRejectedValueOnce(new Error("redis down"));
+    const result = await updateSettings({ timezone: "Europe/London" });
+    expect(result.success && result.data.shiftClashes).toEqual({ clashes: [], more: 1 });
+  });
+
+  it("is refused, saving nothing, when the branch you're using changed since the page opened", async () => {
+    expect(await updateSettings({ timezone: "Europe/London" }, "set_other")).toEqual({ success: false, error: expect.stringContaining("switched to another branch") });
+    expect(db.settings.update).not.toHaveBeenCalled();
+    expect((await updateSettings({ timezone: "Europe/London" }, "set1")).success).toBe(true);
+  });
 });
 
 describe("checking a timezone before it's saved", () => {
@@ -58,6 +78,12 @@ describe("checking a timezone before it's saved", () => {
     expect(await previewTimezoneOverlaps("Europe/London")).toEqual({ success: true, data: { clashes: [CLASH], more: 2, canSeeSchedules: true } });
     expect(mockClashes).toHaveBeenCalledWith(db, "karachi", "Europe/London", { except: "Asia/Karachi" });
     expect(db.settings.update).not.toHaveBeenCalled();
+  });
+
+  it("gives only how many to someone who can't open Schedules", async () => {
+    mockClashes.mockResolvedValueOnce({ clashes: [CLASH], more: 2 });
+    vi.mocked(hasPermission).mockResolvedValueOnce(false);
+    expect(await previewTimezoneOverlaps("Europe/London")).toEqual({ success: true, data: { clashes: [], more: 3, canSeeSchedules: false } });
   });
 
   it("says whether they can open the Schedules page to fix them: allowed to see schedules, with the module on", async () => {
@@ -80,7 +106,7 @@ describe("checking a timezone before it's saved", () => {
 
   it("is only for someone who can manage settings, and says so when the check fails", async () => {
     vi.mocked(checkAuth).mockResolvedValueOnce(null);
-    expect(await previewTimezoneOverlaps("Europe/London")).toEqual({ success: false, error: "Unauthorized" });
+    expect(await previewTimezoneOverlaps("Europe/London")).toEqual({ success: false, error: "You don't have permission to do this." });
     expect(checkAuth).toHaveBeenCalledWith("settings:manage");
     db.settings.findUnique.mockResolvedValueOnce(null);
     expect(await previewTimezoneOverlaps("Europe/London")).toEqual({ success: false, error: "Settings not found" });

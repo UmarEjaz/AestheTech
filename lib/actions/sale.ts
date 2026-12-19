@@ -144,7 +144,7 @@ export async function getSales(params: SaleSearchParams = {}): Promise<ActionRes
 }>> {
   const authResult = await checkAuth("sales:view");
   if (!authResult) {
-    return { success: false, error: "Unauthorized" };
+    return { success: false, error: "You don't have permission to do this." };
   }
 
   const validatedParams = saleSearchSchema.safeParse(params);
@@ -211,7 +211,7 @@ export async function getSales(params: SaleSearchParams = {}): Promise<ActionRes
 export async function getSale(id: string): Promise<ActionResult<SaleListItem>> {
   const authResult = await checkAuth("sales:view");
   if (!authResult) {
-    return { success: false, error: "Unauthorized" };
+    return { success: false, error: "You don't have permission to do this." };
   }
 
   try {
@@ -235,7 +235,7 @@ export async function getSale(id: string): Promise<ActionResult<SaleListItem>> {
 export async function createSale(data: CreateSaleInput): Promise<ActionResult<SaleListItem>> {
   const authResult = await checkAuth("sales:create");
   if (!authResult) {
-    return { success: false, error: "Unauthorized" };
+    return { success: false, error: "You don't have permission to do this." };
   }
 
   const validationResult = createSaleSchema.safeParse(data);
@@ -439,7 +439,7 @@ export async function completeSale(data: CompleteSaleInput): Promise<ActionResul
 }>> {
   const authResult = await checkAuth("sales:create");
   if (!authResult) {
-    return { success: false, error: "Unauthorized" };
+    return { success: false, error: "You don't have permission to do this." };
   }
 
   const validationResult = completeSaleSchema.safeParse(data);
@@ -823,7 +823,7 @@ export async function quickSale(data: CreateSaleInput & {
 }>> {
   const authResult = await checkAuth("sales:create");
   if (!authResult) {
-    return { success: false, error: "Unauthorized" };
+    return { success: false, error: "You don't have permission to do this." };
   }
 
   // First create the sale
@@ -845,7 +845,7 @@ export async function quickSale(data: CreateSaleInput & {
 export async function deleteSale(id: string): Promise<ActionResult<void>> {
   const authResult = await checkAuth("sales:delete");
   if (!authResult) {
-    return { success: false, error: "Unauthorized" };
+    return { success: false, error: "You don't have permission to do this." };
   }
 
   try {
@@ -889,7 +889,7 @@ export async function getTodaysSalesSummary(): Promise<ActionResult<{
 }>> {
   const authResult = await checkAuth("sales:view");
   if (!authResult) {
-    return { success: false, error: "Unauthorized" };
+    return { success: false, error: "You don't have permission to do this." };
   }
 
   try {
@@ -924,7 +924,7 @@ export async function getTodaysSalesSummary(): Promise<ActionResult<{
 export async function getClientSales(clientId: string): Promise<ActionResult<SaleListItem[]>> {
   const authResult = await checkAuth("sales:view");
   if (!authResult) {
-    return { success: false, error: "Unauthorized" };
+    return { success: false, error: "You don't have permission to do this." };
   }
 
   try {

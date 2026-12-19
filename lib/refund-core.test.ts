@@ -251,7 +251,7 @@ describe("refundSettings", () => {
       data: { goldThreshold: 300, platinumThreshold: 900, currencyCode: "GBP" },
     } as Awaited<ReturnType<typeof getSettings>>);
     expect(await refundSettings()).toEqual({ thresholds: { goldThreshold: 300, platinumThreshold: 900 }, currencyCode: "GBP" });
-    vi.mocked(getSettings).mockResolvedValueOnce({ success: false, error: "Unauthorized" });
+    vi.mocked(getSettings).mockResolvedValueOnce({ success: false, error: "You don't have permission to do this." });
     expect(await refundSettings()).toEqual({ thresholds: { goldThreshold: 500, platinumThreshold: 1000 }, currencyCode: "USD" });
   });
 });

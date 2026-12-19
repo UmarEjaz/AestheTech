@@ -155,7 +155,7 @@ export async function createRecurringSeries(
 }>> {
   const authResult = await checkAuth("appointments:create");
   if (!authResult) {
-    return { success: false, error: "Unauthorized" };
+    return { success: false, error: "You don't have permission to do this." };
   }
 
   const validationResult = recurringAppointmentSchema.safeParse(data);
@@ -385,7 +385,7 @@ export async function getRecurringSeries(params?: {
 }): Promise<ActionResult<RecurringSeriesListItem[]>> {
   const authResult = await checkAuth("appointments:view");
   if (!authResult) {
-    return { success: false, error: "Unauthorized" };
+    return { success: false, error: "You don't have permission to do this." };
   }
 
   const { clientId, activeOnly = true, includePaused = true } = params || {};
@@ -415,7 +415,7 @@ export async function getRecurringSeries(params?: {
 export async function getRecurringSeriesById(id: string): Promise<ActionResult<RecurringSeriesListItem>> {
   const authResult = await checkAuth("appointments:view");
   if (!authResult) {
-    return { success: false, error: "Unauthorized" };
+    return { success: false, error: "You don't have permission to do this." };
   }
 
   try {
@@ -444,7 +444,7 @@ export async function updateRecurringSeries(
 ): Promise<ActionResult<RecurringSeriesListItem>> {
   const authResult = await checkAuth("appointments:update");
   if (!authResult) {
-    return { success: false, error: "Unauthorized" };
+    return { success: false, error: "You don't have permission to do this." };
   }
 
   const validationResult = updateRecurringSeriesSchema.safeParse(data);
@@ -518,7 +518,7 @@ export async function updateSeriesAppointments(
 ): Promise<ActionResult<{ updatedCount: number; skippedDueToConflict: string[] }>> {
   const authResult = await checkAuth("appointments:update");
   if (!authResult) {
-    return { success: false, error: "Unauthorized" };
+    return { success: false, error: "You don't have permission to do this." };
   }
 
   const validationResult = updateRecurringSeriesSchema.safeParse(data);
@@ -558,8 +558,8 @@ export async function updateSeriesAppointments(
       return { success: false, error: "This recurring series has been cancelled" };
     }
 
-    // Update the series record first
-    await updateRecurringSeries(seriesId, data);
+    const seriesSaved = await updateRecurringSeries(seriesId, data); // the series first; refused (its person stopped taking bookings meanwhile): change nothing else
+    if (!seriesSaved.success) return { success: false, error: seriesSaved.error };
 
     // Update future appointments (use new bufferMinutes if provided, otherwise use existing)
     let updatedCount = 0, gone = false; // gone: the person picked was found removed partway
@@ -657,7 +657,7 @@ function parseTimeOfDay(timeOfDay: string): { hours: number; minutes: number } {
 export async function cancelRecurringSeries(seriesId: string): Promise<ActionResult<{ cancelledCount: number }>> {
   const authResult = await checkAuth("appointments:cancel");
   if (!authResult) {
-    return { success: false, error: "Unauthorized" };
+    return { success: false, error: "You don't have permission to do this." };
   }
 
   try {
@@ -722,7 +722,7 @@ export async function pauseSeries(
 ): Promise<ActionResult<RecurringSeriesListItem>> {
   const authResult = await checkAuth("appointments:update");
   if (!authResult) {
-    return { success: false, error: "Unauthorized" };
+    return { success: false, error: "You don't have permission to do this." };
   }
 
   const validationResult = pauseSeriesSchema.safeParse(data);
@@ -779,7 +779,7 @@ export async function pauseSeries(
 export async function resumeSeries(seriesId: string): Promise<ActionResult<RecurringSeriesListItem>> {
   const authResult = await checkAuth("appointments:update");
   if (!authResult) {
-    return { success: false, error: "Unauthorized" };
+    return { success: false, error: "You don't have permission to do this." };
   }
 
   try {
@@ -833,7 +833,7 @@ export async function extendSeries(
 ): Promise<ActionResult<{ createdCount: number; skippedDates: string[] }>> {
   const authResult = await checkAuth("appointments:create");
   if (!authResult) {
-    return { success: false, error: "Unauthorized" };
+    return { success: false, error: "You don't have permission to do this." };
   }
 
   const validationResult = extendSeriesSchema.safeParse(data);
@@ -1008,7 +1008,7 @@ export async function cloneSeries(
 ): Promise<ActionResult<RecurringSeriesListItem>> {
   const authResult = await checkAuth("appointments:create");
   if (!authResult) {
-    return { success: false, error: "Unauthorized" };
+    return { success: false, error: "You don't have permission to do this." };
   }
 
   const validationResult = cloneSeriesSchema.safeParse(data);
@@ -1077,7 +1077,7 @@ export async function addExceptionDate(
 ): Promise<ActionResult<{ id: string }>> {
   const authResult = await checkAuth("appointments:update");
   if (!authResult) {
-    return { success: false, error: "Unauthorized" };
+    return { success: false, error: "You don't have permission to do this." };
   }
 
   const validationResult = exceptionDateSchema.safeParse(data);
@@ -1157,7 +1157,7 @@ export async function addExceptionDate(
 export async function removeExceptionDate(exceptionId: string): Promise<ActionResult<void>> {
   const authResult = await checkAuth("appointments:update");
   if (!authResult) {
-    return { success: false, error: "Unauthorized" };
+    return { success: false, error: "You don't have permission to do this." };
   }
 
   try {
@@ -1199,7 +1199,7 @@ export async function getExceptionDates(seriesId: string): Promise<ActionResult<
 }[]>> {
   const authResult = await checkAuth("appointments:view");
   if (!authResult) {
-    return { success: false, error: "Unauthorized" };
+    return { success: false, error: "You don't have permission to do this." };
   }
 
   try {
@@ -1225,7 +1225,7 @@ export async function getExceptionDates(seriesId: string): Promise<ActionResult<
 export async function detachOccurrence(appointmentId: string): Promise<ActionResult<void>> {
   const authResult = await checkAuth("appointments:update");
   if (!authResult) {
-    return { success: false, error: "Unauthorized" };
+    return { success: false, error: "You don't have permission to do this." };
   }
 
   try {
@@ -1273,7 +1273,7 @@ export async function cancelFromDate(
 ): Promise<ActionResult<{ cancelledCount: number }>> {
   const authResult = await checkAuth("appointments:cancel");
   if (!authResult) {
-    return { success: false, error: "Unauthorized" };
+    return { success: false, error: "You don't have permission to do this." };
   }
 
   const validationResult = cancelFromDateSchema.safeParse(data);
@@ -1418,7 +1418,7 @@ export async function previewRecurringConflicts(
 ): Promise<ActionResult<RecurringPreviewResult>> {
   const authResult = await checkAuth("appointments:view");
   if (!authResult) {
-    return { success: false, error: "Unauthorized" };
+    return { success: false, error: "You don't have permission to do this." };
   }
 
   const validationResult = recurringAppointmentSchema.safeParse(data);
@@ -1613,7 +1613,7 @@ export async function getAlternativeSlots(params: {
 }): Promise<ActionResult<{ startTime: Date; endTime: Date }[]>> {
   const authResult = await checkAuth("appointments:view");
   if (!authResult) {
-    return { success: false, error: "Unauthorized" };
+    return { success: false, error: "You don't have permission to do this." };
   }
 
   const { staffId, date, serviceId, preferredTime } = params;

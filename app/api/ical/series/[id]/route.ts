@@ -8,16 +8,16 @@ import { hasPermission } from "@/lib/permissions";
 export async function GET(
   request: NextRequest,
   { params }: { params: Promise<{ id: string }> }
-) {
+): Promise<NextResponse> {
   try {
     const session = await auth();
     if (!session?.user) {
-      return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+      return NextResponse.json({ error: "You don't have permission to do this." }, { status: 401 });
     }
 
     const isSuperAdmin = session.user.isSuperAdmin === true;
     if (!session.user.salonRole && !isSuperAdmin) {
-      return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+      return NextResponse.json({ error: "You don't have permission to do this." }, { status: 401 });
     }
     const roleId = session.user.salonRoleId ?? null;
     const salonId = session.user.salonId;

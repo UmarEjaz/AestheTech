@@ -66,6 +66,29 @@ describe("shiftsOverlappingElsewhere", () => {
     expect(await shiftsOverlappingElsewhere(dbWith(here, early).db, "karachi", "Asia/Dubai", { from: FROM })).toEqual({ clashes: ["Emma Wilson's Monday 09:00–10:00 shift here overlaps their Monday 05:00–06:00 shift at London (London time)."], more: 0 });
   });
 
+  it("lists two people with the same name and hours twice, telling them apart by email (only then)", async () => {
+    const twins = [{ ...here[0], staff: { ...here[0].staff, email: "emma@a.com" } }, { ...here[0], staffId: "emma2", staff: { ...here[0].staff, email: "emma.w@b.com" } }];
+    const result = await shiftsOverlappingElsewhere(dbWith(twins, [london[0], { ...london[0], staffId: "emma2" }]).db, "karachi", "Europe/London", { from: FROM });
+    expect(result.clashes).toEqual([
+      "Emma Wilson (emma@a.com)'s Monday 09:00–10:00 shift here overlaps their Monday 09:00–10:00 shift at London.",
+      "Emma Wilson (emma.w@b.com)'s Monday 09:00–10:00 shift here overlaps their Monday 09:00–10:00 shift at London.",
+    ]);
+    // The same name typed with other capitals or spaces counts as the same
+    const lower = [twins[0], { ...twins[1], staff: { ...twins[1].staff, firstName: "emma ", lastName: "wilson" } }];
+    const both = await shiftsOverlappingElsewhere(dbWith(lower, [london[0], { ...london[0], staffId: "emma2" }]).db, "karachi", "Europe/London", { from: FROM });
+    expect(both.clashes[0]).toContain("(emma@a.com)");
+    // One person alone: just the name, even with an email on file
+    const alone = await shiftsOverlappingElsewhere(dbWith([twins[0]], [london[0]]).db, "karachi", "Europe/London", { from: FROM });
+    expect(alone.clashes).toEqual(["Emma Wilson's Monday 09:00–10:00 shift here overlaps their Monday 09:00–10:00 shift at London."]);
+  });
+
+  it("lists them all when asked (the Schedules page), past a hundred", async () => {
+    const people = Array.from({ length: 102 }, (_, i) => ({ ...here[0], staffId: `p${i}`, staff: { firstName: `P${i}`, lastName: "Lee" } }));
+    const theirs = people.map((p) => ({ ...london[0], staffId: p.staffId }));
+    expect(await shiftsOverlappingElsewhere(dbWith(people, theirs).db, "karachi", "Europe/London", { from: FROM, max: Infinity })).toMatchObject({ more: 0, clashes: expect.arrayContaining([expect.stringContaining("P101 Lee")]) });
+    expect((await shiftsOverlappingElsewhere(dbWith(people, theirs).db, "karachi", "Europe/London", { from: FROM, max: Infinity })).clashes).toHaveLength(102);
+  });
+
   it("lists every clash up to a hundred, then says how many more, so the reply stays small", async () => {
     const people = Array.from({ length: 102 }, (_, i) => ({ ...here[0], staffId: `p${i}`, staff: { firstName: `P${i}`, lastName: "Lee" } }));
     const theirs = people.map((p) => ({ ...london[0], staffId: p.staffId }));

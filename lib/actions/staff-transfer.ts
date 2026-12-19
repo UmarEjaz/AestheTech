@@ -45,7 +45,7 @@ async function rolesAtBranches(salonIds: string[]): Promise<(salonId: string) =>
  */
 export async function getStaffBranches(userId?: string): Promise<ActionResult<StaffBranchRow[]>> {
   const authResult = await checkAuth("staff:view");
-  if (!authResult) return { success: false, error: "Unauthorized" };
+  if (!authResult) return { success: false, error: "You don't have permission to do this." };
 
   try {
     const org = await loadOrg(authResult.salonId);
@@ -116,7 +116,7 @@ export async function saveStaffBranch(raw: {
   editOnly?: boolean;
 }): Promise<ActionResult<{ id: string; isServiceProvider: boolean }>> {
   const authResult = await checkAuth("staff:view");
-  if (!authResult) return { success: false, error: "Unauthorized" };
+  if (!authResult) return { success: false, error: "You don't have permission to do this." };
   const parsedInput = branchPlaceSchema.safeParse(raw);
   if (!parsedInput.success) return { success: false, error: "Invalid request" };
   const asked = parsedInput.data;
@@ -240,7 +240,7 @@ async function mayAddElsewhere(
  */
 export async function findExistingStaff(raw: { email?: string; phone?: string }): Promise<ActionResult<ExistingPerson | null>> {
   const authResult = await checkAuth("staff:create");
-  if (!authResult) return { success: false, error: "Unauthorized" };
+  if (!authResult) return { success: false, error: "You don't have permission to do this." };
   const parsed = z.object({ email: z.string().max(255).optional(), phone: z.string().max(40).optional() }).safeParse(raw);
   if (!parsed.success) return { success: false, error: "Invalid request" };
   const email = parsed.data.email?.trim().toLowerCase() || null;
@@ -295,7 +295,7 @@ export async function assignStaffToBranch(
   isServiceProvider = true
 ): Promise<ActionResult<{ id: string }>> {
   const authResult = await checkAuth("staff:view");
-  if (!authResult) return { success: false, error: "Unauthorized" };
+  if (!authResult) return { success: false, error: "You don't have permission to do this." };
   if (![userId, targetSalonId, roleDefinitionId].every((v) => idSchema.safeParse(v).success) || typeof isServiceProvider !== "boolean") return { success: false, error: "Invalid request" };
   // "Already works there" is decided inside the save, after it has checked the branch is in your organization
   // (so nothing is said about branches outside it) and under its lock (so a second add can't overwrite the first)
@@ -312,7 +312,7 @@ export async function removeStaffFromBranch(
 ): Promise<ActionResult> {
   const authResult = await checkAuth("staff:view");
   if (!authResult) {
-    return { success: false, error: "Unauthorized" };
+    return { success: false, error: "You don't have permission to do this." };
   }
   if (!idSchema.safeParse(userId).success || !idSchema.safeParse(salonId).success) return { success: false, error: "Invalid request" };
 

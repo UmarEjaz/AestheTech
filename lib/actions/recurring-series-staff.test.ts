@@ -137,6 +137,14 @@ describe("moving a series' coming bookings to someone else", () => {
     expect((db.appointment.findMany.mock.calls as unknown as [{ where: { salon: { OR: object[] } } }][])[0][0].where.salon.OR).toEqual(expect.arrayContaining([{ id: "main" }]));
   });
 
+  it("moves no booking when the series itself is refused (the person stopped taking bookings between the two checks)", async () => {
+    mockVerify.mockResolvedValueOnce({ ok: true }).mockResolvedValueOnce(refused); // fine at first, refused for the series
+    const at = new Date("2027-01-05T10:00:00Z");
+    db.recurringAppointmentSeries.findFirst.mockResolvedValue({ id: "s1", staffId: "emma", isActive: true, bufferMinutes: 0, appointments: [{ id: "a1", startTime: at, endTime: new Date(at.getTime() + 1_800_000), pastStaffIds: [], services: [{ staffId: "emma", duration: 30 }] }], exceptions: [], service: { duration: 30, price: 20 } });
+    expect(await updateSeriesAppointments("s1", { staffId: "liam" })).toEqual({ success: false, error: refused.error });
+    expect(db.appointment.update).not.toHaveBeenCalled();
+  });
+
   it("a time change moves each booking's busy window too, checked for whoever is on that booking now", async () => {
     const at = new Date("2027-01-05T10:00:00Z");
     db.recurringAppointmentSeries.findFirst.mockResolvedValue({ id: "s1", staffId: "emma", isActive: true, bufferMinutes: 0, appointments: [{ id: "a2", startTime: at, endTime: new Date(at.getTime() + 1_800_000), pastStaffIds: ["emma"], services: [{ id: "l1", staffId: "liam", duration: 30 }] }], exceptions: [], service: { duration: 30, price: 20 } });

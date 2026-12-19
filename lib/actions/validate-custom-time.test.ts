@@ -80,11 +80,11 @@ afterEach(() => {
 });
 
 describe("validateCustomTime", () => {
-  it("returns Unauthorized when not authenticated", async () => {
+  it("refuses when not signed in", async () => {
     mockCheckAuth.mockResolvedValue(null);
     const res = await validateCustomTime({ assignments: oneService, startTime: at(10) });
     expect(res.success).toBe(false);
-    if (!res.success) expect(res.error).toBe("Unauthorized");
+    if (!res.success) expect(res.error).toBe("You don't have permission to do this.");
   });
 
   it("accepts a valid in-hours, conflict-free time", async () => {

@@ -91,7 +91,7 @@ describe("the super admin's salon page", () => {
 
   it("is for super admins only", async () => {
     mockAuth.mockResolvedValue({ user: { isSuperAdmin: false } });
-    expect(await getSalonById("north")).toEqual({ success: false, error: "Unauthorized" });
+    expect(await getSalonById("north")).toEqual({ success: false, error: "You don't have permission to do this." });
     expect(db.salon.findUnique).not.toHaveBeenCalled();
   });
 });

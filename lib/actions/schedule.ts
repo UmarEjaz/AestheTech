@@ -42,7 +42,7 @@ export async function getSchedules(params: {
 } = {}): Promise<ActionResult<ScheduleListItem[]>> {
   const authResult = await checkAuth("schedules:view");
   if (!authResult) {
-    return { success: false, error: "Unauthorized" };
+    return { success: false, error: "You don't have permission to do this." };
   }
 
   const { staffId, dayOfWeek } = params;
@@ -71,7 +71,7 @@ export async function getSchedules(params: {
 export async function getStaffSchedule(staffId: string): Promise<ActionResult<ScheduleListItem[]>> {
   const authResult = await checkAuth("schedules:view");
   if (!authResult) {
-    return { success: false, error: "Unauthorized" };
+    return { success: false, error: "You don't have permission to do this." };
   }
 
   try {
@@ -92,7 +92,7 @@ export async function getStaffSchedule(staffId: string): Promise<ActionResult<Sc
 export async function getSchedule(id: string): Promise<ActionResult<ScheduleListItem>> {
   const authResult = await checkAuth("schedules:view");
   if (!authResult) {
-    return { success: false, error: "Unauthorized" };
+    return { success: false, error: "You don't have permission to do this." };
   }
 
   try {
@@ -127,7 +127,7 @@ async function assertStillHere(tx: Prisma.TransactionClient, staffId: string, sa
 export async function createSchedule(data: ScheduleFormData): Promise<ActionResult<ScheduleListItem>> {
   const authResult = await checkAuth("schedules:create");
   if (!authResult) {
-    return { success: false, error: "Unauthorized" };
+    return { success: false, error: "You don't have permission to do this." };
   }
 
   const validationResult = scheduleSchema.safeParse(data);
@@ -190,7 +190,7 @@ export async function updateSchedule(
 ): Promise<ActionResult<ScheduleListItem>> {
   const authResult = await checkAuth("schedules:update");
   if (!authResult) {
-    return { success: false, error: "Unauthorized" };
+    return { success: false, error: "You don't have permission to do this." };
   }
 
   const validationResult = scheduleSchema.safeParse(data);
@@ -270,7 +270,7 @@ async function assertWorkingWeekLeft(tx: Prisma.TransactionClient, staffId: stri
 export async function deleteSchedule(id: string): Promise<ActionResult<void>> {
   const authResult = await checkAuth("schedules:delete");
   if (!authResult) {
-    return { success: false, error: "Unauthorized" };
+    return { success: false, error: "You don't have permission to do this." };
   }
 
   try {
@@ -306,10 +306,10 @@ export async function deleteSchedule(id: string): Promise<ActionResult<void>> {
 /** For the Schedules page: the shifts here that overlap shifts at another branch (after a timezone change), worked out fresh each time. */
 export async function getShiftOverlaps(): Promise<ActionResult<{ clashes: string[]; more: number }>> {
   const authResult = await checkAuth("schedules:view");
-  if (!authResult) return { success: false, error: "Unauthorized" };
+  if (!authResult) return { success: false, error: "You don't have permission to do this." };
   try {
     const settings = await prisma.settings.findUnique({ where: { salonId: authResult.salonId }, select: { timezone: true } });
-    return { success: true, data: await shiftsOverlappingElsewhere(prisma, authResult.salonId, settings?.timezone || "UTC") };
+    return { success: true, data: await shiftsOverlappingElsewhere(prisma, authResult.salonId, settings?.timezone || "UTC", { max: Infinity }) }; // all of them, to fix
   } catch (error) {
     console.error("Error checking shifts that overlap another branch:", error);
     return { success: false, error: "Couldn't check for overlapping shifts" };
@@ -335,7 +335,7 @@ export async function getStaffWithSchedules(): Promise<ActionResult<{
 }[]>> {
   const authResult = await checkAuth("schedules:view");
   if (!authResult) {
-    return { success: false, error: "Unauthorized" };
+    return { success: false, error: "You don't have permission to do this." };
   }
 
   try {
@@ -434,7 +434,7 @@ function assertWeekSavePermitted(
 export async function setWeekSchedule(data: WeekScheduleFormData): Promise<ActionResult<ScheduleListItem[]>> {
   const authResult = await checkAuthBasic();
   if (!authResult) {
-    return { success: false, error: "Unauthorized" };
+    return { success: false, error: "You don't have permission to do this." };
   }
   if (!authResult.isSuperAdmin && !(await isModuleEnabled(authResult.salonId, "schedules"))) {
     return { success: false, error: "Schedules is not enabled for this salon." };
@@ -526,7 +526,7 @@ export async function copySchedule(
 ): Promise<ActionResult<ScheduleListItem[]>> {
   const authResult = await checkAuthBasic();
   if (!authResult) {
-    return { success: false, error: "Unauthorized" };
+    return { success: false, error: "You don't have permission to do this." };
   }
   if (!authResult.isSuperAdmin && !(await isModuleEnabled(authResult.salonId, "schedules"))) {
     return { success: false, error: "Schedules is not enabled for this salon." };
@@ -603,7 +603,7 @@ export async function reassignSchedule(
 ): Promise<ActionResult<ScheduleListItem>> {
   const authResult = await checkAuth("schedules:update");
   if (!authResult) {
-    return { success: false, error: "Unauthorized" };
+    return { success: false, error: "You don't have permission to do this." };
   }
 
   if (newDayOfWeek < 0 || newDayOfWeek > 6) {
@@ -673,7 +673,7 @@ export async function getAvailabilityForDate(date: Date): Promise<ActionResult<{
 }[]>> {
   const authResult = await checkAuth("schedules:view");
   if (!authResult) {
-    return { success: false, error: "Unauthorized" };
+    return { success: false, error: "You don't have permission to do this." };
   }
 
   const dayOfWeek = date.getDay();

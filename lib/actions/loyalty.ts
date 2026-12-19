@@ -11,7 +11,7 @@ import { logAudit } from "./audit";
  */
 export async function processExpiredPoints(): Promise<ActionResult<ExpiryResult>> {
   const authResult = await checkAuth("settings:manage");
-  if (!authResult) return { success: false, error: "Unauthorized" };
+  if (!authResult) return { success: false, error: "You don't have permission to do this." };
 
   try {
     const result = await expirePoints(authResult.salonId);

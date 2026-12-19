@@ -54,7 +54,7 @@ const KEEP_HISTORY = "This user has appointments, sales or other records. Please
  */
 export async function getEveryBranchRefusal(id: string): Promise<ActionResult<string | null>> {
   const authResult = await checkAuth("staff:view");
-  if (!authResult) return { success: false, error: "Unauthorized" };
+  if (!authResult) return { success: false, error: "You don't have permission to do this." };
   if (typeof id !== "string" || id.length === 0) return { success: false, error: "Invalid request" };
   try {
     const target = await prisma.user.findFirst({ where: { id, isSuperAdmin: false, userSalons: { some: { salonId: authResult.salonId, isActive: true } } }, select: { id: true, firstName: true } });
@@ -112,7 +112,7 @@ export type UserDetail = {
 export async function getUserById(id: string): Promise<ActionResult<UserDetail>> {
   const authResult = await checkAuth("staff:view");
   if (!authResult) {
-    return { success: false, error: "Unauthorized" };
+    return { success: false, error: "You don't have permission to do this." };
   }
 
   try {
@@ -173,8 +173,8 @@ export async function getUserById(id: string): Promise<ActionResult<UserDetail>>
       salonId: authResult.salonId,
       services: { some: { staffId: id } },
     };
-    const [recentAppointments, appointmentCount] = await Promise.all([
-      prisma.appointment.findMany({
+    const [recentAppointments, appointmentCount] = await Promise.all([ // which clients and when: only for someone who may see appointments
+      hasPermission(authResult.roleId, "appointments:view", authResult.isSuperAdmin, authResult.salonId, authResult.userId).then((sees) => !sees ? [] : prisma.appointment.findMany({
         where: staffAppointmentWhere,
         orderBy: { startTime: "desc" },
         take: 10,
@@ -189,7 +189,7 @@ export async function getUserById(id: string): Promise<ActionResult<UserDetail>>
             select: { service: { select: { name: true } } },
           },
         },
-      }),
+      })),
       prisma.appointment.count({ where: staffAppointmentWhere }),
     ]);
 
@@ -223,7 +223,7 @@ export async function getUserById(id: string): Promise<ActionResult<UserDetail>>
 export async function createUser(data: UserFormData): Promise<ActionResult<{ id: string }>> {
   const authResult = await checkAuth("staff:create");
   if (!authResult) {
-    return { success: false, error: "Unauthorized" };
+    return { success: false, error: "You don't have permission to do this." };
   }
 
   // Validate input
@@ -348,7 +348,7 @@ export async function createUser(data: UserFormData): Promise<ActionResult<{ id:
 export async function updateUser(data: UserUpdateData): Promise<ActionResult<{ id: string }>> {
   const authResult = await checkAuthBasic();
   if (!authResult) {
-    return { success: false, error: "Unauthorized" };
+    return { success: false, error: "You don't have permission to do this." };
   }
   if (!authResult.isSuperAdmin && !(await isModuleEnabled(authResult.salonId, "staff"))) {
     return { success: false, error: "Staff is not enabled for this salon." };
@@ -369,7 +369,7 @@ export async function updateUser(data: UserUpdateData): Promise<ActionResult<{ i
   if (!isSelfEdit) {
     const hasUpdatePerm = await hasPermission(authResult.roleId || null, "staff:update", authResult.isSuperAdmin, authResult.salonId, authResult.userId);
     if (!hasUpdatePerm) {
-      return { success: false, error: "Unauthorized" };
+      return { success: false, error: "You don't have permission to do this." };
     }
   }
 
@@ -521,7 +521,7 @@ export async function updateUser(data: UserUpdateData): Promise<ActionResult<{ i
 export async function changePassword(data: PasswordChangeData): Promise<ActionResult> {
   const authResult = await checkAuth("staff:update");
   if (!authResult) {
-    return { success: false, error: "Unauthorized" };
+    return { success: false, error: "You don't have permission to do this." };
   }
 
   // Validate input
@@ -577,7 +577,7 @@ export async function changePassword(data: PasswordChangeData): Promise<ActionRe
 export async function toggleUserActive(id: string, want?: boolean): Promise<ActionResult<{ isActive: boolean }>> {
   const authResult = await checkAuth("staff:update");
   if (!authResult) {
-    return { success: false, error: "Unauthorized" };
+    return { success: false, error: "You don't have permission to do this." };
   }
   if (typeof id !== "string" || !id || (want !== undefined && typeof want !== "boolean")) return { success: false, error: "Invalid request" };
 
@@ -654,7 +654,7 @@ export async function updateStaffDetails(changes: { id: string; firstName?: stri
 export async function deleteUser(id: string): Promise<ActionResult> {
   const authResult = await checkAuth("staff:delete");
   if (!authResult) {
-    return { success: false, error: "Unauthorized" };
+    return { success: false, error: "You don't have permission to do this." };
   }
 
   // Get current user data
@@ -735,7 +735,7 @@ export async function deleteUser(id: string): Promise<ActionResult> {
 export async function getActiveStaff(branchFilter: "current" | "all" = "current"): Promise<ActionResult<{ id: string; firstName: string; lastName: string; role: string }[]>> {
   const authResult = await checkAuth("staff:view");
   if (!authResult) {
-    return { success: false, error: "Unauthorized" };
+    return { success: false, error: "You don't have permission to do this." };
   }
 
   try {

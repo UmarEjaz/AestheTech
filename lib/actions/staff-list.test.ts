@@ -62,6 +62,6 @@ describe("the staff list", () => {
   it("refuses a bad request, and someone not allowed to see staff", async () => {
     expect(await getUsers({ page: 0 })).toEqual({ success: false, error: "Invalid request" });
     mockCheckAuth.mockResolvedValue(null);
-    expect(await getUsers({})).toEqual({ success: false, error: "Unauthorized" });
+    expect(await getUsers({})).toEqual({ success: false, error: "You don't have permission to do this." });
   });
 });

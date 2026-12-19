@@ -41,7 +41,7 @@ class CancelRefusal extends Error {}
 export async function cancelInvoice(input: CancelInvoiceInput): Promise<ActionResult<CancelInvoiceResult>> {
   const authResult = await checkAuth("invoices:delete");
   if (!authResult) {
-    return { success: false, error: "Unauthorized" };
+    return { success: false, error: "You don't have permission to do this." };
   }
 
   const parsed = cancelInvoiceSchema.safeParse(input);

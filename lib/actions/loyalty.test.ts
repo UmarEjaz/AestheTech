@@ -39,7 +39,7 @@ describe("processExpiredPoints", () => {
 
   it("refuses without the settings permission, and never runs for every salon", async () => {
     mockCheckAuth.mockResolvedValue(null);
-    expect(await processExpiredPoints()).toEqual({ success: false, error: "Unauthorized" });
+    expect(await processExpiredPoints()).toEqual({ success: false, error: "You don't have permission to do this." });
     expect(mockExpire).not.toHaveBeenCalled();
   });
 });

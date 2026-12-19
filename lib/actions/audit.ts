@@ -113,15 +113,15 @@ export async function getAuditLogs(
   params: GetAuditLogsParams = {}
 ): Promise<ActionResult<{ logs: AuditLogEntry[]; total: number; page: number; pageSize: number }>> {
   const session = await auth();
-  if (!session?.user) return { success: false, error: "Unauthorized" };
-  if (!session.user.salonRole && !session.user.isSuperAdmin) return { success: false, error: "Unauthorized" };
+  if (!session?.user) return { success: false, error: "You don't have permission to do this." };
+  if (!session.user.salonRole && !session.user.isSuperAdmin) return { success: false, error: "You don't have permission to do this." };
 
   const roleId = session.user.salonRoleId ?? null;
   const salonId = session.user.salonId;
   const userId = session.user.id;
   const isSuperAdmin = session.user.isSuperAdmin === true;
   if (!await hasPermission(roleId, "audit:view", isSuperAdmin, salonId, userId)) {
-    return { success: false, error: "Unauthorized" };
+    return { success: false, error: "You don't have permission to do this." };
   }
 
   const page = params.page ?? 1;
@@ -196,15 +196,15 @@ export async function getAuditLogs(
  */
 export async function getAuditActions(branchFilter: "current" | "all" = "current"): Promise<ActionResult<string[]>> {
   const session = await auth();
-  if (!session?.user) return { success: false, error: "Unauthorized" };
-  if (!session.user.salonRole && !session.user.isSuperAdmin) return { success: false, error: "Unauthorized" };
+  if (!session?.user) return { success: false, error: "You don't have permission to do this." };
+  if (!session.user.salonRole && !session.user.isSuperAdmin) return { success: false, error: "You don't have permission to do this." };
 
   const roleId = session.user.salonRoleId ?? null;
   const salonId = session.user.salonId;
   const userId = session.user.id;
   const isSuperAdmin = session.user.isSuperAdmin === true;
   if (!await hasPermission(roleId, "audit:view", isSuperAdmin, salonId, userId)) {
-    return { success: false, error: "Unauthorized" };
+    return { success: false, error: "You don't have permission to do this." };
   }
 
   try {
@@ -235,15 +235,15 @@ export async function getAuditActions(branchFilter: "current" | "all" = "current
  */
 export async function getAuditEntityTypes(branchFilter: "current" | "all" = "current"): Promise<ActionResult<string[]>> {
   const session = await auth();
-  if (!session?.user) return { success: false, error: "Unauthorized" };
-  if (!session.user.salonRole && !session.user.isSuperAdmin) return { success: false, error: "Unauthorized" };
+  if (!session?.user) return { success: false, error: "You don't have permission to do this." };
+  if (!session.user.salonRole && !session.user.isSuperAdmin) return { success: false, error: "You don't have permission to do this." };
 
   const roleId = session.user.salonRoleId ?? null;
   const salonId = session.user.salonId;
   const userId = session.user.id;
   const isSuperAdmin = session.user.isSuperAdmin === true;
   if (!await hasPermission(roleId, "audit:view", isSuperAdmin, salonId, userId)) {
-    return { success: false, error: "Unauthorized" };
+    return { success: false, error: "You don't have permission to do this." };
   }
 
   try {

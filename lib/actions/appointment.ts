@@ -117,7 +117,7 @@ export async function getAppointments(params: {
 }>> {
   const authResult = await checkAuth("appointments:view");
   if (!authResult) {
-    return { success: false, error: "Unauthorized" };
+    return { success: false, error: "You don't have permission to do this." };
   }
 
   const { date, startDate, endDate, staffId, clientId, status, page = 1, limit = 50 } = params;
@@ -180,7 +180,7 @@ export async function getAppointments(params: {
 export async function getAppointment(id: string): Promise<ActionResult<AppointmentListItem>> {
   const authResult = await checkAuth("appointments:view");
   if (!authResult) {
-    return { success: false, error: "Unauthorized" };
+    return { success: false, error: "You don't have permission to do this." };
   }
 
   try {
@@ -235,7 +235,7 @@ export async function createAppointment(
 ): Promise<ActionResult<AppointmentListItem>> {
   const authResult = await checkAuth("appointments:create");
   if (!authResult) {
-    return { success: false, error: "Unauthorized" };
+    return { success: false, error: "You don't have permission to do this." };
   }
 
   const validationResult = appointmentSchema.safeParse(data);
@@ -363,7 +363,7 @@ export async function updateAppointment(
 ): Promise<ActionResult<AppointmentListItem>> {
   const authResult = await checkAuth("appointments:update");
   if (!authResult) {
-    return { success: false, error: "Unauthorized" };
+    return { success: false, error: "You don't have permission to do this." };
   }
 
   const validationResult = appointmentSchema.safeParse(data);
@@ -501,7 +501,7 @@ export async function updateAppointmentStatus(
   const requiredPermission = data.status === "CANCELLED" ? "appointments:cancel" : "appointments:update";
   const authResult = await checkAuth(requiredPermission);
   if (!authResult) {
-    return { success: false, error: "Unauthorized" };
+    return { success: false, error: "You don't have permission to do this." };
   }
 
   const validationResult = appointmentStatusSchema.safeParse(data);
@@ -623,7 +623,7 @@ export async function rescheduleAppointment(
 ): Promise<ActionResult<AppointmentListItem>> {
   const authResult = await checkAuth("appointments:update");
   if (!authResult) {
-    return { success: false, error: "Unauthorized" };
+    return { success: false, error: "You don't have permission to do this." };
   }
 
   const validationResult = rescheduleSchema.safeParse(data);
@@ -742,7 +742,7 @@ export async function rescheduleAppointment(
 export async function cancelAppointment(id: string): Promise<ActionResult<AppointmentListItem>> {
   const authResult = await checkAuth("appointments:cancel");
   if (!authResult) {
-    return { success: false, error: "Unauthorized" };
+    return { success: false, error: "You don't have permission to do this." };
   }
 
   try {
@@ -792,7 +792,7 @@ export async function cancelAppointment(id: string): Promise<ActionResult<Appoin
 export async function deleteAppointment(id: string): Promise<ActionResult<void>> {
   const authResult = await checkAuth("appointments:delete");
   if (!authResult) {
-    return { success: false, error: "Unauthorized" };
+    return { success: false, error: "You don't have permission to do this." };
   }
 
   try {
@@ -986,7 +986,7 @@ export async function getAvailableSlots(params: {
 }): Promise<ActionResult<{ startTime: Date; endTime: Date }[]>> {
   const authResult = await checkAuth("appointments:view");
   if (!authResult) {
-    return { success: false, error: "Unauthorized" };
+    return { success: false, error: "You don't have permission to do this." };
   }
 
   const validated = availableSlotsSchema.safeParse(params);
@@ -1065,7 +1065,7 @@ export async function validateCustomTime(params: {
 > {
   const authResult = await checkAuth("appointments:view");
   if (!authResult) {
-    return { success: false, error: "Unauthorized" };
+    return { success: false, error: "You don't have permission to do this." };
   }
 
   const validated = validateCustomTimeSchema.safeParse(params);
@@ -1236,7 +1236,7 @@ export async function getStaffForAppointments(): Promise<ActionResult<{
 }[]>> {
   const authResult = await checkAuth("appointments:view");
   if (!authResult) {
-    return { success: false, error: "Unauthorized" };
+    return { success: false, error: "You don't have permission to do this." };
   }
 
   try {
@@ -1274,7 +1274,7 @@ export async function getAppointmentsForCalendar(params: {
 }): Promise<ActionResult<AppointmentListItem[]>> {
   const authResult = await checkAuth("appointments:view");
   if (!authResult) {
-    return { success: false, error: "Unauthorized" };
+    return { success: false, error: "You don't have permission to do this." };
   }
 
   const validated = calendarQuerySchema.safeParse(params);
@@ -1320,7 +1320,7 @@ export async function getAppointmentsForCalendar(params: {
  */
 export async function getLaneTimeOff(params: { startDate: Date; endDate: Date }): Promise<ActionResult<Record<string, DaysOff[]>>> {
   const authResult = await checkAuth("appointments:view");
-  if (!authResult) return { success: false, error: "Unauthorized" };
+  if (!authResult) return { success: false, error: "You don't have permission to do this." };
   const validated = calendarQuerySchema.safeParse(params);
   if (!validated.success) return { success: false, error: validated.error.issues[0].message };
   const { startDate, endDate } = validated.data;
@@ -1365,7 +1365,7 @@ export async function addAppointmentDeposit(
 ): Promise<ActionResult<{ id: string; depositPaid: number }>> {
   const authResult = await checkAuth("appointments:update");
   if (!authResult) {
-    return { success: false, error: "Unauthorized" };
+    return { success: false, error: "You don't have permission to do this." };
   }
   // Recording a deposit creates a Payment (real money), so also require a financial permission —
   // editing appointments alone shouldn't grant the ability to take payments.
