@@ -27,6 +27,7 @@ import { canSaveWeek } from "@/lib/validations/schedule";
 import { BackToStaff, StaffStepper } from "@/components/staff/staff-profile-nav";
 import { staffNeighbours } from "@/lib/staff-neighbours";
 import { isModuleEnabled } from "@/lib/actions/modules";
+import { seesAppointmentsAt } from "@/lib/appointment-visibility";
 import { getTimeOff, timeOffPermissions } from "@/lib/actions/time-off";
 import { StaffTimeOffCard } from "@/components/staff/staff-time-off-card";
 
@@ -65,7 +66,7 @@ export default async function StaffDetailPage({
     can("appointments:delete"),
     Promise.all(["schedules:create", "schedules:update", "schedules:delete"].map(can)),
     salonId ? isModuleEnabled(salonId, "schedules") : Promise.resolve(false),
-    can("appointments:view"), // the recent appointments list (clients and times) is only for someone who may see appointments
+    salonId ? seesAppointmentsAt(salonId, userRoleId, isSuperAdmin, permUserId) : Promise.resolve(false), // the recent appointments list (clients and times), as on the Appointments page
   ]);
 
   const [result, settingsResult, branchesResult, neighbours, timeOff, timeOffCan] = await Promise.all([

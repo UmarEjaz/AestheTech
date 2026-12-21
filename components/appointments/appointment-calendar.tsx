@@ -1,13 +1,6 @@
 "use client";
 
-import {
-  useState,
-  useEffect,
-  useCallback,
-  useRef,
-  type KeyboardEvent as ReactKeyboardEvent,
-  type MouseEvent as ReactMouseEvent, type ReactElement,
-} from "react";
+import { useState, useEffect, useCallback, useRef, type KeyboardEvent as ReactKeyboardEvent, type MouseEvent as ReactMouseEvent, type ReactElement } from "react";
 import { useRouter } from "next/navigation";
 import { z } from "zod";
 import { Check, ChevronLeft, ChevronRight, ChevronsUpDown, Loader2 } from "lucide-react";
@@ -20,14 +13,15 @@ import { TZDate } from "@date-fns/tz";
 import { addMinutes, addDays } from "date-fns";
 import { formatInTz, formatTimeRangeInTz } from "@/lib/utils/timezone";
 import { EventClickArg, DatesSetArg, EventDropArg } from "@fullcalendar/core";
-import { AppointmentListItem, getAppointmentsForCalendar, getLaneTimeOff, rescheduleAppointment } from "@/lib/actions/appointment";
+import { AppointmentListItem, getAppointmentsForCalendar, getLaneTimeOff, getStaffForAppointments, rescheduleAppointment } from "@/lib/actions/appointment";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { AppointmentDetailModal } from "./appointment-detail-modal";
 import { StaffLaneGrid } from "./staff-lane-grid";
-import { laneTimeOff, lanesFor, withDaysOff, type LaneStaff, type TimeOffInView } from "./lane-staff";
+import { bookableNow, laneTimeOff, lanesFor, withDaysOff, type FreshStaff, type LaneStaff, type TimeOffInView } from "./lane-staff";
 import { CalendarEmptyState } from "./calendar-empty-state";
+import { StaffLoadWarning } from "./staff-load-warning";
 import { useReloadKey } from "./use-reload-key";
 import {
   STATUS_COLORS,
@@ -81,19 +75,21 @@ interface AppointmentCalendarProps {
   currencyCode: string;
 }
 
+const NO_STAFF: LaneStaff[] = []; // the same list every time, so a fresher one can be matched to it
 export function AppointmentCalendar({
   initialAppointments,
   canCreate = false,
   canUpdate = false,
   canCancel = false,
   canDelete = false, staffYouManage = [],
-  staff: staffGiven = [],
+  staff: staffGiven = NO_STAFF,
   businessHoursStart = "08:00",
   businessHoursEnd = "20:00",
   timezone,
   currencyCode,
 }: AppointmentCalendarProps): ReactElement {
-  const router = useRouter(), staff = staffGiven ?? [];
+  const [freshStaff, setFreshStaff] = useState<FreshStaff | null>(null); // who can be booked, as the Staff view last reloaded it
+  const router = useRouter(), bookable = bookableNow(staffGiven, freshStaff), staff = bookable ?? [];
   const calendarRef = useRef<FullCalendar>(null);
   const [appointments, setAppointments] = useState<AppointmentListItem[]>(initialAppointments);
   // Which providers to show. Empty = all staff. (Multi-select: view several providers at once.)
@@ -183,9 +179,11 @@ export function AppointmentCalendar({
     // Only fetch the selected providers' appointments (empty = all) so the payload matches the lanes
     // actually shown when the staff filter narrows the view.
     // ...and everyone's time off on those days, so a lane says "Off" on a past day too (with a warning if it can't load)
-    Promise.all([getAppointmentsForCalendar({ startDate: rangeStart, endDate: rangeEnd, staffIds: selectedStaffIds }), laneTimeOff(getLaneTimeOff({ startDate: rangeStart, endDate: rangeEnd }), formatInTz(rangeStart, "yyyy-MM-dd", timezone), formatInTz(rangeEnd, "yyyy-MM-dd", timezone))])
-      .then(([result, off]) => {
+    // ...and who can be booked, so a change made in another tab (bookings turned on or off) shows too
+    Promise.all([getAppointmentsForCalendar({ startDate: rangeStart, endDate: rangeEnd, staffIds: selectedStaffIds }), laneTimeOff(getLaneTimeOff({ startDate: rangeStart, endDate: rangeEnd }), formatInTz(rangeStart, "yyyy-MM-dd", timezone), formatInTz(rangeEnd, "yyyy-MM-dd", timezone)), getStaffForAppointments().catch(() => null)])
+      .then(([result, off, nowBookable]) => {
         if (seq !== laneSeqRef.current) return;
+        if (nowBookable?.success) setFreshStaff({ given: staffGiven, staff: nowBookable.data });
         setLaneLoading(false);
         setLaneDaysOff(off);
         if (!off) toast.warning(`Couldn't load time off for these days, so some "Off" notes may be missing.`, { id: "lane-time-off", action: { label: "Try again", onClick: () => setLaneRefreshKey((k) => k + 1) } });
@@ -685,6 +683,7 @@ export function AppointmentCalendar({
         if (canCreate) e.currentTarget.focus({ preventScroll: true });
       }}
     >
+      {bookable === null && <StaffLoadWarning /> /* until a list loads: the page's, or the Staff view's own reload */}
       <style jsx global>{`
         .appointment-calendar .fc {
           --fc-border-color: hsl(var(--border));
@@ -1111,7 +1110,7 @@ export function AppointmentCalendar({
       {isLaneView && (
         <StaffLaneGrid
           appointments={laneAppointments}
-          staff={lanesFor(withDaysOff(staff, laneDaysOff), laneAppointments, selectedStaffIds, staffGiven !== null)}
+          staff={lanesFor(withDaysOff(staff, laneDaysOff), laneAppointments, selectedStaffIds, bookable !== null)}
           date={laneDate}
           span={laneSpan}
           businessHoursStart={businessHoursStart}

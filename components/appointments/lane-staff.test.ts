@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { offOn, lanesFor, type DaysOff, withDaysOff, laneTimeOff } from "./lane-staff";
+import { offOn, lanesFor, type DaysOff, withDaysOff, laneTimeOff, bookableNow } from "./lane-staff";
 import type { AppointmentListItem } from "@/lib/actions/appointment";
 
 const appt = (...staff: { id: string; firstName: string; lastName?: string | null; daysOff?: DaysOff[] }[]): AppointmentListItem =>
@@ -25,9 +25,29 @@ describe("lanesFor", () => {
     expect(lanesFor([], [appt({ id: "zoe", firstName: "Zoe" })], [], false)).toEqual([{ id: "zoe", firstName: "Zoe", lastName: "", closed: false, daysOff: undefined }]);
   });
 
+  it("when the staff list couldn't be loaded, keeps the chosen staff's bookings in view when the view is filtered", () => {
+    const zoe = { id: "zoe", firstName: "Zoe" };
+    expect(lanesFor([], [appt(zoe, liam)], ["zoe"], false)).toEqual([{ id: "zoe", firstName: "Zoe", lastName: "", closed: false, daysOff: undefined }]);
+  });
+
   it("shows only the chosen staff when the view is filtered", () => {
     const emma = { id: "emma", firstName: "Emma", lastName: "Wilson" };
     expect(lanesFor([liam, emma], [appt({ id: "zoe", firstName: "Zoe" })], ["emma"])).toEqual([emma]);
+  });
+});
+
+describe("bookableNow", () => {
+  const emma = { id: "emma", firstName: "Emma", lastName: "Wilson" };
+  it("uses the Staff view's fresher list (a change made in another tab), even when the page's couldn't load", () => {
+    const given = [liam];
+    expect(bookableNow(given, { given, staff: [liam, emma] })).toEqual([liam, emma]);
+    expect(bookableNow(null, { given: null, staff: [emma] })).toEqual([emma]);
+  });
+
+  it("uses the page's list when there's nothing fresher, or the page loaded its list again since", () => {
+    expect(bookableNow([liam], null)).toEqual([liam]);
+    expect(bookableNow(null, null)).toBeNull();
+    expect(bookableNow([emma], { given: [liam], staff: [liam] })).toEqual([emma]);
   });
 });
 

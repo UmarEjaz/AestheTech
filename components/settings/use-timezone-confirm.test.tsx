@@ -78,6 +78,28 @@ describe("asking before a timezone change makes shifts overlap", () => {
   });
 });
 
+describe("the message after saving", () => {
+  /** Checks first (they could open Schedules then), then saves with what the save found. */
+  function SaveHarness({ found }: { found: { clashes: string[]; more: number } }): ReactElement {
+    const { confirmTimezone, timezoneDialog, savedToast } = useTimezoneConfirm();
+    return (
+      <>
+        <button onClick={async () => { if (await confirmTimezone("Europe/London")) savedToast(found); }}>Save</button>
+        {timezoneDialog}
+      </>
+    );
+  }
+
+  it("goes by what the save found: only a count means they can't open Schedules now, even if they could when it checked", async () => {
+    mockPreview.mockResolvedValue({ success: true, data: { clashes: [], more: 0, canSeeSchedules: true } });
+    render(<SaveHarness found={{ clashes: [], more: 2 }} />);
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(mockToastSuccess).toHaveBeenCalledWith("Settings updated successfully", {
+      duration: 8_000, description: "2 shift overlaps with another branch to fix. Ask someone who manages schedules.",
+    }));
+  });
+});
+
 describe("savedSettingsToast", () => {
   it("is a plain message when nothing overlaps", () => {
     savedSettingsToast(undefined, true);

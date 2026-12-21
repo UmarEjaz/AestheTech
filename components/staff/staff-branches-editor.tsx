@@ -43,10 +43,14 @@ export function StaffBranchesEditor({ userId, personName, rows, timezone }: Staf
  * What to save at a branch: a new place (only ever added, never an edit of one added meanwhile), or only what changed
  * in an existing one (never bringing back a place removed meanwhile, nor undoing someone else's change to the other field).
  */
-function placeChange(userId: string, salonId: string, m: StaffBranchRow["membership"], roleId: string, bookable: boolean): Parameters<typeof saveStaffBranch>[0] {
+function placeChange(userId: string, salonId: string, m: Saved, roleId: string, bookable: boolean): Parameters<typeof saveStaffBranch>[0] {
   if (m === null) return { userId, salonId, roleId, isServiceProvider: bookable, addOnly: true };
   return { userId, salonId, editOnly: true, ...(roleId !== m.roleId && { roleId }), ...(bookable !== m.isServiceProvider && { isServiceProvider: bookable }) };
 }
+
+/** A place as saved: what the row compares its drafts with. */
+type Saved = { roleId: string; isServiceProvider: boolean } | null;
+const savedKey = (m: Saved): string => `${m === null}:${m?.roleId}:${m?.isServiceProvider}`;
 
 function BranchRow({ userId, personName, row, timezone }: { userId: string; personName: string; row: StaffBranchRow; timezone: string }): ReactElement {
   const m = row.membership;
@@ -59,26 +63,28 @@ function BranchRow({ userId, personName, row, timezone }: { userId: string; pers
   const [isPending, startTransition] = useTransition();
   const router = useRouter();
 
-  // When the saved values change (this row's save, or a change made elsewhere), each field not being edited takes
-  // the new value, and one being edited keeps the draft. A field this row just saved takes what was saved, even if
-  // someone changed it again meanwhile (it's no longer a draft).
-  const saved = `${m === null}:${m?.roleId}:${m?.isServiceProvider}`;
-  const [seen, setSeen] = useState({ saved, m });
-  // What this row's last save sent: a field still showing what was sent isn't a draft any more
-  const [sent, setSent] = useState<{ place?: true; roleId?: string; bookable?: boolean } | null>(null);
-  if (seen.saved !== saved) {
-    const was = seen.m;
-    if ((sent?.place && worksHere) || worksHere === (was !== null)) setWorksHere(m !== null);
-    if ((sent?.roleId !== undefined && roleId === sent.roleId) || roleId === (was?.roleId ?? "")) setRoleId(m?.roleId ?? "");
-    if ((sent?.bookable !== undefined && bookable === sent.bookable) || bookable === (was?.isServiceProvider ?? true)) setBookable(m?.isServiceProvider ?? true);
-    setSent(null);
+  // When the saved values change, each field not being edited takes the new value, and one being edited keeps the draft
+  const saved = savedKey(m);
+  const [seen, setSeen] = useState<{ saved: string; m: Saved }>({ saved, m });
+  const [addedMeanwhile, setAddedMeanwhile] = useState(false);
+  const [ownSave, setOwnSave] = useState<{ row: StaffBranchRow; now: Saved } | null>(null); // this row's save, till the page refreshes
+  const refreshedSinceSave = ownSave !== null && row !== ownSave.row;
+  if (refreshedSinceSave || (ownSave === null && seen.saved !== saved)) {
+    const was = refreshedSinceSave ? ownSave.now : seen.m; // what this row saved counts as seen, even if put back meanwhile
+    const lostAdd = was === null && m !== null && worksHere && !isPending; // someone else added them first: show what they saved
+    if (lostAdd || worksHere === (was !== null)) setWorksHere(m !== null);
+    if (lostAdd || roleId === (was?.roleId ?? "")) setRoleId(m?.roleId ?? "");
+    if (lostAdd || bookable === (was?.isServiceProvider ?? true)) setBookable(m?.isServiceProvider ?? true);
+    setAddedMeanwhile(lostAdd);
+    setOwnSave(null);
     setTriedSave(false);
     setSeen({ saved, m });
   }
 
   // Their current role stays listed even when it isn't one you could give (e.g. a branch owner)
   const roles = m && !row.roles.some((r) => r.id === m.roleId) ? [{ id: m.roleId, name: m.roleName, slug: "" }, ...row.roles] : row.roles;
-  const changed = m === null ? worksHere : roleId !== m.roleId || bookable !== m.isServiceProvider;
+  const base = ownSave ? ownSave.now : m; // just saved: compared with that, not with the page from before the save
+  const changed = base === null ? worksHere : roleId !== base.roleId || bookable !== base.isServiceProvider;
 
   // Unticking a branch they work at asks straight away; ticking one they don't work at waits for Save
   function toggleWorksHere(checked: boolean): void {
@@ -109,16 +115,21 @@ function BranchRow({ userId, personName, row, timezone }: { userId: string; pers
       document.getElementById(`${id}-role`)?.focus();
       return;
     }
+    setAddedMeanwhile(false);
     startTransition(async () => {
       const roleName = roles.find((r) => r.id === roleId)?.name ?? "";
-      const change = placeChange(userId, row.salonId, m, roleId, bookable);
+      const change = placeChange(userId, row.salonId, base, roleId, bookable);
       const result = await orOffline(saveStaffBranch(change));
       if (!result.success) {
         toast.error(result.error);
         return;
       }
-      setSent({ ...(m === null && { place: true as const }), ...(change.roleId !== undefined && { roleId: change.roleId }), ...(change.isServiceProvider !== undefined && { bookable: change.isServiceProvider }) });
       const canBook = result.data.isServiceProvider; // as saved: someone may have changed it meanwhile
+      const now = { roleId: change.roleId ?? m?.roleId ?? roleId, isServiceProvider: canBook }; // what's saved now, as far as this save knows
+      setWorksHere(true);
+      setRoleId(now.roleId);
+      setBookable(canBook);
+      setOwnSave({ row, now }); // the page as it was when Save was pressed: once it refreshes, it shows what's saved
       if (m === null) toast.success(`${personName} now works at ${row.name} as ${roleName}${canBook ? " and can be booked there" : ""}.`);
       else if (change.roleId) toast.success(`${personName} is now ${roleName} at ${row.name}, ${canBook ? "and can be booked there" : "and can't be booked there"}.`);
       else toast.success(canBook ? `Clients can now book ${personName} at ${row.name}.` : `Clients can no longer book ${personName} at ${row.name}.`); // only bookings changed: their role may have been changed meanwhile
@@ -147,6 +158,7 @@ function BranchRow({ userId, personName, row, timezone }: { userId: string; pers
         )}
       </div>
 
+      {addedMeanwhile && worksHere && <p className="text-sm text-muted-foreground" role="status">Someone else just added {personName} here as {m?.roleName}. Change it below if needed.</p>}
       {!worksHere ? (
         <p className="text-sm text-muted-foreground">Doesn&apos;t work here.</p>
       ) : row.canEdit ? (

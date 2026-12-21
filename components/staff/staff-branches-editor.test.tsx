@@ -102,6 +102,33 @@ describe("StaffBranchesEditor", () => {
     expect(within(card("South")).queryByRole("button", { name: "Save" })).toBeNull();
   });
 
+  it("after its own save, shows a change made just after it even when that puts things back as they were before the save", async () => {
+    const { rerender } = render(<StaffBranchesEditor userId="sara" personName="Sara" rows={rows} timezone="UTC" />);
+    fireEvent.pointerDown(within(card("South")).getByRole("combobox"), { button: 0, ctrlKey: false, pointerType: "mouse" });
+    fireEvent.click(screen.getByRole("option", { name: "Admin" }));
+    fireEvent.click(within(card("South")).getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(mockToastSuccess).toHaveBeenCalled());
+    expect(within(card("South")).queryByRole("button", { name: "Save" })).toBeNull(); // saved: not a draft any more
+    expect(within(card("South")).getByRole("combobox").textContent).toContain("Admin"); // the page hasn't refreshed yet: what was saved stays
+    // Someone else made her Staff again before the page refreshed: the refresh looks just like before the save
+    rerender(<StaffBranchesEditor userId="sara" personName="Sara" rows={rows.map((r) => ({ ...r }))} timezone="UTC" />);
+    expect(within(card("South")).getByRole("combobox").textContent).toContain("Staff");
+    expect(within(card("South")).queryByRole("button", { name: "Save" })).toBeNull();
+  });
+
+  it("an unsaved add at a branch where someone else adds them first shows what they saved, and says so (no Save offered)", () => {
+    const { rerender } = render(<StaffBranchesEditor userId="sara" personName="Sara" rows={rows} timezone="UTC" />);
+    fireEvent.click(within(card("North")).getByRole("checkbox"));
+    fireEvent.pointerDown(within(card("North")).getByRole("combobox"), { button: 0, ctrlKey: false, pointerType: "mouse" });
+    fireEvent.click(screen.getByRole("option", { name: "Admin" }));
+    const added = rows.map((r) => (r.salonId === "north" ? { ...r, membership: { roleId: "r_staff", roleName: "Staff", isServiceProvider: false } } : r));
+    rerender(<StaffBranchesEditor userId="sara" personName="Sara" rows={added} timezone="UTC" />);
+    const north = within(card("North"));
+    expect(north.getByText("Someone else just added Sara here as Staff. Change it below if needed.")).toBeTruthy();
+    expect(north.getByRole("combobox").textContent).toContain("Staff");
+    expect(north.queryByRole("button", { name: "Save" })).toBeNull(); // Save would have changed their place without saying
+  });
+
   it("a new pick made after its own save stays a draft when another change comes in later", async () => {
     const { rerender } = render(<StaffBranchesEditor userId="sara" personName="Sara" rows={rows} timezone="UTC" />);
     const pick = (name: string): void => {

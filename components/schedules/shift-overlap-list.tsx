@@ -40,7 +40,7 @@ export function ShiftOverlapList({ found, moreNote }: ShiftOverlapListProps): Re
       {clashes.length > OVERLAPS_SHOWN && (
         // Stays in place (Show all ↔ Show fewer) so keyboard focus isn't lost
         <Button type="button" variant="link" size="sm" className="h-auto p-0 text-inherit" aria-expanded={showAll} aria-controls={listId} onClick={() => setOpenFor(showAll ? null : found)}>
-          {showAll ? "Show fewer" : `Show all ${overlapCount(found)}`}
+          {showAll ? "Show fewer" : `Show all ${clashes.length}` /* the ones described here: any past those are counted below */}
         </Button>
       )}
     </div>

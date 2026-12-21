@@ -24,7 +24,7 @@ describe("ShiftOverlapList", () => {
   it("counts those past the hundred described, saying so once opened", () => {
     render(<ShiftOverlapList found={{ clashes, more: 3 }} moreNote={note} />);
     expect(screen.queryByText("…and 3 more.")).toBeNull();
-    fireEvent.click(screen.getByRole("button", { name: "Show all 11" }));
+    fireEvent.click(screen.getByRole("button", { name: "Show all 8" }));
     expect(screen.getByText("…and 3 more.")).toBeTruthy();
     expect(overlapCount({ clashes, more: 3 })).toBe(11);
   });

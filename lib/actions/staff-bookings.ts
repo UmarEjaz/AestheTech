@@ -6,6 +6,7 @@ import { prisma } from "@/lib/prisma";
 import { isRealDay } from "@/lib/utils/real-day";
 import { checkAuth } from "@/lib/auth-helpers";
 import { hasPermission } from "@/lib/permissions";
+import { seesAppointmentsAt } from "@/lib/appointment-visibility";
 import { branchAuthorities, loadOrg } from "@/lib/branch-authority";
 import { activeMemberAt, bookableStaffAt, pastStaffAfter } from "@/lib/bookable-staff";
 import { runSerializable } from "@/lib/db-retry";
@@ -141,8 +142,8 @@ export async function getUpcomingBookings(input: { userId: string; salonId: stri
     // anyone else is told only how many there are, so the box can still say to switch there, or who to ask
     const there = salonId === authResult.salonId ? null : (await branchAuthorities(authResult, org.rootId, [salonId])).get(salonId);
     const seesDetails = there
-      ? there.superAdmin || there.orgOwner || (there.roleId !== null && (await hasPermission(there.roleId, "appointments:view", false, salonId, authResult.userId)))
-      : await hasPermission(authResult.roleId, "appointments:view", authResult.isSuperAdmin, authResult.salonId, authResult.userId);
+      ? there.superAdmin || ((there.orgOwner || there.roleId !== null) && (await seesAppointmentsAt(salonId, there.orgOwner ? null : there.roleId, false, authResult.userId, there.orgOwner)))
+      : await seesAppointmentsAt(authResult.salonId, authResult.roleId, authResult.isSuperAdmin, authResult.userId);
     if (!seesDetails) {
       return { success: true, data: { total: await prisma.appointment.count({ where }), items: [], hasMore: false, before: 0, reassignTo: null, timezone: tz, countOnly: true } };
     }

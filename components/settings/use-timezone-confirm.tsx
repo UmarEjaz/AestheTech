@@ -70,8 +70,8 @@ export function useTimezoneConfirm(): {
       </AlertDialogContent>
     </AlertDialog>
   );
-  // The server lists them only for someone who can open Schedules, so a list says so even when the check before had failed
-  const savedToast = (found?: ShiftOverlaps): void => savedSettingsToast(found, canSeeSchedules.current || (found?.clashes.length ?? 0) > 0);
+  // The server lists them only for someone who can open Schedules, so its answer at saving says whether they can now
+  const savedToast = (found?: ShiftOverlaps): void => savedSettingsToast(found, (found?.clashes.length ?? 0) > 0);
   return { confirmTimezone, timezoneDialog: timezoneDialog || null, savedToast };
 }
 

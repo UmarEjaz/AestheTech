@@ -48,7 +48,7 @@ export async function laneTimeOff(load: Promise<ActionResult<Record<string, Days
  * (`known` false), the others' lanes show their bookings without saying they're closed: that isn't known.
  */
 export function lanesFor(bookable: LaneStaff[], appointments: AppointmentListItem[], filter: string[], known = true): LaneStaff[] {
-  if (filter.length > 0) return bookable.filter((s) => filter.includes(s.id));
+  if (filter.length > 0 && known) return bookable.filter((s) => filter.includes(s.id));
   const listed = new Set(bookable.map((s) => s.id));
   const others: LaneStaff[] = []; // not bookable here, with bookings in view
   for (const appt of appointments) {
@@ -59,7 +59,19 @@ export function lanesFor(bookable: LaneStaff[], appointments: AppointmentListIte
     }
   }
   others.sort((a, b) => a.firstName.localeCompare(b.firstName));
-  return [...bookable, ...others];
+  const lanes = [...bookable, ...others];
+  return filter.length > 0 ? lanes.filter((s) => filter.includes(s.id)) : lanes; // not known: the chosen staff's bookings stay in view
+}
+
+/** Who can be booked here, as the Staff view last reloaded it, and the page's list it was loaded alongside. */
+export interface FreshStaff { given: LaneStaff[] | null; staff: LaneStaff[] }
+
+/**
+ * Who can be booked here: as the Staff view last reloaded it (so a change made in another tab shows), unless the page
+ * has loaded its list again since (that one is newer). Null: the page's list couldn't be loaded and nothing fresher came.
+ */
+export function bookableNow(given: LaneStaff[] | null, fresh: FreshStaff | null): LaneStaff[] | null {
+  return fresh && fresh.given === given ? fresh.staff : given;
 }
 
 /** How a manager turns someone's bookings back on (shown in the lane's note, and read out by screen readers). */

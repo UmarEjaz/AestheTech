@@ -16,7 +16,7 @@ describe("ShiftOverlapsBox", () => {
     const clashes = Array.from({ length: 100 }, (_, i) => `Clash ${i}.`);
     render(<ShiftOverlapsBox found={{ clashes, more: 25 }} />);
     expect(screen.getByText("125 shift overlaps with another branch")).toBeTruthy();
-    fireEvent.click(screen.getByRole("button", { name: "Show all 125" }));
+    fireEvent.click(screen.getByRole("button", { name: "Show all 100" }));
     expect(screen.getByText("…and 25 more. They'll show here as you fix these.")).toBeTruthy();
   });
 

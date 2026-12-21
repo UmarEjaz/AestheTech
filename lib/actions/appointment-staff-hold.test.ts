@@ -6,7 +6,8 @@ const { db, mockHold, mockTimeOff } = vi.hoisted(() => ({
   db: {
     client: { findFirst: vi.fn(async () => ({ isActive: true })) },
     service: { findMany: vi.fn(async () => [{ id: "sv1", duration: 30, price: 20, isActive: true }]) },
-    appointment: { findFirst: vi.fn(), create: vi.fn(), update: vi.fn() },
+    appointment: { findFirst: vi.fn(), findUnique: vi.fn(), create: vi.fn(), update: vi.fn() },
+    $queryRaw: vi.fn(async () => []),
     appointmentService: { updateMany: vi.fn(), update: vi.fn(), deleteMany: vi.fn(), createMany: vi.fn() },
   },
   mockHold: vi.fn(async () => undefined),
@@ -71,6 +72,18 @@ describe("holding each person's place at the branch while a booking is saved", (
     const result = await rescheduleAppointment("a1", { startTime: new Date("2027-01-05T11:00:00Z"), staffId: "liam" });
     expect(result).toEqual({ success: false, error: GONE });
     expect(mockHold).toHaveBeenCalledWith(db, ["liam"], "main");
+  });
+
+  it("changing or moving a booking to someone else remembers who has it as it is in the save (a reassignment since it was read counts)", async () => {
+    db.appointment.findFirst.mockResolvedValue(booking()); // read as Emma's
+    db.appointment.findUnique.mockResolvedValue({ pastStaffIds: ["emma"], services: [{ staffId: "liam" }] }); // given to Liam meanwhile
+    db.appointment.update.mockResolvedValue({ id: "a1", services: [] });
+    await updateAppointment("a1", { clientId: "c1", services: [{ serviceId: "sv1", staffId: "nora" }], startTime: AT });
+    await rescheduleAppointment("a1", { startTime: new Date("2027-01-05T11:00:00Z"), staffId: "nora" });
+    for (const [{ data }] of db.appointment.update.mock.calls as unknown as [{ data: { pastStaffIds?: string[] } }][]) expect(data.pastStaffIds).toEqual(["emma", "liam"]);
+    expect(db.appointment.update).toHaveBeenCalledTimes(2);
+    const [sql, id] = db.$queryRaw.mock.calls[0] as unknown as [TemplateStringsArray, string];
+    expect([sql.join("?"), id]).toEqual(["SELECT 1 FROM appointments WHERE id = ? FOR UPDATE", "a1"]); // held first
   });
 
   it("reopening a cancelled booking does too, and says it can't be reopened when its person has left", async () => {

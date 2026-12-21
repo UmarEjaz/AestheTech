@@ -3,6 +3,7 @@ import type { Prisma } from "@prisma/client";
 import { prisma } from "@/lib/prisma";
 import { canManageRole } from "@/lib/permissions";
 import { SYSTEM_ROLES } from "@/lib/roles";
+import { lockStaffPlaces } from "@/lib/branch-authority";
 
 /**
  * May the actor change this person's ACCOUNT: password, profile, active flag, or delete it? Those are shared
@@ -136,4 +137,14 @@ export function changesSharedDetails(
     (edit.phone !== undefined && (edit.phone || null) !== current.phone) ||
     (edit.isActive !== undefined && edit.isActive !== current.isActive)
   );
+}
+
+/**
+ * For an account-wide write (password, details, active, delete), inside its save: holds where both people work (in a
+ * fixed order, as elsewhere) and decides again there, so a role given meanwhile at another branch, one the actor
+ * doesn't outrank, or a change to the actor's own role, is counted. Null when allowed, otherwise the message to show.
+ */
+export async function accountRefusalWhileHeld(tx: Prisma.TransactionClient, actor: { userId: string; salonId: string; isSuperAdmin: boolean }, target: { id: string; firstName: string }): Promise<string | null> {
+  for (const u of actor.isSuperAdmin ? [target.id] : [...new Set([target.id, actor.userId])].sort()) await lockStaffPlaces(tx, u);
+  return accountChangeRefusal(actor, target, tx);
 }

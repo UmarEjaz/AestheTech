@@ -12,8 +12,10 @@ vi.mock("@/lib/prisma", () => ({
   prisma: { userSalon: { findMany: memberships, findFirst: membershipFind }, roleDefinition: { findMany: roleDefs }, salon: { findUnique: salonFind }, user: { findUnique: userFind } },
 }));
 vi.mock("@/lib/redis", () => ({ cacheGet: vi.fn(async () => null), cacheSet: vi.fn() }));
+const { mockLock } = vi.hoisted(() => ({ mockLock: vi.fn() }));
+vi.mock("@/lib/branch-authority", () => ({ lockStaffPlaces: (...a: unknown[]): unknown => mockLock(...a) }));
 
-import { accountChangeRefusal, changesSharedDetails, isOrgOwnerOver, mayManagePersonHere } from "./user-account-guard";
+import { accountChangeRefusal, accountRefusalWhileHeld, changesSharedDetails, isOrgOwnerOver, mayManagePersonHere } from "./user-account-guard";
 
 // Bob is the actor, Alice the person whose account he wants to change. "main" is the organization's main
 // salon; "north" and "south" are its branches. Higher level = more senior.
@@ -48,6 +50,24 @@ beforeEach((): void => {
     ...(where.OR?.some((w) => w.salonId === "north") ? [{ id: "north_lead", hierarchyLevel: 90 }] : []),
     ...(where.OR?.some((w) => w.salonId === "main") ? [{ id: "fake_owner", hierarchyLevel: 60 }] : []),
   ]);
+});
+
+describe("accountRefusalWhileHeld", () => {
+  it("holds both people's places in a fixed order before deciding, then decides through the save (a role given meanwhile counts)", async () => {
+    const order: string[] = [];
+    mockLock.mockImplementation(async (_tx: unknown, id: string) => void order.push(`lock ${id}`));
+    const tx = { userSalon: { findMany: vi.fn(async () => (order.push("read"), [member("bob", "north", "admin"), member("alice", "north", "staff"), member("alice", "main", "admin")])) }, roleDefinition: { findMany: vi.fn((q: never) => roleDefs.getMockImplementation()!(q)) } };
+    expect(await accountRefusalWhileHeld(tx as never, bob, alice)).toBe(refusedAt("Main"));
+    expect(order).toEqual(["lock alice", "lock bob", "read"]); // sorted, so two saves can't wait on each other
+    expect(mockLock.mock.calls.every(([t]) => t === tx)).toBe(true);
+    expect(memberships).not.toHaveBeenCalled();
+  });
+
+  it("holds only the person for a super admin (who is never refused)", async () => {
+    mockLock.mockReset();
+    expect(await accountRefusalWhileHeld({} as never, { ...bob, isSuperAdmin: true }, alice)).toBeNull();
+    expect(mockLock.mock.calls.map(([, id]) => id)).toEqual(["alice"]);
+  });
 });
 
 describe("accountChangeRefusal", () => {

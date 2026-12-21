@@ -2,7 +2,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { auth } from "@/lib/auth";
 import { prisma } from "@/lib/prisma";
 import { generateAppointmentIcal } from "@/lib/utils/ical";
-import { hasPermission } from "@/lib/permissions";
+import { seesAppointmentsAt } from "@/lib/appointment-visibility";
 
 export async function GET(
   _request: NextRequest,
@@ -23,7 +23,7 @@ export async function GET(
     if (!salonId) {
       return NextResponse.json({ error: "No salon context" }, { status: 400 });
     }
-    if (!(await hasPermission(roleId, "appointments:view", isSuperAdmin, salonId, session.user.id))) {
+    if (!(await seesAppointmentsAt(salonId, roleId, isSuperAdmin, session.user.id))) { // with Appointments switched on here, as on its page
       return NextResponse.json({ error: "Forbidden" }, { status: 403 });
     }
 
