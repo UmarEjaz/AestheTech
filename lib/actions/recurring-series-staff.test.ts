@@ -2,7 +2,8 @@ import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 
 // Repeat bookings follow the same "who can be booked here" rule as single bookings: the person must work at
 // this branch and take bookings here (verifyStaffProviders), for a new series, a change of staff, and extending.
-const { db, mockVerify, mockWorks, mockHold } = vi.hoisted(() => ({
+const { db, mockVerify, mockWorks, mockHold, mockPastNow } = vi.hoisted(() => ({
+  mockPastNow: vi.fn(async (): Promise<string[] | null> => null), // who had a booking, worked out inside its save
   mockVerify: vi.fn(),
   mockHold: vi.fn(async () => undefined), // each date's save holds its provider's place at the branch
   mockWorks: Object.assign(vi.fn(async () => true), { why: vi.fn(async (): Promise<string | null> => null) }),
@@ -13,13 +14,13 @@ const { db, mockVerify, mockWorks, mockHold } = vi.hoisted(() => ({
     user: { findUnique: vi.fn() },
     recurringSeriesAuditLog: { create: vi.fn() },
     settings: { findFirst: vi.fn() },
-    appointment: { findFirst: vi.fn(async () => null), findMany: vi.fn(async () => []), update: vi.fn(), create: vi.fn(), deleteMany: vi.fn() },
+    appointment: { findFirst: vi.fn(async () => null), findMany: vi.fn(async () => []), update: vi.fn(), create: vi.fn(), deleteMany: vi.fn(), count: vi.fn(async () => 0) },
     // A callback runs against the same fake; a list of writes is all done together
     $transaction: vi.fn(async (fn: ((tx: unknown) => Promise<unknown>) | Promise<unknown>[]) => (Array.isArray(fn) ? Promise.all(fn) : fn(db))),
   },
 }));
 vi.mock("@/lib/prisma", () => ({ prisma: db }));
-vi.mock("@/lib/staff-providers", () => ({ verifyStaffProviders: (...a: unknown[]) => mockVerify(...a), holdStaffAtBranch: (...a: unknown[]) => mockHold(...(a as [])), StaffGone: class extends Error { constructor() { super("Someone on this booking no longer works at this branch. Refresh the page and pick someone else."); } } }));
+vi.mock("@/lib/staff-providers", () => ({ verifyStaffProviders: (...a: unknown[]) => mockVerify(...a), holdStaffAtBranch: (...a: unknown[]) => mockHold(...(a as [])), pastStaffNow: (...a: unknown[]) => mockPastNow(...(a as [])), StaffGone: class extends Error { constructor() { super("Someone on this booking no longer works at this branch. Refresh the page and pick someone else."); } } }));
 vi.mock("@/lib/auth-helpers", () => ({ checkAuth: vi.fn(async () => ({ userId: "me", role: "admin", roleId: "admin", salonId: "main", isSuperAdmin: false })) }));
 vi.mock("@/lib/actions/settings", () => ({ getTimezone: vi.fn(async () => "UTC") }));
 vi.mock("./branch", () => ({ getOrganizationSalonIds: vi.fn(async () => ["main"]) }));
@@ -28,7 +29,7 @@ vi.mock("next/cache", () => ({ revalidatePath: vi.fn() }));
 vi.mock("./audit", () => ({ logAudit: vi.fn() }));
 
 import { StaffGone } from "@/lib/staff-providers";
-import { createRecurringSeries, extendSeries, previewRecurringConflicts, updateRecurringSeries, updateSeriesAppointments } from "./recurring-series";
+import { createRecurringSeries, extendSeries, getAlternativeSlots, previewRecurringConflicts, updateRecurringSeries, updateSeriesAppointments } from "./recurring-series";
 
 const refused = { ok: false, error: "Staff member not found, inactive, or doesn't take bookings" };
 
@@ -93,8 +94,19 @@ describe("a new series whose person is removed from the branch while it's being 
     const result = await createRecurringSeries(input as Parameters<typeof createRecurringSeries>[0]);
     expect(result).toEqual({ success: false, error: expect.stringContaining("was removed from this branch while the series was being saved, so nothing was saved") });
     expect(db.appointment.create).toHaveBeenCalledTimes(1); // the first date was saved before they were removed...
-    expect(db.appointment.deleteMany).toHaveBeenCalledWith({ where: { seriesId: "new" } }); // ...and is taken away again, with the series
+    expect(db.appointment.deleteMany).toHaveBeenCalledWith({ where: { seriesId: "new", OR: [{ NOT: { pastStaffIds: { has: "emma" } } }, { services: { some: { staffId: "emma" } } }] } }); // ...and is taken away again, with the series
     expect(db.recurringAppointmentSeries.delete).toHaveBeenCalledWith({ where: { id: "new" } });
+  });
+
+  it("keeps a date someone gave to another person meanwhile (they were told it moved), with the series, and says so", async () => {
+    mockVerify.mockResolvedValue({ ok: true });
+    db.recurringAppointmentSeries.create.mockResolvedValue({ id: "new" });
+    db.appointment.count.mockResolvedValueOnce(1); // the first date, given to Liam before Emma was removed
+    mockHold.mockResolvedValueOnce(undefined).mockRejectedValueOnce(new (await import("@/lib/staff-providers")).StaffGone());
+    const input = { clientId: "c1", serviceId: "sv1", staffId: "emma", pattern: "WEEKLY", timeOfDay: "10:00", dayOfWeek: 2, startDate: new Date("2027-01-01T00:00:00Z"), endType: "AFTER_COUNT", endAfterCount: 4 };
+    const result = await createRecurringSeries(input as Parameters<typeof createRecurringSeries>[0]);
+    expect(result).toEqual({ success: false, error: "The staff member was removed from this branch while the series was being saved, so only the date already given to someone else was kept. Refresh the page and pick someone else." });
+    expect(db.recurringAppointmentSeries.delete).not.toHaveBeenCalled();
   });
 
   it("drops it too when the alternative for a date is the series' own person, who was removed", async () => {
@@ -130,9 +142,11 @@ describe("moving a series' coming bookings to someone else", () => {
     const appt = (id: string, staffId: string): object => ({ id, startTime: at, endTime: new Date(at.getTime() + 1_800_000), pastStaffIds: [], services: [{ staffId, duration: 30 }] });
     db.recurringAppointmentSeries.findFirst.mockResolvedValue({ id: "s1", staffId: "emma", isActive: true, bufferMinutes: 0, appointments: [appt("a1", "emma"), appt("a2", "liam")], exceptions: [], service: { duration: 30, price: 20 } });
     db.recurringAppointmentSeries.update.mockResolvedValue({});
+    mockPastNow.mockResolvedValueOnce(["emma"]);
     expect((await updateSeriesAppointments("s1", { staffId: "liam" })).success).toBe(true);
     expect(db.appointment.update).toHaveBeenCalledTimes(1);
     expect(db.appointment.update).toHaveBeenCalledWith({ where: { id: "a1" }, data: expect.objectContaining({ pastStaffIds: ["emma"] }) });
+    expect(mockPastNow).toHaveBeenCalledWith(db, "a1", ["liam"]); // worked out inside the save, as the booking is then
     // Whether the new person is free is checked at every branch of the organization
     expect((db.appointment.findMany.mock.calls as unknown as [{ where: { salon: { OR: object[] } } }][])[0][0].where.salon.OR).toEqual(expect.arrayContaining([{ id: "main" }]));
   });
@@ -261,6 +275,19 @@ describe("repeat bookings on a day the person isn't working", () => {
     const result = await previewRecurringConflicts({ clientId: "c1", serviceId: "sv1", staffId: "emma", pattern: "WEEKLY", timeOfDay: "10:00", dayOfWeek: 6, endType: "AFTER_COUNT", endAfterCount: 1, startDate: new Date("2026-12-12T00:00:00Z") } as Parameters<typeof previewRecurringConflicts>[0]);
     if (!result.success) throw new Error(result.error);
     expect(result.data.conflicts[0].reason).toBe("Emma Wilson is off on Sat 12 Dec (Holiday).");
+  });
+
+  it("when suggesting other times, a booking from the night before that runs into the day counts (by when it ends, buffer included)", async () => {
+    vi.setSystemTime(new Date("2026-12-11T12:00:00Z")); // pinned: the dates are fixed
+    db.settings.findFirst.mockResolvedValue({ timezone: "UTC", businessHoursStart: "00:00", businessHoursEnd: "17:00" });
+    db.service.findFirst.mockResolvedValue({ duration: 30 });
+    db.appointment.findMany.mockResolvedValue([]);
+    await getAlternativeSlots({ staffId: "emma", date: new Date("2026-12-12T00:00:00Z"), serviceId: "sv1", preferredTime: "00:30" });
+    const dayStart = new Date("2026-12-12T00:00:00Z");
+    expect((db.appointment.findMany.mock.calls.at(-1) as unknown as [{ where: object }])[0].where).toMatchObject({
+      startTime: { gte: new Date("2026-12-11T00:00:00Z"), lt: new Date("2026-12-13T00:00:00Z") },
+      OR: [{ endTime: { gt: dayStart } }, { services: { some: { segmentEnd: { gt: dayStart } } } }],
+    });
   });
 
   it("suggests a time whose buffer runs past closing, as long as the service itself ends by then", async () => {

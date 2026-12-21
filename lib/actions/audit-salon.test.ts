@@ -43,6 +43,7 @@ vi.mock("@/lib/permissions", () => ({
 vi.mock("@/lib/user-account-guard", async (real) => ({
   ...(await real<typeof import("@/lib/user-account-guard")>()), // the real changesSharedDetails
   accountChangeRefusal: (...a: unknown[]) => mockAccountRefusal(...a),
+  accountRefusalWhileHeld: (_tx: unknown, ...a: unknown[]) => mockAccountRefusal(...a), // decided again inside the save, the same way
   isOrgOwnerOver: (...a: unknown[]) => mockOrgOwnerOver(...a),
 }));
 // Who may change a person's place at a branch has its own tests (staff-branches.test.ts); allow it here.
@@ -324,6 +325,15 @@ describe("staff who last worked at another branch can still be managed here", ()
     }
   });
 
+  it("renaming yourself isn't decided against your own role (yours to change), inside the save either", async () => {
+    db.user.findUnique.mockImplementation(async ({ where }: { where: { id?: string } }) => (where.id ? { ...staffMember, id: "u1", isServiceProvider: false } : null));
+    db.userSalon.findFirst.mockResolvedValue({ roleDefinitionId: "role1", roleDefinition: { slug: "staff" } });
+    mockAccountRefusal.mockResolvedValue("refused");
+    expect((await updateUser({ id: "u1", firstName: "Samantha", lastName: "Lee", email: "new@example.com", role: "role1" })).success).toBe(true);
+    expect(mockAccountRefusal).not.toHaveBeenCalled();
+    expect(db.user.update.mock.calls.at(-1)?.[0].data).toMatchObject({ firstName: "Samantha", email: "new@example.com" });
+  });
+
   it("editing your own profile doesn't need the every-branch check", async () => {
     db.user.findUnique.mockImplementation(async ({ where }: { where: { id?: string } }) => (where.id ? { ...staffMember, id: "u1", isServiceProvider: false } : null));
     db.userSalon.findFirst.mockResolvedValue({ roleDefinitionId: "role1", roleDefinition: { slug: "owner" } });
@@ -363,6 +373,23 @@ describe("account-wide changes need the actor to outrank the person at every bra
   it("won't delete them", async () => {
     expect(await deleteUser("s1")).toEqual(higherElsewhere);
     expect(db.user.delete).not.toHaveBeenCalled();
+  });
+
+  it("decides again inside the save, so a role given meanwhile at another branch stops each change (nothing written)", async () => {
+    const allowedFirst = (): void => void mockAccountRefusal.mockReset().mockResolvedValueOnce(null).mockResolvedValueOnce(higherElsewhere.error);
+    db.appointment.count.mockResolvedValue(0);
+    allowedFirst();
+    expect(await changePassword({ userId: "s1", newPassword: "Passw0rdOK", confirmPassword: "Passw0rdOK" })).toEqual(higherElsewhere);
+    allowedFirst();
+    expect(await toggleUserActive("s1")).toEqual(higherElsewhere);
+    allowedFirst();
+    expect(await deleteUser("s1")).toEqual(higherElsewhere);
+    allowedFirst();
+    expect(await updateUser({ id: "s1", firstName: "Samuel", lastName: "Lee", email: "sam@example.com", role: "role1" })).toEqual(higherElsewhere);
+    expect(db.user.update).not.toHaveBeenCalled();
+    expect(db.user.updateMany).not.toHaveBeenCalled();
+    expect(db.user.delete).not.toHaveBeenCalled();
+    expect(db.$transaction).toHaveBeenCalledTimes(4);
   });
 
   it("counts their records at every branch before deleting the account", async () => {

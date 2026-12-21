@@ -16,7 +16,8 @@ vi.mock("@/lib/prisma", () => ({ prisma: db }));
 vi.mock("@/lib/auth-helpers", () => ({ checkAuth: vi.fn(async () => ({ userId: "me", role: "admin", roleId: "r_admin", salonId: "north", isSuperAdmin: false })), checkAuthBasic: vi.fn() }));
 vi.mock("@/lib/permissions", () => ({ canManageRole: vi.fn(async () => true), hasPermission: (...a: unknown[]) => mockHasPermission(...a) }));
 vi.mock("./audit", () => ({ logAudit: vi.fn() }));
-vi.mock("./modules", () => ({ isModuleEnabled: vi.fn(async () => true) }));
+const mockModuleOn = vi.fn(async (): Promise<boolean> => true);
+vi.mock("./modules", () => ({ isModuleEnabled: (...a: unknown[]) => mockModuleOn(...(a as [])) }));
 vi.mock("./branch", () => ({ getOrgRootSalonId: vi.fn(), getOrganizationSalonIds: vi.fn() }));
 vi.mock("@/lib/effective-actor", () => ({}));
 vi.mock("@/lib/user-account-guard", () => ({ accountChangeRefusal: vi.fn(), changesSharedDetails: vi.fn(), isOrgOwnerOver: vi.fn() }));
@@ -42,6 +43,15 @@ describe("getUserById", () => {
     const result = await getUserById("emma");
     expect(result.success && result.data.appointments).toEqual([{ id: "a1" }]);
     expect(mockHasPermission).toHaveBeenCalledWith("r_admin", "appointments:view", false, "north", "me");
+  });
+
+  it("gives only how many when Appointments is switched off at this branch, even with permission to see appointments", async () => {
+    mockHasPermission.mockResolvedValue(true);
+    mockModuleOn.mockResolvedValueOnce(false);
+    const result = await getUserById("emma");
+    expect(result.success && result.data.appointments).toEqual([]);
+    expect(mockModuleOn).toHaveBeenCalledWith("north", "appointments");
+    expect(db.appointment.findMany).not.toHaveBeenCalled();
   });
 
   it("gives only how many to someone who can see staff but not appointments (no clients or times)", async () => {

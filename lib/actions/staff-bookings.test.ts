@@ -19,6 +19,8 @@ vi.mock("server-only", () => ({}));
 vi.mock("@/lib/prisma", () => ({ prisma: db }));
 vi.mock("@/lib/auth-helpers", () => ({ checkAuth: () => mockCheckAuth() }));
 vi.mock("@/lib/permissions", () => ({ hasPermission: (...a: unknown[]) => mockHasPermission(...a) }));
+const mockModuleOn = vi.fn(async (): Promise<boolean> => true);
+vi.mock("@/lib/actions/modules", () => ({ isModuleEnabled: (...a: unknown[]) => mockModuleOn(...(a as [])) }));
 vi.mock("@/lib/db-retry", () => ({ runSerializable: (fn: (tx: typeof db) => Promise<unknown>) => fn(db) }));
 vi.mock("@/lib/redis", () => ({ invalidateDashboardCache: vi.fn() }));
 vi.mock("next/cache", () => ({ revalidatePath: vi.fn() }));
@@ -85,6 +87,18 @@ describe("getUpcomingBookings", () => {
     expect(result.success && result.data).toMatchObject({ total: 25, items: [], countOnly: true });
     expect(db.appointment.findMany).not.toHaveBeenCalled();
     expect(mockHasPermission).toHaveBeenCalledWith("admin", "appointments:view", false, "main", "me"); // your role here
+  });
+
+  it("with Appointments switched off at that branch, only how many, even with permission to see appointments (as the Appointments page)", async () => {
+    seesAppointments();
+    mockModuleOn.mockResolvedValue(false);
+    for (const salonId of ["main", "north"]) {
+      const result = await getUpcomingBookings({ userId: "sara", salonId, after: null });
+      expect(result.success && result.data).toMatchObject({ total: 25, items: [], countOnly: true });
+    }
+    expect(mockModuleOn.mock.calls).toEqual([["main", "appointments"], ["north", "appointments"]]);
+    expect(db.appointment.findMany).not.toHaveBeenCalled();
+    mockModuleOn.mockResolvedValue(true);
   });
 
   it("continues just after the last booking shown, and says when there are more", async () => {

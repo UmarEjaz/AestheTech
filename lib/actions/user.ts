@@ -5,7 +5,7 @@ import { Prisma, type ShiftType } from "@prisma/client";
 import { prisma } from "@/lib/prisma";
 import { auditActor } from "@/lib/effective-actor";
 import { canManageRole, hasPermission } from "@/lib/permissions";
-import { accountChangeRefusal, changesSharedDetails, isOrgOwnerOver } from "@/lib/user-account-guard";
+import { accountChangeRefusal, accountRefusalWhileHeld, changesSharedDetails, isOrgOwnerOver } from "@/lib/user-account-guard";
 import { everyBranchRefusal, lockOrgPeople, orgUserWithPhone, phoneTaken } from "@/lib/staff-identity";
 import { branchPlaceRefusal, loadOrg, lockStaffPlaces, ownBookingsSwitchable } from "@/lib/branch-authority";
 import { checkAuth, checkAuthBasic } from "@/lib/auth-helpers";
@@ -23,6 +23,7 @@ import bcrypt from "bcryptjs";
 import { ActionResult } from "@/lib/types";
 import { logAudit } from "./audit";
 import { isModuleEnabled } from "./modules";
+import { seesAppointmentsAt } from "@/lib/appointment-visibility";
 
 type AuditPlace = { salonId: string; doneFrom: string | null };
 /** Where such a change is logged, looked up before it's made: if this fails, nothing is changed (so no change goes unlogged). */
@@ -169,12 +170,9 @@ export async function getUserById(id: string): Promise<ActionResult<UserDetail>>
     // Staff history spans EVERY service this user performs, not only appointments where they
     // are the primary provider — query through the per-service relation so secondary services
     // still count toward their recent list and total.
-    const staffAppointmentWhere = {
-      salonId: authResult.salonId,
-      services: { some: { staffId: id } },
-    };
+    const staffAppointmentWhere = { salonId: authResult.salonId, services: { some: { staffId: id } } };
     const [recentAppointments, appointmentCount] = await Promise.all([ // which clients and when: only for someone who may see appointments
-      hasPermission(authResult.roleId, "appointments:view", authResult.isSuperAdmin, authResult.salonId, authResult.userId).then((sees) => !sees ? [] : prisma.appointment.findMany({
+      seesAppointmentsAt(authResult.salonId, authResult.roleId, authResult.isSuperAdmin, authResult.userId).then((sees) => !sees ? [] : prisma.appointment.findMany({
         where: staffAppointmentWhere,
         orderBy: { startTime: "desc" },
         take: 10,
@@ -465,6 +463,9 @@ export async function updateUser(data: UserUpdateData): Promise<ActionResult<{ i
       const taken = await orgUserWithPhone(orgSalonIds, updateData.phone, id, tx);
       if (taken) return taken;
     }
+    // Shared details: decided again while both people's places are held (a role given meanwhile elsewhere counts)
+    const refused = !isSelfEdit && changesSharedDetails(existingUser, updateData) ? await accountRefusalWhileHeld(tx, authResult, existingUser) : null; // your own: always yours
+    if (refused) return { refused };
     // Their place here changes one save at a time with the Branches editor's, and only if their role is still the one
     // the checks above judged (a change made meanwhile is never undone by this one)
     if (roleChanges || bookableChanges) {
@@ -497,6 +498,7 @@ export async function updateUser(data: UserUpdateData): Promise<ActionResult<{ i
   });
   if (outcome === "removed") return { success: false, error: "They no longer work at this branch. Refresh the page and try again." };
   if (outcome === "changed") return { success: false, error: "Their role changed in the meantime. Refresh the page and try again." };
+  if (outcome && "refused" in outcome) return { success: false, error: outcome.refused };
   if (outcome) return { success: false, error: phoneTaken(outcome) }; // someone else has that phone number
 
   const changes: Record<string, { from: string; to: string }> = {};
@@ -558,11 +560,13 @@ export async function changePassword(data: PasswordChangeData): Promise<ActionRe
   // Hash new password
   const hashedPassword = await bcrypt.hash(newPassword, 12);
 
-  // Update password
-  await prisma.user.update({
-    where: { id: userId }, // membership checked above (User.salonId goes stale for branch members)
-    data: { password: hashedPassword },
+  // Saved only if still allowed while both people's places are held (a role given meanwhile at another branch counts)
+  const refusedNow = await prisma.$transaction(async (tx) => {
+    const refused = await accountRefusalWhileHeld(tx, authResult, existingUser);
+    if (!refused) await tx.user.update({ where: { id: userId }, data: { password: hashedPassword } });
+    return refused;
   });
+  if (refusedNow) return { success: false, error: refusedNow };
 
   await logAudit({
     action: "PASSWORD_CHANGED",
@@ -621,8 +625,12 @@ export async function toggleUserActive(id: string, want?: boolean): Promise<Acti
   const next = want ?? !existingUser.isActive;
   const place = await auditPlace(authResult);
   if (!place) return { success: false, error: NOT_SAVED };
-  const { count } = await prisma.user.updateMany({ where: { id, isActive: !next }, data: { isActive: next } });
-  if (count === 0) return { success: true, data: { isActive: next } };
+  const saved = await prisma.$transaction(async (tx) => { // only if still allowed while both people's places are held
+    const refused = await accountRefusalWhileHeld(tx, authResult, existingUser);
+    return refused ? { refused, count: 0 } : { refused, count: (await tx.user.updateMany({ where: { id, isActive: !next }, data: { isActive: next } })).count };
+  });
+  if (saved.refused) return { success: false, error: saved.refused };
+  if (saved.count === 0) return { success: true, data: { isActive: next } };
 
   await logAudit({
     action: next ? "USER_ACTIVATED" : "USER_DEACTIVATED",
@@ -710,9 +718,14 @@ export async function deleteUser(id: string): Promise<ActionResult> {
   const place = await auditPlace(authResult);
   if (!place) return { success: false, error: NOT_SAVED };
 
-  // Delete the user (global; membership + hierarchy verified above)
+  // Delete the user (global): only if still allowed while both people's places are held (a role given meanwhile counts)
   try {
-    await prisma.user.delete({ where: { id } });
+    const refused = await prisma.$transaction(async (tx) => {
+      const why = await accountRefusalWhileHeld(tx, authResult, existingUser);
+      if (!why) await tx.user.delete({ where: { id } });
+      return why;
+    });
+    if (refused) return { success: false, error: refused };
   } catch (error) {
     // Other records (sale items, refunds, expenses, payroll) also keep the account; the database refuses.
     if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === "P2003") return { success: false, error: KEEP_HISTORY };

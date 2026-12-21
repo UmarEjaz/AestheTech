@@ -1,7 +1,7 @@
 import "server-only";
 import { Prisma } from "@prisma/client";
 import { prisma } from "@/lib/prisma";
-import { activeMemberAt, bookableStaffAt } from "@/lib/bookable-staff";
+import { activeMemberAt, bookableStaffAt, pastStaffAfter } from "@/lib/bookable-staff";
 
 export const NOT_A_PROVIDER = "Staff member not found, inactive, or doesn't take bookings";
 
@@ -43,4 +43,14 @@ export async function holdStaffAtBranch(tx: Prisma.TransactionClient, staffIds: 
   if (ids.length === 0) return;
   const held = await tx.$queryRaw<{ userId: string }[]>`SELECT "userId" FROM user_salons WHERE "userId" IN (${Prisma.join(ids)}) AND "salonId" = ${salonId} AND "isActive" = true FOR SHARE`;
   if (held.length !== ids.length) throw new StaffGone();
+}
+
+/**
+ * Who has had this booking, with anyone this change takes off it, as it stands inside the save: its row is held first,
+ * so a reassignment that landed since it was read is counted, and one landing now waits. Null when nobody comes off it.
+ */
+export async function pastStaffNow(tx: Prisma.TransactionClient, appointmentId: string, after: string[]): Promise<string[] | null> {
+  await tx.$queryRaw`SELECT 1 FROM appointments WHERE id = ${appointmentId} FOR UPDATE`;
+  const now = await tx.appointment.findUnique({ where: { id: appointmentId }, select: { pastStaffIds: true, services: { select: { staffId: true } } } });
+  return now ? pastStaffAfter(now.pastStaffIds, now.services.map((s) => s.staffId), after) : null;
 }

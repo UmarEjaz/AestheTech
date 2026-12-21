@@ -3,8 +3,7 @@
 import { revalidatePath } from "next/cache";
 import { prisma } from "@/lib/prisma";
 import { worksCheckFor, type WorksCheck } from "@/lib/staff-hours";
-import { holdStaffAtBranch, StaffGone, verifyStaffProviders } from "@/lib/staff-providers";
-import { pastStaffAfter } from "@/lib/bookable-staff";
+import { holdStaffAtBranch, pastStaffNow, StaffGone, verifyStaffProviders } from "@/lib/staff-providers";
 import { sameOrganizationAs } from "@/lib/org-scope";
 import { busySegments, hasSegmentConflict, isOverlapConstraintError } from "@/lib/appointment-segments";
 import { checkAuth } from "@/lib/auth-helpers";
@@ -112,13 +111,20 @@ async function checkConflict(staffId: string, startTime: Date, endTime: Date, ex
 /** Does this staff member's own part of any of these bookings overlap start–end? (Not the whole booking: others may do the rest.) */
 const busyIn = (rows: { startTime: Date; services: { staffId: string; duration: number; segmentEnd: Date | null }[] }[], staffId: string, start: Date, end: Date): boolean =>
   rows.some((r) => busySegments(r.startTime.getTime(), r.services).some((g) => g.staffId === staffId && g.startMs < end.getTime() && g.endMs > start.getTime()));
+/** Bookings running into this day (its buffer included), not only those starting on it: none lasts over a day. */
+const overlapsDay = (dayStart: Date, dayEnd: Date): Prisma.AppointmentWhereInput => ({ startTime: { gte: new Date(dayStart.getTime() - 86_400_000), lt: dayEnd }, OR: [{ endTime: { gt: dayStart } }, { services: { some: { segmentEnd: { gt: dayStart } } } }] });
 const OFF_HOURS_REASON = "Staff member isn't working then";
 const GONE = "The staff member no longer works at this branch";
 // Saves one occurrence, holding its provider's place at the branch meanwhile (see holdStaffAtBranch). Null when saved, else why that
 // date is skipped: the database refused a double-booking made since the check, or the provider was removed from the branch meanwhile
-// The person was removed from the branch while a new series was being saved: every later date would fail too, so none is kept
-const dropNewSeries = (id: string): Promise<{ success: false; error: string }> => prisma.$transaction([prisma.appointment.deleteMany({ where: { seriesId: id } }), prisma.recurringAppointmentSeries.delete({ where: { id } })])
-  .then(() => ({ success: false, error: "The staff member was removed from this branch while the series was being saved, so nothing was saved. Refresh the page and pick someone else." }));
+// The person was removed from the branch while a new series was being saved: every later date would fail too, so none is kept,
+// except a date already given to someone else meanwhile (that was confirmed to whoever moved it), and the series with it
+const dropNewSeries = (id: string, staffId: string): Promise<{ success: false; error: string }> => prisma.$transaction(async (tx) => {
+  await tx.appointment.deleteMany({ where: { seriesId: id, OR: [{ NOT: { pastStaffIds: { has: staffId } } }, { services: { some: { staffId } } }] } }); // kept: given away, and not back with them
+  const kept = await tx.appointment.count({ where: { seriesId: id } });
+  if (kept === 0) await tx.recurringAppointmentSeries.delete({ where: { id } });
+  return kept;
+}).then((kept) => ({ success: false, error: `The staff member was removed from this branch while the series was being saved, so ${kept === 0 ? "nothing was saved" : `only ${kept === 1 ? "the date" : `the ${kept} dates`} already given to someone else ${kept === 1 ? "was" : "were"} kept`}. Refresh the page and pick someone else.` }));
 const saved = (salonId: string, staffIds: string[], write: (tx: Prisma.TransactionClient) => Promise<unknown>): Promise<string | null> =>
   prisma.$transaction(async (tx) => { await holdStaffAtBranch(tx, staffIds, salonId); await write(tx); }).then(() => null, (e: unknown) => (isOverlapConstraintError(e) ? "Time slot conflict" : e instanceof StaffGone ? GONE : Promise.reject(e)));
 
@@ -297,7 +303,7 @@ export async function createRecurringSeries(
               }],
             },
           },
-        })); if (skip === GONE && altStaffId === validData.staffId) return dropNewSeries(series.id); // the series' own person gone: keep none
+        })); if (skip === GONE && altStaffId === validData.staffId) return dropNewSeries(series.id, validData.staffId); // the series' own person gone: keep none
         if (skip) { skippedDates.push({ date: formatInTz(date, "MMM d, yyyy", tz), reason: skip }); continue; } // another person gone: only this date
         createdCount++;
         continue;
@@ -344,7 +350,7 @@ export async function createRecurringSeries(
             }],
           },
         },
-      })); if (skip === GONE) return dropNewSeries(series.id); if (skip) { skippedDates.push({ date: formatInTz(date, "MMM d, yyyy", tz), reason: skip }); continue; }
+      })); if (skip === GONE) return dropNewSeries(series.id, validData.staffId); if (skip) { skippedDates.push({ date: formatInTz(date, "MMM d, yyyy", tz), reason: skip }); continue; }
       createdCount++;
     }
 
@@ -605,8 +611,6 @@ export async function updateSeriesAppointments(
           // The (single) service line: a new provider, and/or its busy window moved with the time, which the
           // database's double-booking rule reads
           appointmentUpdateData.services = { update: parts.map((pt) => ({ where: { id: pt.id }, data: { ...(staffChanging && { staffId: pt.staffId }), ...(timeOfDay && { segmentStart: pt.start, segmentEnd: pt.end }) } })) };
-          // Remembering who had it, so it can be given back
-          if (staffChanging) appointmentUpdateData.pastStaffIds = pastStaffAfter(appointment.pastStaffIds, before, [targetStaffId]) ?? undefined;
           if (timeOfDay) {
             appointmentUpdateData.startTime = targetStart;
             appointmentUpdateData.endTime = targetEnd;
@@ -619,9 +623,9 @@ export async function updateSeriesAppointments(
       }
 
       if (Object.keys(appointmentUpdateData).length > 0) {
-        const skip = await saved(authResult.salonId, staffChanging ? [targetStaffId] : [], (tx) => tx.appointment.update({
-          where: { id: appointment.id },
-          data: appointmentUpdateData,
+        const skip = await saved(authResult.salonId, staffChanging ? [targetStaffId] : [], async (tx) => tx.appointment.update({
+          where: { id: appointment.id }, // with who had it (so it can be given back), as it is now: it may have been reassigned since it was read
+          data: { ...appointmentUpdateData, ...(staffChanging && appointmentUpdateData.services && { pastStaffIds: (await pastStaffNow(tx, appointment.id, [targetStaffId])) ?? undefined }) },
         })); if (skip === GONE) { gone = true; break; } // the person picked was found removed: stop here (the changes saved stay)
         if (skip) { skippedDueToConflict.push(formatInTz(appointment.startTime, "MMM d, yyyy", tz)); continue; }
         updatedCount++;
@@ -1556,12 +1560,9 @@ async function findAlternativeSlotsForDate(
     where: {
       salon: sameOrganizationAs(salonId), // busy at any branch is busy
       services: { some: { staffId } },
-      startTime: { gte: dayStart, lt: dayEnd },
+      ...overlapsDay(dayStart, dayEnd), // one from the night before that runs into the day counts too
       status: { notIn: ["CANCELLED", "NO_SHOW"] },
-    },
-    orderBy: { startTime: "asc" },
-    select: { startTime: true, services: { orderBy: { order: "asc" }, select: { staffId: true, duration: true, segmentEnd: true } } },
-  });
+    }, orderBy: { startTime: "asc" }, select: { startTime: true, services: { orderBy: { order: "asc" }, select: { staffId: true, duration: true, segmentEnd: true } } } });
 
   const alternatives: ConflictPreview["alternatives"] = [];
 
@@ -1653,12 +1654,9 @@ export async function getAlternativeSlots(params: {
       where: {
         salon: sameOrganizationAs(authResult.salonId), // busy at any branch is busy
         services: { some: { staffId } },
-        startTime: { gte: dayStart, lt: dayEnd },
+        ...overlapsDay(dayStart, dayEnd), // one from the night before that runs into the day counts too
         status: { notIn: ["CANCELLED", "NO_SHOW"] },
-      },
-      orderBy: { startTime: "asc" },
-      select: { startTime: true, services: { orderBy: { order: "asc" }, select: { staffId: true, duration: true, segmentEnd: true } } },
-    });
+      }, orderBy: { startTime: "asc" }, select: { startTime: true, services: { orderBy: { order: "asc" }, select: { staffId: true, duration: true, segmentEnd: true } } } });
 
     // Find available slots
     const slots: { startTime: Date; endTime: Date }[] = [];

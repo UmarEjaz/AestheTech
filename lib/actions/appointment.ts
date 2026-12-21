@@ -28,8 +28,8 @@ import { getSettings } from "./settings";
 import { APPOINTMENT_NOT_FOUND, ActionResult, type DaysOff } from "@/lib/types";
 import { invalidateDashboardCache } from "@/lib/redis";
 import { getOrganizationSalonIds } from "./branch";
-import { bookableStaffAt, familiarStaffIds, pastStaffAfter } from "@/lib/bookable-staff";
-import { holdStaffAtBranch, StaffGone, verifyStaffProviders } from "@/lib/staff-providers";
+import { bookableStaffAt, familiarStaffIds } from "@/lib/bookable-staff";
+import { holdStaffAtBranch, pastStaffNow, StaffGone, verifyStaffProviders } from "@/lib/staff-providers";
 import { busySegments, computeSegments, hasSegmentConflict, isOverlapConstraintError } from "@/lib/appointment-segments";
 import { sameOrganizationAs } from "@/lib/org-scope";
 import { loadStaffHours, offHoursRefusal, staffHoursRefusal, timeOffRefusal, worksDuring, type StaffHours } from "@/lib/staff-hours";
@@ -421,7 +421,6 @@ export async function updateAppointment(
     if (!staffCheck.ok) {
       return { success: false, error: staffCheck.error };
     }
-    const pastStaffIds = pastStaffAfter(existing.pastStaffIds, existing.services.map((s) => s.staffId), distinctStaffIds);
     // Working hours: only for a person or time that changed (an untouched slice stays as it was)
     const offHours = await staffHoursRefusal(authResult.salonId, segments, computeSegments(existing.startTime.getTime(), existing.services));
     if (offHours) return { success: false, error: offHours };
@@ -432,6 +431,7 @@ export async function updateAppointment(
       if (await hasSegmentConflict(tx, authResult.salonId, segments, id)) {
         return { ok: false as const };
       }
+      const pastStaffIds = await pastStaffNow(tx, id, distinctStaffIds); // who had it, as it is now (it may have been reassigned since it was read)
       const appt = await tx.appointment.update({
         where: { id },
         data: {
@@ -677,7 +677,6 @@ export async function rescheduleAppointment(
       duration: s.duration,
     }));
     const rescheduleSegments = computeSegments(startTime.getTime(), rescheduleLines);
-    const pastStaffIds = pastStaffAfter(existing.pastStaffIds, existing.services.map((s) => s.staffId), rescheduleLines.map((l) => l.staffId));
     const offHours = await staffHoursRefusal(authResult.salonId, rescheduleSegments, computeSegments(existing.startTime.getTime(), existing.services));
     if (offHours) return { success: false, error: offHours };
 
@@ -689,6 +688,7 @@ export async function rescheduleAppointment(
       if (await hasSegmentConflict(tx, authResult.salonId, rescheduleSegments, id)) {
         return { ok: false as const };
       }
+      const pastStaffIds = await pastStaffNow(tx, id, rescheduleLines.map((l) => l.staffId)); // who had it, as it is now
       const appt = await tx.appointment.update({
         where: { id },
         data: {

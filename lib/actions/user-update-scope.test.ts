@@ -22,6 +22,7 @@ vi.mock("@/lib/permissions", () => ({ canManageRole: vi.fn(async () => true), ha
 vi.mock("@/lib/user-account-guard", async (real) => ({
   ...(await real<typeof import("@/lib/user-account-guard")>()), // the real changesSharedDetails
   accountChangeRefusal: (...a: unknown[]) => mockRefusal(...a),
+  accountRefusalWhileHeld: (_tx: unknown, ...a: unknown[]) => mockRefusal(...a), // decided again inside the save, the same way
   isOrgOwnerOver: vi.fn(async () => false),
 }));
 const { mockLockPlaces } = vi.hoisted(() => ({ mockLockPlaces: vi.fn() }));
