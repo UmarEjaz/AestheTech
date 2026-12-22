@@ -1,6 +1,8 @@
 "use server";
 
 import { revalidatePath } from "next/cache";
+import { z } from "zod";
+import { schedulesVisibleLater } from "@/lib/schedule-visibility";
 import { prisma } from "@/lib/prisma";
 import { auditActor } from "@/lib/effective-actor";
 import { checkAuth, checkAuthBasic, type AuthResult } from "@/lib/auth-helpers";
@@ -17,7 +19,7 @@ import { Prisma, ShiftType } from "@prisma/client";
 import { ActionResult } from "@/lib/types";
 import { logAudit } from "./audit";
 import { isModuleEnabled } from "./modules";
-import { DAY_NAMES, timeToMinutes, checkScheduleConflictTx, assertNoClashElsewhere, lockStaffSchedule, ScheduleRefusal, shiftsOverlappingElsewhere } from "@/lib/schedule-conflicts";
+import { DAY_NAMES, timeToMinutes, checkScheduleConflictTx, assertNoClashElsewhere, lockStaffSchedule, ScheduleRefusal, overlapRefusal, refusalText, shiftsOverlappingElsewhere } from "@/lib/schedule-conflicts";
 
 // Include relations for schedule list
 const scheduleListInclude = Prisma.validator<Prisma.ScheduleInclude>()({
@@ -123,12 +125,17 @@ async function assertStillHere(tx: Prisma.TransactionClient, staffId: string, sa
   if (!(await isActiveStaffHere(staffId, salonId, tx))) throw new ScheduleRefusal("Staff member not found or inactive");
 }
 
+const SWITCHED_BRANCH = "You've switched to another branch since this page was opened, so nothing was saved. Refresh the page and try again.";
+/** Opened at one branch (`forSalonId`): never saved to another one switched to since. */
+const switchedBranch = (salonId: string, forSalonId: unknown): boolean => forSalonId !== undefined && (!z.string().safeParse(forSalonId).success || forSalonId !== salonId);
+
 // Create a single schedule entry
-export async function createSchedule(data: ScheduleFormData): Promise<ActionResult<ScheduleListItem>> {
+export async function createSchedule(data: ScheduleFormData, forSalonId?: string): Promise<ActionResult<ScheduleListItem>> {
   const authResult = await checkAuth("schedules:create");
   if (!authResult) {
     return { success: false, error: "You don't have permission to do this." };
   }
+  if (switchedBranch(authResult.salonId, forSalonId)) return { success: false, error: SWITCHED_BRANCH };
 
   const validationResult = scheduleSchema.safeParse(data);
   if (!validationResult.success) {
@@ -146,7 +153,7 @@ export async function createSchedule(data: ScheduleFormData): Promise<ActionResu
     const schedule = await prisma.$transaction(async (tx) => {
       const conflict = await checkScheduleConflictTx(tx, authResult.salonId, staffId, dayOfWeek, startTime, endTime, undefined, isAvailable); // takes their lock
       if (conflict.hasConflict) {
-        throw new ScheduleRefusal(`Schedule overlaps with existing shift (${conflict.conflictWith})`);
+        throw overlapRefusal("Schedule overlaps with existing shift", conflict);
       }
       await assertStillHere(tx, staffId, authResult.salonId);
 
@@ -177,7 +184,7 @@ export async function createSchedule(data: ScheduleFormData): Promise<ActionResu
     revalidatePath("/dashboard/schedules");
     return { success: true, data: schedule };
   } catch (error) {
-    if (error instanceof ScheduleRefusal) return { success: false, error: error.message }; // a normal refusal, not a fault
+    if (error instanceof ScheduleRefusal) return { success: false, error: await refusalText(error, schedulesVisibleLater(authResult)) }; // a normal refusal, not a fault
     console.error("Error creating schedule:", error);
     return { success: false, error: "Failed to create schedule" };
   }
@@ -216,7 +223,7 @@ export async function updateSchedule(
 
       const conflict = await checkScheduleConflictTx(tx, authResult.salonId, existing.staffId, existing.dayOfWeek, startTime, endTime, id, isAvailable); // turning it back on is checked here
       if (conflict.hasConflict) {
-        throw new ScheduleRefusal(`Schedule overlaps with existing shift (${conflict.conflictWith})`);
+        throw overlapRefusal("Schedule overlaps with existing shift", conflict);
       }
 
       const updated = await tx.schedule.update({
@@ -245,7 +252,7 @@ export async function updateSchedule(
     return { success: true, data: schedule };
   } catch (error) {
     if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === "P2025") return { success: false, error: "Schedule not found" }; // deleted meanwhile
-    if (error instanceof ScheduleRefusal) return { success: false, error: error.message }; // a normal refusal, not a fault
+    if (error instanceof ScheduleRefusal) return { success: false, error: await refusalText(error, schedulesVisibleLater(authResult)) }; // a normal refusal, not a fault
     console.error("Error updating schedule:", error);
     return { success: false, error: "Failed to update schedule" };
   }
@@ -297,7 +304,7 @@ export async function deleteSchedule(id: string): Promise<ActionResult<void>> {
     return { success: true, data: undefined };
   } catch (error) {
     if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === "P2025") return { success: false, error: "Schedule not found" };
-    if (error instanceof ScheduleRefusal) return { success: false, error: error.message }; // a normal refusal, not a fault
+    if (error instanceof ScheduleRefusal) return { success: false, error: await refusalText(error, schedulesVisibleLater(authResult)) }; // a normal refusal, not a fault
     console.error("Error deleting schedule:", error);
     return { success: false, error: "Failed to delete schedule" };
   }
@@ -309,7 +316,8 @@ export async function getShiftOverlaps(): Promise<ActionResult<{ clashes: string
   if (!authResult) return { success: false, error: "You don't have permission to do this." };
   try {
     const settings = await prisma.settings.findUnique({ where: { salonId: authResult.salonId }, select: { timezone: true } });
-    return { success: true, data: await shiftsOverlappingElsewhere(prisma, authResult.salonId, settings?.timezone || "UTC", { max: Infinity }) }; // all of them, to fix
+    const describes = schedulesVisibleLater(authResult); // another branch's shifts: described only where you may see them
+    return { success: true, data: await shiftsOverlappingElsewhere(prisma, authResult.salonId, settings?.timezone || "UTC", { max: Infinity, describes }) }; // all of them, to fix
   } catch (error) {
     console.error("Error checking shifts that overlap another branch:", error);
     return { success: false, error: "Couldn't check for overlapping shifts" };
@@ -431,11 +439,12 @@ function assertWeekSavePermitted(
   if (missing.length > 0) throw new ScheduleRefusal(`You don't have permission to ${missing.join(", ").replace(/, ([^,]*)$/, " and $1")}`);
 }
 
-export async function setWeekSchedule(data: WeekScheduleFormData): Promise<ActionResult<ScheduleListItem[]>> {
+export async function setWeekSchedule(data: WeekScheduleFormData, forSalonId?: string): Promise<ActionResult<ScheduleListItem[]>> {
   const authResult = await checkAuthBasic();
   if (!authResult) {
     return { success: false, error: "You don't have permission to do this." };
   }
+  if (switchedBranch(authResult.salonId, forSalonId)) return { success: false, error: SWITCHED_BRANCH };
   if (!authResult.isSuperAdmin && !(await isModuleEnabled(authResult.salonId, "schedules"))) {
     return { success: false, error: "Schedules is not enabled for this salon." };
   }
@@ -513,7 +522,7 @@ export async function setWeekSchedule(data: WeekScheduleFormData): Promise<Actio
     revalidatePath("/dashboard/schedules");
     return { success: true, data: createdSchedules };
   } catch (error) {
-    if (error instanceof ScheduleRefusal) return { success: false, error: error.message }; // a normal mistake, not a fault
+    if (error instanceof ScheduleRefusal) return { success: false, error: await refusalText(error, schedulesVisibleLater(authResult)) }; // a normal mistake, not a fault
     console.error("Error setting week schedule:", error);
     return { success: false, error: "Failed to set week schedule" };
   }
@@ -522,12 +531,14 @@ export async function setWeekSchedule(data: WeekScheduleFormData): Promise<Actio
 // Copy schedule from one staff to another
 export async function copySchedule(
   fromStaffId: string,
-  toStaffId: string
+  toStaffId: string,
+  forSalonId?: string
 ): Promise<ActionResult<ScheduleListItem[]>> {
   const authResult = await checkAuthBasic();
   if (!authResult) {
     return { success: false, error: "You don't have permission to do this." };
   }
+  if (switchedBranch(authResult.salonId, forSalonId)) return { success: false, error: SWITCHED_BRANCH };
   if (!authResult.isSuperAdmin && !(await isModuleEnabled(authResult.salonId, "schedules"))) {
     return { success: false, error: "Schedules is not enabled for this salon." };
   }
@@ -590,7 +601,7 @@ export async function copySchedule(
     revalidatePath("/dashboard/schedules");
     return { success: true, data: copiedSchedules };
   } catch (error) {
-    if (error instanceof ScheduleRefusal) return { success: false, error: error.message };
+    if (error instanceof ScheduleRefusal) return { success: false, error: await refusalText(error, schedulesVisibleLater(authResult)) };
     console.error("Error copying schedule:", error);
     return { success: false, error: "Failed to copy schedule" };
   }
@@ -635,7 +646,7 @@ export async function reassignSchedule(
         existing.isAvailable
       );
       if (conflict.hasConflict) {
-        throw new ScheduleRefusal(`Cannot move: overlaps with existing shift (${conflict.conflictWith})`);
+        throw overlapRefusal("Cannot move: overlaps with existing shift", conflict);
       }
 
       return tx.schedule.update({
@@ -657,7 +668,7 @@ export async function reassignSchedule(
     return { success: true, data: schedule };
   } catch (error) {
     if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === "P2025") return { success: false, error: "Schedule not found" }; // deleted meanwhile
-    if (error instanceof ScheduleRefusal) return { success: false, error: error.message }; // a normal refusal, not a fault
+    if (error instanceof ScheduleRefusal) return { success: false, error: await refusalText(error, schedulesVisibleLater(authResult)) }; // a normal refusal, not a fault
     console.error("Error reassigning schedule:", error);
     return { success: false, error: "Failed to reassign schedule" };
   }

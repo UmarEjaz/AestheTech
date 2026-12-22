@@ -4,6 +4,7 @@ import { revalidatePath } from "next/cache";
 import { prisma } from "@/lib/prisma";
 import { worksCheckFor, type WorksCheck } from "@/lib/staff-hours";
 import { holdStaffAtBranch, pastStaffNow, StaffGone, verifyStaffProviders } from "@/lib/staff-providers";
+import { putSeriesBack } from "@/lib/series-staff-rollback";
 import { sameOrganizationAs } from "@/lib/org-scope";
 import { busySegments, hasSegmentConflict, isOverlapConstraintError } from "@/lib/appointment-segments";
 import { checkAuth } from "@/lib/auth-helpers";
@@ -122,7 +123,7 @@ const GONE = "The staff member no longer works at this branch";
 const dropNewSeries = (id: string, staffId: string): Promise<{ success: false; error: string }> => prisma.$transaction(async (tx) => {
   await tx.appointment.deleteMany({ where: { seriesId: id, OR: [{ NOT: { pastStaffIds: { has: staffId } } }, { services: { some: { staffId } } }] } }); // kept: given away, and not back with them
   const kept = await tx.appointment.count({ where: { seriesId: id } });
-  if (kept === 0) await tx.recurringAppointmentSeries.delete({ where: { id } });
+  await (kept === 0 ? tx.recurringAppointmentSeries.delete({ where: { id } }) : tx.recurringAppointmentSeries.update({ where: { id }, data: { occurrencesCreated: kept } })); // kept: counted, as a finished save would
   return kept;
 }).then((kept) => ({ success: false, error: `The staff member was removed from this branch while the series was being saved, so ${kept === 0 ? "nothing was saved" : `only ${kept === 1 ? "the date" : `the ${kept} dates`} already given to someone else ${kept === 1 ? "was" : "were"} kept`}. Refresh the page and pick someone else.` }));
 const saved = (salonId: string, staffIds: string[], write: (tx: Prisma.TransactionClient) => Promise<unknown>): Promise<string | null> =>
@@ -632,7 +633,8 @@ export async function updateSeriesAppointments(
       }
     }
 
-    if (gone && staffId) await prisma.recurringAppointmentSeries.updateMany({ where: { id: seriesId, staffId }, data: { staffId: series.staffId } }); // stopped early: back to its person, unless changed meanwhile
+    // Stopped early: the series back to its person, if they can still be booked here (else the reply says to pick someone)
+    const putBack = gone && staffId ? await putSeriesBack(seriesId, series.staffId, staffId, authResult.salonId) : true;
     await logAuditAction(seriesId, "APPOINTMENTS_UPDATED", authResult.userId, {
       updatedCount,
       changes: { staffId, timeOfDay, notes },
@@ -640,7 +642,7 @@ export async function updateSeriesAppointments(
     });
     revalidatePath("/dashboard/appointments");
     revalidatePath("/dashboard/clients");
-    if (gone) return { success: false, error: `${new StaffGone().message}${updatedCount ? ` ${updatedCount === 1 ? "1 booking was" : `${updatedCount} bookings were`} already changed.` : ""}${timeOfDay !== undefined || notes !== undefined || bufferMinutes !== undefined ? " The series' other changes were saved." : ""}` };
+    if (gone) return { success: false, error: `${new StaffGone().message}${updatedCount ? ` ${updatedCount === 1 ? "1 booking was" : `${updatedCount} bookings were`} already changed.` : ""}${timeOfDay !== undefined || notes !== undefined || bufferMinutes !== undefined ? " The series' other changes were saved." : ""}${putBack ? "" : " Pick someone else for the series too."}` };
 
     return { success: true, data: { updatedCount, skippedDueToConflict } };
   } catch (error) {

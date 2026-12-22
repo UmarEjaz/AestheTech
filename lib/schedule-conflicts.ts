@@ -1,4 +1,5 @@
 import "server-only";
+import type { SeesSchedulesAt } from "@/lib/schedule-visibility";
 import type { Prisma } from "@prisma/client";
 import { TZDate } from "@date-fns/tz";
 import { sameOrganizationAs } from "@/lib/org-scope";
@@ -61,7 +62,8 @@ export function weeklyShiftsOverlap(a: WeeklyShift, b: WeeklyShift, from: Date =
  * person's lock (above) too, in case the caller hasn't. `salonId`: the branch of the shift being saved;
  * `isAvailable`: whether it's a working shift. At the same branch no two shifts may overlap at all; across
  * branches only two working shifts clash (a shift marked "Off" isn't work). Turning an "Off" shift back on is a
- * save with `isAvailable` true, so it's checked then.
+ * save with `isAvailable` true, so it's checked then. A clash at another branch says which (`at`): the caller decides,
+ * once its save has ended, whether the person may see that branch's day and hours (`overlapRefusal`).
  */
 export async function checkScheduleConflictTx(
   tx: Prisma.TransactionClient,
@@ -72,7 +74,7 @@ export async function checkScheduleConflictTx(
   endTime: string,
   excludeId?: string,
   isAvailable = true
-): Promise<{ hasConflict: boolean; conflictWith?: string }> {
+): Promise<{ hasConflict: boolean; conflictWith?: string; at?: string }> {
   await lockStaffSchedule(tx, staffId);
   const here = await tx.settings.findUnique({ where: { salonId }, select: { timezone: true } });
   const saving = { dayOfWeek, startTime, endTime, tz: here?.timezone || "UTC" };
@@ -91,6 +93,7 @@ export async function checkScheduleConflictTx(
       return {
         hasConflict: true,
         conflictWith: `${schedule.startTime} - ${schedule.endTime}${clock} on ${DAY_NAMES[schedule.dayOfWeek]} at ${schedule.salon.name}`,
+        ...(schedule.salonId !== salonId && { at: schedule.salonId }),
       };
     }
   }
@@ -103,9 +106,12 @@ export async function checkScheduleConflictTx(
  * on timezone `tz` (its own, or one it is about to change to): none when nothing overlaps; past the first `max`
  * (a hundred unless asked), only how many more. With `except` (its current timezone), only those that don't overlap already: what a change adds. Saving shifts refuses overlaps, so these come from a timezone change here or there; the
  * Schedules page lists them, and Settings asks before a change makes more. Bookings stay safe: they're checked on their own.
+ * `describes`: at which branches the reader may see the schedules (none unless given); a shift elsewhere is described only there (elsewhere,
+ * one line per shift here, saying only that one of theirs at another branch overlaps: so a count is of lines, not pairs).
  */
 export async function shiftsOverlappingElsewhere(
-  db: Prisma.TransactionClient, salonId: string, tz: string, { from = new Date(), except, max = 100 }: { from?: Date; except?: string; max?: number } = {},
+  db: Prisma.TransactionClient, salonId: string, tz: string,
+  { from = new Date(), except, max = 100, describes = async (): Promise<boolean> => false }: { from?: Date; except?: string; max?: number; describes?: (salonId: string) => Promise<boolean> } = {},
 ): Promise<{ clashes: string[]; more: number }> {
   const here = await db.schedule.findMany({ where: { salonId, isAvailable: true }, include: { staff: { select: { firstName: true, lastName: true, email: true } } } });
   if (here.length === 0) return { clashes: [], more: 0 };
@@ -125,23 +131,50 @@ export async function shiftsOverlappingElsewhere(
     return idsByName.get(sameAs(a))!.size > 1 ? `${name} (${a.staff.email})` : name;
   };
   const clashes: string[] = [];
+  const hiddenFor = new Set<string>(); // shifts here already listed as overlapping one at a branch the reader can't see
   for (const a of here) {
     for (const b of theirs.get(a.staffId) ?? []) {
       const theirTz = b.salon.settings?.timezone || "UTC";
       const there = { ...b, tz: theirTz };
       if (weeklyShiftsOverlap({ ...a, tz }, there, from) && !(except && weeklyShiftsOverlap({ ...a, tz: except }, there, from))) {
+        // A branch whose schedules the reader can't see: only that one of theirs there overlaps, once per shift here
+        if (!(await describes(b.salonId).catch((): boolean => false))) { // not known: the safe version, still listed
+          if (!hiddenFor.has(a.id)) clashes.push(`${who(a)}'s ${DAY_NAMES[a.dayOfWeek]} ${a.startTime}–${a.endTime} shift here overlaps one of their shifts at another branch.`);
+          hiddenFor.add(a.id);
+          continue;
+        }
         const clock = theirTz === tz ? "" : ` (${b.salon.name} time)`;
         clashes.push(`${who(a)}'s ${DAY_NAMES[a.dayOfWeek]} ${a.startTime}–${a.endTime} shift here overlaps their ${DAY_NAMES[b.dayOfWeek]} ${b.startTime}–${b.endTime} shift at ${b.salon.name}${clock}.`);
       }
     }
   }
-  // Every one (each pair of shifts once, so two people with the same name and hours are both listed), for the lists;
+  // Every one (each pair of shifts once, or each shift here once for a branch not described; two people with the same
+  // name and hours are both listed), for the lists;
   // `max` caps a warning's reply so it stays small (with how many more); the Schedules page asks for all of them
   return { clashes: clashes.slice(0, max), more: Math.max(0, clashes.length - max) };
 }
 
-/** A normal refusal of a schedule save (not a fault): its message is safe to show as is. */
-export class ScheduleRefusal extends Error {}
+/**
+ * A normal refusal of a schedule save (not a fault): its message is safe to show to anyone. One about a shift at another
+ * branch (`elsewhere.at`) says only "at another branch"; `elsewhere.full` gives its day and hours, for those who may see them.
+ */
+export class ScheduleRefusal extends Error {
+  constructor(message: string, readonly elsewhere?: { at: string; full: string }) {
+    super(message);
+  }
+}
+
+/** A refusal for an overlap: `${lead} (${what it overlaps})${end}`, giving another branch's day and hours only to those who may see them (`refusalText`). */
+export function overlapRefusal(lead: string, conflict: { conflictWith?: string; at?: string }, end = ""): ScheduleRefusal {
+  const full = `${lead} (${conflict.conflictWith})${end}`;
+  return conflict.at ? new ScheduleRefusal(`${lead} (at another branch)${end}`, { at: conflict.at, full }) : new ScheduleRefusal(full);
+}
+
+/** What to tell this person, worked out after the save has ended (not while it holds their lock). If that check fails: the safe version. */
+export async function refusalText(refusal: ScheduleRefusal, sees: SeesSchedulesAt): Promise<string> {
+  if (!refusal.elsewhere) return refusal.message;
+  return (await sees(refusal.elsewhere.at).catch((): boolean => false)) ? refusal.elsewhere.full : refusal.message;
+}
 
 /**
  * For the bulk paths (set a week, copy a week), called inside the transaction after taking the person's lock
@@ -156,7 +189,7 @@ export async function assertNoClashElsewhere(
   for (const shift of shifts) {
     const conflict = await checkScheduleConflictTx(tx, salonId, staffId, shift.dayOfWeek, shift.startTime, shift.endTime, undefined, shift.isAvailable ?? true);
     if (conflict.hasConflict) {
-      throw new ScheduleRefusal(`This overlaps a shift they already have (${conflict.conflictWith}).`);
+      throw overlapRefusal("This overlaps a shift they already have", conflict, ".");
     }
   }
 }

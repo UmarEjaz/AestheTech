@@ -9,10 +9,11 @@ const { db, mockCheckAuth, mockHasPermission, mockLogAudit } = vi.hoisted(() => 
     userSalon: { findMany: vi.fn(), findFirst: vi.fn() },
     appointmentService: { updateMany: vi.fn() },
     schedule: { findMany: vi.fn() },
-    timeOff: { findMany: vi.fn(async () => []) },
+    timeOff: { findMany: vi.fn(async (): Promise<object[]> => []) },
     settings: { findFirst: vi.fn() },
     user: { findUnique: vi.fn() },
     $queryRaw: vi.fn(async () => [{ userId: "held" }]), // the person picked still works here (one row per person)
+    $executeRaw: vi.fn(async () => 0), // their shifts and time off held
   },
 }));
 vi.mock("server-only", () => ({}));
@@ -238,6 +239,15 @@ describe("reassignBooking", () => {
     db.appointment.findFirst.mockResolvedValue({ startTime: AT, pastStaffIds: ["zoe"], services: [{ id: "s1", staffId: "sara", duration: 30, active: true }, { id: "s2", staffId: "liam", duration: 30, active: true }] });
     db.userSalon.findFirst.mockResolvedValue({ isServiceProvider: false, user: { firstName: "Zoe", lastName: "Smith" } });
     expect(await reassignBooking(input)).toEqual({ success: true, data: { toName: "Zoe Smith" } });
+  });
+
+  it("moves nothing when a day off for the new person was saved just before it saved (checked again while held)", async () => {
+    const dayOff = { staffId: "zoe", startDate: new Date("2027-01-05T00:00:00Z"), endDate: new Date("2027-01-05T00:00:00Z"), reason: "Holiday" };
+    db.timeOff.findMany.mockResolvedValueOnce([]).mockResolvedValueOnce([dayOff]); // not off at the first check; off by the save
+    expect(await reassignBooking(input)).toEqual({ success: false, error: "Zoe Smith is off on Tue 5 Jan (Holiday)." });
+    expect(db.appointmentService.updateMany).not.toHaveBeenCalled();
+    const held = (db.$executeRaw.mock.calls[0] as unknown as [TemplateStringsArray, ...unknown[]]);
+    expect([held[0].join("?"), held.slice(1)]).toEqual(["SELECT pg_advisory_xact_lock(hashtext(?), hashtext(?))", ["staff-schedule", "zoe"]]); // the lock time off is saved under
   });
 
   it("refuses when the new person is already booked then", async () => {

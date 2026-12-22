@@ -7,6 +7,7 @@ import { checkAuth, checkAuthBasic } from "@/lib/auth-helpers";
 import { logAudit } from "./audit";
 import { invalidateDashboardCache } from "@/lib/redis";
 import { shiftsOverlappingElsewhere } from "@/lib/schedule-conflicts";
+import { schedulesVisibleLater } from "@/lib/schedule-visibility";
 import { hasPermission } from "@/lib/permissions";
 import { isModuleEnabled } from "./modules";
 import { BOOKING_MODES, type BookingMode } from "@/lib/constants/booking-modes";
@@ -163,7 +164,7 @@ export async function previewTimezoneOverlaps(timezone: string): Promise<ActionR
     const current = await prisma.settings.findUnique({ where: { salonId: authResult.salonId }, select: { timezone: true } });
     if (!current) return { success: false, error: "Settings not found" };
     const [found, canSeeSchedules] = await Promise.all([
-      current.timezone === timezone ? { clashes: [], more: 0 } : shiftsOverlappingElsewhere(prisma, authResult.salonId, timezone, { except: current.timezone }),
+      current.timezone === timezone ? { clashes: [], more: 0 } : shiftsOverlappingElsewhere(prisma, authResult.salonId, timezone, { except: current.timezone, describes: schedulesVisibleLater(authResult) }),
       seesSchedules(authResult),
     ]);
     return { success: true, data: { ...(canSeeSchedules ? found : countOnly(found)), canSeeSchedules } };
@@ -344,7 +345,7 @@ export async function updateSettings(
     await invalidateDashboardCache(authResult.salonId);
     // A new timezone can make someone's shifts here overlap theirs at another branch: saved anyway, and said
     const clashesFound = data.timezone !== undefined && data.timezone !== existingSettings.timezone
-      ? await shiftsOverlappingElsewhere(prisma, authResult.salonId, updatedSettings.timezone).catch((e: unknown): { clashes: string[]; more: number } => { console.error("Couldn't check shifts after a timezone change:", e); return { clashes: [], more: 0 }; })
+      ? await shiftsOverlappingElsewhere(prisma, authResult.salonId, updatedSettings.timezone, { describes: schedulesVisibleLater(authResult) }).catch((e: unknown): { clashes: string[]; more: number } => { console.error("Couldn't check shifts after a timezone change:", e); return { clashes: [], more: 0 }; })
       : { clashes: [], more: 0 };
     // Already saved: if checking who may see the list fails, give only the count
     const listed = clashesFound.clashes.length + clashesFound.more === 0 || (await seesSchedules(authResult).catch((e: unknown): boolean => { console.error("Couldn't check Schedules access after saving settings:", e); return false; }));

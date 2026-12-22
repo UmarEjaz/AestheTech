@@ -23,6 +23,9 @@ vi.mock("@/lib/auth-helpers", () => ({ checkAuth: () => mockCheckAuth(), checkAu
 vi.mock("@/lib/permissions", () => ({ hasPermission: vi.fn(async () => true) }));
 vi.mock("./modules", () => ({ isModuleEnabled: vi.fn(async () => true) }));
 vi.mock("next/cache", () => ({ revalidatePath: vi.fn() }));
+const { mockSees } = vi.hoisted(() => ({ mockSees: vi.fn(async (_id: string): Promise<boolean> => true) })); // may see every branch's schedules, unless a test says not
+const { mockLater } = vi.hoisted(() => ({ mockLater: vi.fn() }));
+vi.mock("@/lib/schedule-visibility", () => ({ schedulesVisibleLater: (...a: unknown[]): unknown => mockLater(...a) }));
 
 import {
   getSchedules,
@@ -50,6 +53,8 @@ const loggedSalon = (): unknown => {
 const WORKING = { dayOfWeek: 6, startTime: "09:00", endTime: "10:00", isAvailable: true, salonId: "branch_b", salon: { name: "Branch B" } };
 
 beforeEach((): void => {
+  mockSees.mockReset().mockResolvedValue(true); // may see every branch's schedules, unless a test says not
+  mockLater.mockReset().mockReturnValue(mockSees);
   vi.clearAllMocks();
   db.schedule.findMany.mockResolvedValue([WORKING]);
   db.$transaction.mockImplementation(async (fn: (tx: typeof db) => Promise<unknown>) => fn(db));
@@ -180,6 +185,16 @@ describe("schedules: only the actor's own salon's can be changed", () => {
       db.schedule.findUnique.mockResolvedValueOnce({ staffId: "s1" }).mockResolvedValueOnce(shift);
       expect(await reassignSchedule("sch1", 1)).toEqual({ success: false, error: "Cannot move: overlaps with existing shift (08:00 - 10:00 on Monday at North)" });
       expect(errorLog).not.toHaveBeenCalled();
+      // Someone who can't see North's schedules is told only that it's at another branch: not its day or hours
+      mockSees.mockResolvedValue(false);
+      const hidden = "Schedule overlaps with existing shift (at another branch)";
+      expect(await createSchedule({ staffId: "s1", dayOfWeek: 1, startTime: "09:00", endTime: "17:00", shiftType: "REGULAR", isAvailable: true })).toEqual({ success: false, error: hidden });
+      db.schedule.findUnique.mockResolvedValueOnce({ staffId: "s1" }).mockResolvedValueOnce(shift);
+      expect(await updateSchedule("sch1", { staffId: "s1", dayOfWeek: 1, startTime: "09:00", endTime: "17:00", shiftType: "REGULAR", isAvailable: true })).toEqual({ success: false, error: hidden });
+      db.schedule.findUnique.mockResolvedValueOnce({ staffId: "s1" }).mockResolvedValueOnce(shift);
+      expect(await reassignSchedule("sch1", 1)).toEqual({ success: false, error: "Cannot move: overlaps with existing shift (at another branch)" });
+      expect(mockSees).toHaveBeenCalledWith("north");
+      expect(mockLater).toHaveBeenCalledWith(await mockCheckAuth()); // asked about the person signed in
       expect(db.schedule.create).not.toHaveBeenCalled();
       expect(db.schedule.update).not.toHaveBeenCalled();
     });
@@ -300,6 +315,17 @@ describe("schedules: only the actor's own salon's can be changed", () => {
       expect(db.schedule.create).not.toHaveBeenCalled();
       expect(errorLog).not.toHaveBeenCalled();
       checkedAfterClearing();
+    });
+
+    it("is refused without that branch's day or hours for someone who can't see its schedules", async () => {
+      mockSees.mockResolvedValue(false);
+      db.schedule.findMany.mockResolvedValueOnce([]).mockResolvedValue([elsewhere]);
+      expect(await setWeekSchedule({ staffId: "s9", schedules: [{ dayOfWeek: 1, startTime: "09:00", endTime: "17:00", shiftType: "REGULAR", isAvailable: true }] })).toEqual({ success: false, error: "This overlaps a shift they already have (at another branch)." });
+      db.schedule.findMany
+        .mockResolvedValueOnce([{ dayOfWeek: 1, startTime: "09:00", endTime: "17:00", shiftType: "REGULAR", isAvailable: true }]) // copying: the source's
+        .mockResolvedValueOnce([]) // the target's at this branch
+        .mockResolvedValue([elsewhere]);
+      expect(await copySchedule("s1", "s9")).toEqual({ success: false, error: "This overlaps a shift they already have (at another branch)." });
     });
 
     it("but a shift marked Off at the other branch isn't work there, so it doesn't clash", async () => {
