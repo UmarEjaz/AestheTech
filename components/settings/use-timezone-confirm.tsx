@@ -85,7 +85,7 @@ export function savedSettingsToast(found: ShiftOverlaps | undefined, canSeeSched
     return;
   }
   const n = overlapCount(found);
-  const overlaps = n === 1 ? "1 shift overlap" : `${n} shift overlaps`; // each one a pair: a shift here and one there
+  const overlaps = n === 1 ? "1 shift overlap" : `${n} shift overlaps`; // each one a shift here that overlaps theirs at another branch
   if (!canSeeSchedules) {
     toast.success("Settings updated successfully", { duration: 8_000, description: `${overlaps} with another branch to fix. Ask someone who manages schedules.` });
     return;

@@ -48,7 +48,6 @@ export async function laneTimeOff(load: Promise<ActionResult<Record<string, Days
  * (`known` false), the others' lanes show their bookings without saying they're closed: that isn't known.
  */
 export function lanesFor(bookable: LaneStaff[], appointments: AppointmentListItem[], filter: string[], known = true): LaneStaff[] {
-  if (filter.length > 0 && known) return bookable.filter((s) => filter.includes(s.id));
   const listed = new Set(bookable.map((s) => s.id));
   const others: LaneStaff[] = []; // not bookable here, with bookings in view
   for (const appt of appointments) {
@@ -60,7 +59,7 @@ export function lanesFor(bookable: LaneStaff[], appointments: AppointmentListIte
   }
   others.sort((a, b) => a.firstName.localeCompare(b.firstName));
   const lanes = [...bookable, ...others];
-  return filter.length > 0 ? lanes.filter((s) => filter.includes(s.id)) : lanes; // not known: the chosen staff's bookings stay in view
+  return filter.length > 0 ? lanes.filter((s) => filter.includes(s.id)) : lanes; // the chosen staff's bookings stay in view, closed or not
 }
 
 /** Who can be booked here, as the Staff view last reloaded it, and the page's list it was loaded alongside. */

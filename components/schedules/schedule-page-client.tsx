@@ -42,6 +42,7 @@ interface SchedulePageClientProps {
   /** Shifts here that overlap shifts at another branch, worked out as the page loaded (null: couldn't be checked). */
   overlaps?: ShiftOverlaps | null;
   timeOff?: TimeOffContext; // set when you may add time off
+  salonId?: string; // the branch this page shows: a week is saved only there
 }
 
 export function SchedulePageClient({
@@ -51,6 +52,7 @@ export function SchedulePageClient({
   timezone,
   overlaps = null,
   timeOff,
+  salonId,
 }: SchedulePageClientProps): ReactElement {
   const [view, setView] = useState<string>("week");
 
@@ -91,6 +93,7 @@ export function SchedulePageClient({
             staffWithSchedules={staffWithSchedules}
             canManage={canManage}
             timeOff={timeOff}
+            salonId={salonId}
           />
         </TabsContent>
 

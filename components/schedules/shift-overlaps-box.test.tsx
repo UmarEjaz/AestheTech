@@ -9,7 +9,7 @@ describe("ShiftOverlapsBox", () => {
     expect(screen.getByRole("region", { name: "Overlapping shifts" })).toBeTruthy();
     expect(screen.getByText("1 shift overlap with another branch")).toBeTruthy();
     expect(screen.getAllByRole("listitem")).toHaveLength(1);
-    expect(screen.getByText(/Change one shift in each pair/)).toBeTruthy();
+    expect(screen.getByText(/change the shift here or at the other branch \(or ask whoever manages it\)/)).toBeTruthy();
   });
 
   it("counts those past the hundred listed, and says they'll show as these are fixed", () => {

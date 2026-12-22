@@ -12,6 +12,8 @@ vi.mock("@/lib/redis", () => ({ invalidateDashboardCache: vi.fn() }));
 vi.mock("@/lib/permissions", () => ({ hasPermission: vi.fn(async () => true) }));
 vi.mock("./modules", () => ({ isModuleEnabled: vi.fn(async () => true) }));
 vi.mock("next/cache", () => ({ revalidatePath: vi.fn() }));
+const { onlyHere } = vi.hoisted(() => ({ onlyHere: async (id: string): Promise<boolean> => id === "karachi" }));
+vi.mock("@/lib/schedule-visibility", () => ({ schedulesVisibleLater: vi.fn(() => onlyHere) }));
 vi.mock("@/lib/schedule-conflicts", () => ({ shiftsOverlappingElsewhere: (...a: unknown[]): Promise<{ clashes: string[]; more: number }> => mockClashes(...a) }));
 
 import { updateSettings, previewTimezoneOverlaps } from "./settings";
@@ -38,7 +40,7 @@ describe("changing a branch's timezone", () => {
     const result = await updateSettings({ timezone: "Europe/London" });
     expect(result.success && result.data.shiftClashes).toEqual({ clashes: [CLASH], more: 0 });
     expect(db.settings.update).toHaveBeenCalled();
-    expect(mockClashes).toHaveBeenCalledWith(db, "karachi", "Europe/London");
+    expect(mockClashes).toHaveBeenCalledWith(db, "karachi", "Europe/London", { describes: onlyHere }); // another branch described only where you may see its schedules
   });
 
   it("isn't checked when the timezone stays the same, and a failed check doesn't fail the save", async () => {
@@ -76,7 +78,7 @@ describe("checking a timezone before it's saved", () => {
   it("lists the shifts it would newly make overlap (not those overlapping already), without saving anything", async () => {
     mockClashes.mockResolvedValueOnce({ clashes: [CLASH], more: 2 });
     expect(await previewTimezoneOverlaps("Europe/London")).toEqual({ success: true, data: { clashes: [CLASH], more: 2, canSeeSchedules: true } });
-    expect(mockClashes).toHaveBeenCalledWith(db, "karachi", "Europe/London", { except: "Asia/Karachi" });
+    expect(mockClashes).toHaveBeenCalledWith(db, "karachi", "Europe/London", { except: "Asia/Karachi", describes: onlyHere });
     expect(db.settings.update).not.toHaveBeenCalled();
   });
 

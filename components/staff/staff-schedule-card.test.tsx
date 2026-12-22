@@ -18,9 +18,9 @@ beforeEach((): void => {
 });
 
 describe("StaffScheduleCard", () => {
-  it("edits the whole week right on the profile, then refreshes it", async () => {
+  it("edits the whole week right on the profile, saving only to the branch it was opened at, then refreshes it", async () => {
     mockSetWeek.mockResolvedValue({ success: true, data: [] });
-    render(<StaffScheduleCard staffId="emma" fullName="Emma Wilson" shifts={[monday]} canEdit />);
+    render(<StaffScheduleCard staffId="emma" fullName="Emma Wilson" shifts={[monday]} canEdit salonId="north" />);
     expect(screen.getByText("Monday")).toBeTruthy();
     expect(screen.getByText("9:00 AM – 5:00 PM")).toBeTruthy(); // the same clock style as the Schedules page
     fireEvent.click(screen.getByRole("button", { name: "Edit" }));
@@ -35,7 +35,7 @@ describe("StaffScheduleCard", () => {
           { dayOfWeek: 1, startTime: "09:00", endTime: "17:00", shiftType: "REGULAR", isAvailable: true },
           { dayOfWeek: 2, startTime: "09:00", endTime: "13:00", shiftType: "REGULAR", isAvailable: true },
         ],
-      })
+      }, "north")
     );
     expect(mockToast.success).toHaveBeenCalledWith("Emma Wilson's working hours saved.");
     expect(mockRefresh).toHaveBeenCalled();

@@ -82,6 +82,7 @@ interface ScheduleWeekViewProps {
   staffWithSchedules: StaffWithSchedules[];
   canManage: boolean;
   timeOff?: TimeOffContext; // set when you may add time off
+  salonId?: string; // the branch these shifts are at: a week is saved only there, even after switching branch
 }
 
 const SHIFT_COLORS: Record<ShiftType, string> = {
@@ -91,7 +92,7 @@ const SHIFT_COLORS: Record<ShiftType, string> = {
   SPLIT: "bg-orange-100 text-orange-800 dark:bg-orange-900/30 dark:text-orange-400",
 };
 
-export function ScheduleWeekView({ staffWithSchedules, canManage, timeOff }: ScheduleWeekViewProps): ReactElement {
+export function ScheduleWeekView({ staffWithSchedules, canManage, timeOff, salonId }: ScheduleWeekViewProps): ReactElement {
   const router = useRouter();
   const [editingSchedule, setEditingSchedule] = useState<{
     staffId: string;
@@ -152,7 +153,7 @@ export function ScheduleWeekView({ staffWithSchedules, canManage, timeOff }: Sch
       if (editingSchedule.schedule) {
         result = await orOffline(updateSchedule(editingSchedule.schedule.id, data));
       } else {
-        result = await orOffline(createSchedule(data));
+        result = await orOffline(createSchedule(data, salonId));
       }
 
       if (result.success) {
@@ -186,7 +187,7 @@ export function ScheduleWeekView({ staffWithSchedules, canManage, timeOff }: Sch
 
     setIsSubmitting(true);
     try {
-      const result = await orOffline(copySchedule(copyDialog.fromStaffId, copyToStaffId));
+      const result = await orOffline(copySchedule(copyDialog.fromStaffId, copyToStaffId, salonId));
       if (result.success) {
         toast.success("Schedule copied successfully");
         setCopyDialog(null);
@@ -201,7 +202,7 @@ export function ScheduleWeekView({ staffWithSchedules, canManage, timeOff }: Sch
   };
 
   const openWeekDialog = (staff: StaffWithSchedules): void =>
-    setWeekTarget({ staffId: staff.id, name: `${staff.firstName} ${staff.lastName}`, shifts: staff.schedules });
+    setWeekTarget({ staffId: staff.id, name: `${staff.firstName} ${staff.lastName}`, shifts: staff.schedules, salonId });
 
   const getSchedulesForDay = (staff: StaffWithSchedules, dayOfWeek: number): Schedule[] => {
     return staff.schedules

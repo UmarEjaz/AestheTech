@@ -160,7 +160,7 @@ export default async function StaffDetailPage({
             </CardContent>
           </Card>
 
-          <StaffScheduleCard staffId={user.id} fullName={`${user.firstName} ${user.lastName}`} shifts={user.schedules} canEdit={schedulesOn && canSaveWeek(new Set(user.schedules.map((s) => s.dayOfWeek)).size, schedulePerms)} />
+          <StaffScheduleCard salonId={salonId ?? undefined} staffId={user.id} fullName={`${user.firstName} ${user.lastName}`} shifts={user.schedules} canEdit={schedulesOn && canSaveWeek(new Set(user.schedules.map((s) => s.dayOfWeek)).size, schedulePerms)} />
         </div>
 
         {timeOff.success && (

@@ -61,6 +61,7 @@ export default async function SchedulesPage(): Promise<ReactElement> {
         timezone={timezone}
         overlaps={overlapsResult.success ? overlapsResult.data : null}
         timeOff={canCreate && salonId ? { timezone } : undefined}
+        salonId={salonId ?? undefined}
       />
     </>
   );

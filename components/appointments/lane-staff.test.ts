@@ -30,6 +30,11 @@ describe("lanesFor", () => {
     expect(lanesFor([], [appt(zoe, liam)], ["zoe"], false)).toEqual([{ id: "zoe", firstName: "Zoe", lastName: "", closed: false, daysOff: undefined }]);
   });
 
+  it("keeps a chosen person's bookings in view when the view is filtered, as a closed lane if they can't take new ones", () => {
+    const zoe = { id: "zoe", firstName: "Zoe" };
+    expect(lanesFor([liam], [appt(zoe, liam)], ["zoe"])).toEqual([{ id: "zoe", firstName: "Zoe", lastName: "", closed: true, daysOff: undefined }]);
+  });
+
   it("shows only the chosen staff when the view is filtered", () => {
     const emma = { id: "emma", firstName: "Emma", lastName: "Wilson" };
     expect(lanesFor([liam, emma], [appt({ id: "zoe", firstName: "Zoe" })], ["emma"])).toEqual([emma]);

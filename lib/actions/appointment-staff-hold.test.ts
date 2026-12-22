@@ -77,9 +77,9 @@ describe("holding each person's place at the branch while a booking is saved", (
   it("changing or moving a booking to someone else remembers who has it as it is in the save (a reassignment since it was read counts)", async () => {
     db.appointment.findFirst.mockResolvedValue(booking()); // read as Emma's
     db.appointment.findUnique.mockResolvedValue({ pastStaffIds: ["emma"], services: [{ staffId: "liam" }] }); // given to Liam meanwhile
-    db.appointment.update.mockResolvedValue({ id: "a1", services: [] });
-    await updateAppointment("a1", { clientId: "c1", services: [{ serviceId: "sv1", staffId: "nora" }], startTime: AT });
-    await rescheduleAppointment("a1", { startTime: new Date("2027-01-05T11:00:00Z"), staffId: "nora" });
+    db.appointment.update.mockResolvedValue({ id: "a1", services: [], payments: [] });
+    expect((await updateAppointment("a1", { clientId: "c1", services: [{ serviceId: "sv1", staffId: "nora" }], startTime: AT })).success).toBe(true);
+    expect((await rescheduleAppointment("a1", { startTime: new Date("2027-01-05T11:00:00Z"), staffId: "nora" })).success).toBe(true);
     for (const [{ data }] of db.appointment.update.mock.calls as unknown as [{ data: { pastStaffIds?: string[] } }][]) expect(data.pastStaffIds).toEqual(["emma", "liam"]);
     expect(db.appointment.update).toHaveBeenCalledTimes(2);
     const [sql, id] = db.$queryRaw.mock.calls[0] as unknown as [TemplateStringsArray, string];

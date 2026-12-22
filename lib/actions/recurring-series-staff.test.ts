@@ -12,6 +12,7 @@ const { db, mockVerify, mockWorks, mockHold, mockPastNow } = vi.hoisted(() => ({
     service: { findFirst: vi.fn() },
     recurringAppointmentSeries: { findFirst: vi.fn(), findUnique: vi.fn(), create: vi.fn(), update: vi.fn(), updateMany: vi.fn(), delete: vi.fn() },
     user: { findUnique: vi.fn() },
+    userSalon: { count: vi.fn(async () => 1) }, // the series' own person can still be booked here
     recurringSeriesAuditLog: { create: vi.fn() },
     settings: { findFirst: vi.fn() },
     appointment: { findFirst: vi.fn(async () => null), findMany: vi.fn(async () => []), update: vi.fn(), create: vi.fn(), deleteMany: vi.fn(), count: vi.fn(async () => 0) },
@@ -19,6 +20,7 @@ const { db, mockVerify, mockWorks, mockHold, mockPastNow } = vi.hoisted(() => ({
     $transaction: vi.fn(async (fn: ((tx: unknown) => Promise<unknown>) | Promise<unknown>[]) => (Array.isArray(fn) ? Promise.all(fn) : fn(db))),
   },
 }));
+vi.mock("server-only", () => ({}));
 vi.mock("@/lib/prisma", () => ({ prisma: db }));
 vi.mock("@/lib/staff-providers", () => ({ verifyStaffProviders: (...a: unknown[]) => mockVerify(...a), holdStaffAtBranch: (...a: unknown[]) => mockHold(...(a as [])), pastStaffNow: (...a: unknown[]) => mockPastNow(...(a as [])), StaffGone: class extends Error { constructor() { super("Someone on this booking no longer works at this branch. Refresh the page and pick someone else."); } } }));
 vi.mock("@/lib/auth-helpers", () => ({ checkAuth: vi.fn(async () => ({ userId: "me", role: "admin", roleId: "admin", salonId: "main", isSuperAdmin: false })) }));
@@ -107,6 +109,7 @@ describe("a new series whose person is removed from the branch while it's being 
     const result = await createRecurringSeries(input as Parameters<typeof createRecurringSeries>[0]);
     expect(result).toEqual({ success: false, error: "The staff member was removed from this branch while the series was being saved, so only the date already given to someone else was kept. Refresh the page and pick someone else." });
     expect(db.recurringAppointmentSeries.delete).not.toHaveBeenCalled();
+    expect(db.recurringAppointmentSeries.update).toHaveBeenCalledWith({ where: { id: "new" }, data: { occurrencesCreated: 1 } }); // counted, so extending it stops at its limit
   });
 
   it("drops it too when the alternative for a date is the series' own person, who was removed", async () => {
@@ -227,6 +230,19 @@ describe("moving a series' coming bookings to someone else", () => {
     expect(mockHold).toHaveBeenCalledWith(expect.anything(), ["liam"], "main");
     // The series itself goes back to Emma, as its bookings stayed with her: only if it's still on Liam, our choice
     expect(db.recurringAppointmentSeries.updateMany).toHaveBeenLastCalledWith({ where: { id: "s1", staffId: "liam" }, data: { staffId: "emma" } });
+    expect(mockHold).toHaveBeenLastCalledWith(expect.anything(), ["emma"], "main"); // Emma held while it's decided
+    // ...but not back to someone who can't be booked here any more either
+    db.recurringAppointmentSeries.updateMany.mockClear();
+    db.userSalon.count.mockResolvedValueOnce(0);
+    mockHold.mockRejectedValueOnce(new StaffGone()); // removed again, the same way
+    expect(await updateSeriesAppointments("s1", { staffId: "liam" })).toEqual({ success: false, error: "Someone on this booking no longer works at this branch. Refresh the page and pick someone else. Pick someone else for the series too." }); // still on Liam: said
+    expect(db.userSalon.count).toHaveBeenCalledWith({ where: expect.objectContaining({ userId: "emma", salonId: "main", isServiceProvider: true }) });
+    expect(db.recurringAppointmentSeries.updateMany).not.toHaveBeenCalled();
+    // ...nor when she's found removed while held: the series stays as it is, and it still says why
+    db.recurringAppointmentSeries.updateMany.mockClear();
+    mockHold.mockRejectedValueOnce(new StaffGone()).mockRejectedValueOnce(new StaffGone());
+    expect((await updateSeriesAppointments("s1", { staffId: "liam" })).success).toBe(false);
+    expect(db.recurringAppointmentSeries.updateMany).not.toHaveBeenCalled();
   });
 
   it("when the person picked is found removed partway, says how many bookings had already moved", async () => {

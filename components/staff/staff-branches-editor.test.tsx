@@ -129,6 +129,25 @@ describe("StaffBranchesEditor", () => {
     expect(north.queryByRole("button", { name: "Save" })).toBeNull(); // Save would have changed their place without saying
   });
 
+  it("when someone else adds them while this row's add is on its way, and this add is refused, shows what they saved (no Save offered)", async () => {
+    let finish: (v: unknown) => void = () => {};
+    mockSave.mockReturnValueOnce(new Promise((r) => { finish = r; }));
+    const { rerender } = render(<StaffBranchesEditor userId="sara" personName="Sara" rows={rows} timezone="UTC" />);
+    fireEvent.click(within(card("North")).getByRole("checkbox"));
+    fireEvent.pointerDown(within(card("North")).getByRole("combobox"), { button: 0, ctrlKey: false, pointerType: "mouse" });
+    fireEvent.click(screen.getByRole("option", { name: "Admin" }));
+    fireEvent.click(within(card("North")).getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(within(card("North")).getByRole("checkbox").hasAttribute("disabled")).toBe(true));
+    // The page refreshes with another manager's add while this one is still on its way...
+    const added = rows.map((r) => (r.salonId === "north" ? { ...r, membership: { roleId: "r_staff", roleName: "Staff", isServiceProvider: false } } : r));
+    rerender(<StaffBranchesEditor userId="sara" personName="Sara" rows={added} timezone="UTC" />);
+    finish({ success: false, error: "Sara already works at North." }); // ...and this add is refused
+    const north = within(card("North"));
+    expect(await north.findByText("Someone else just added Sara here as Staff. Change it below if needed.")).toBeTruthy();
+    expect(north.getByRole("combobox").textContent).toContain("Staff");
+    expect(north.queryByRole("button", { name: "Save" })).toBeNull(); // a Save now would quietly change their place
+  });
+
   it("a new pick made after its own save stays a draft when another change comes in later", async () => {
     const { rerender } = render(<StaffBranchesEditor userId="sara" personName="Sara" rows={rows} timezone="UTC" />);
     const pick = (name: string): void => {

@@ -13,6 +13,7 @@ import { removeStaffFromBranch, saveStaffBranch, type StaffBranchRow } from "@/l
 import { BranchPlaceFields } from "./branch-place-fields";
 import { BookingsOffNote, ConfirmRemove } from "./branch-bookings-notices";
 import { orOffline } from "@/lib/types";
+import { placeChange, savedKey, type Saved } from "./branch-place-change";
 
 interface StaffBranchesEditorProps {
   userId: string;
@@ -39,19 +40,6 @@ export function StaffBranchesEditor({ userId, personName, rows, timezone }: Staf
   );
 }
 
-/**
- * What to save at a branch: a new place (only ever added, never an edit of one added meanwhile), or only what changed
- * in an existing one (never bringing back a place removed meanwhile, nor undoing someone else's change to the other field).
- */
-function placeChange(userId: string, salonId: string, m: Saved, roleId: string, bookable: boolean): Parameters<typeof saveStaffBranch>[0] {
-  if (m === null) return { userId, salonId, roleId, isServiceProvider: bookable, addOnly: true };
-  return { userId, salonId, editOnly: true, ...(roleId !== m.roleId && { roleId }), ...(bookable !== m.isServiceProvider && { isServiceProvider: bookable }) };
-}
-
-/** A place as saved: what the row compares its drafts with. */
-type Saved = { roleId: string; isServiceProvider: boolean } | null;
-const savedKey = (m: Saved): string => `${m === null}:${m?.roleId}:${m?.isServiceProvider}`;
-
 function BranchRow({ userId, personName, row, timezone }: { userId: string; personName: string; row: StaffBranchRow; timezone: string }): ReactElement {
   const m = row.membership;
   const id = `branch-${row.salonId}`;
@@ -68,15 +56,18 @@ function BranchRow({ userId, personName, row, timezone }: { userId: string; pers
   const [seen, setSeen] = useState<{ saved: string; m: Saved }>({ saved, m });
   const [addedMeanwhile, setAddedMeanwhile] = useState(false);
   const [ownSave, setOwnSave] = useState<{ row: StaffBranchRow; now: Saved } | null>(null); // this row's save, till the page refreshes
+  const [addFailed, setAddFailed] = useState(false); // this row's add was refused: maybe someone else added them first
   const refreshedSinceSave = ownSave !== null && row !== ownSave.row;
-  if (refreshedSinceSave || (ownSave === null && seen.saved !== saved)) {
+  if (addFailed || refreshedSinceSave || (ownSave === null && seen.saved !== saved)) {
     const was = refreshedSinceSave ? ownSave.now : seen.m; // what this row saved counts as seen, even if put back meanwhile
-    const lostAdd = was === null && m !== null && worksHere && !isPending; // someone else added them first: show what they saved
+    // Someone else added them first (seen now, or while this row's add was on its way and refused): show what they saved
+    const lostAdd = m !== null && worksHere && ((was === null && !isPending) || addFailed);
     if (lostAdd || worksHere === (was !== null)) setWorksHere(m !== null);
     if (lostAdd || roleId === (was?.roleId ?? "")) setRoleId(m?.roleId ?? "");
     if (lostAdd || bookable === (was?.isServiceProvider ?? true)) setBookable(m?.isServiceProvider ?? true);
     setAddedMeanwhile(lostAdd);
     setOwnSave(null);
+    setAddFailed(false);
     setTriedSave(false);
     setSeen({ saved, m });
   }
@@ -122,6 +113,7 @@ function BranchRow({ userId, personName, row, timezone }: { userId: string; pers
       const result = await orOffline(saveStaffBranch(change));
       if (!result.success) {
         toast.error(result.error);
+        if (change.addOnly) setAddFailed(true);
         return;
       }
       const canBook = result.data.isServiceProvider; // as saved: someone may have changed it meanwhile

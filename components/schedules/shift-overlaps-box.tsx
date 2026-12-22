@@ -16,7 +16,7 @@ export function ShiftOverlapsBox({ found }: { found: ShiftOverlaps | null }): Re
       <AlertTitle>{n === 1 ? "1 shift overlap" : `${n} shift overlaps`} with another branch</AlertTitle>
       <AlertDescription className="space-y-2">
         <ShiftOverlapList found={found} moreNote={(more) => `…and ${more} more. They'll show here as you fix these.`} />
-        <p>Change one shift in each pair, here or at the other branch. Bookings stay safe: no one can be double-booked.</p>
+        <p>For each one, change the shift here or at the other branch (or ask whoever manages it). Bookings stay safe: no one can be double-booked.</p>
       </AlertDescription>
     </Alert>
   );

@@ -18,6 +18,8 @@ export interface WeekScheduleTarget {
   staffId: string;
   name: string;
   shifts: SavedShift[];
+  /** The branch those shifts are at: saved only there, even if you switch branch meanwhile. */
+  salonId?: string;
 }
 
 interface WeekScheduleDialogProps {
@@ -41,7 +43,7 @@ export function WeekScheduleDialog({ target, onClose, onSaved }: WeekScheduleDia
   async function save(): Promise<void> {
     setSaving(true);
     try {
-      const result = await setWeekSchedule({ staffId: target.staffId, schedules: shiftsFromWeek(week) });
+      const result = await setWeekSchedule({ staffId: target.staffId, schedules: shiftsFromWeek(week) }, target.salonId);
       if (!result.success) {
         toast.error(result.error);
         return;

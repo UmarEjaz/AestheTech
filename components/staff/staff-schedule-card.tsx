@@ -17,10 +17,12 @@ interface StaffScheduleCardProps {
   shifts: (SavedShift & { id: string })[];
   /** You may change schedules here (and the Schedules module is on). */
   canEdit: boolean;
+  /** The branch you're using, where those shifts are: a save goes only there. */
+  salonId?: string;
 }
 
 /** Their working hours at this branch, with Edit (for those allowed) to set the whole week right here. */
-export function StaffScheduleCard({ staffId, fullName, shifts, canEdit }: StaffScheduleCardProps): ReactElement {
+export function StaffScheduleCard({ staffId, fullName, shifts, canEdit, salonId }: StaffScheduleCardProps): ReactElement {
   const router = useRouter();
   const [editing, setEditing] = useState(false);
   const working = shifts.filter((s) => s.isAvailable);
@@ -50,7 +52,7 @@ export function StaffScheduleCard({ staffId, fullName, shifts, canEdit }: StaffS
           </div>
         )}
       </CardContent>
-      {editing && <WeekScheduleDialog target={{ staffId, name: fullName, shifts }} onClose={() => setEditing(false)} onSaved={() => router.refresh()} />}
+      {editing && <WeekScheduleDialog target={{ staffId, name: fullName, shifts, salonId }} onClose={() => setEditing(false)} onSaved={() => router.refresh()} />}
     </Card>
   );
 }
