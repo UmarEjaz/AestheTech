@@ -52,17 +52,19 @@ export const LAST_SHIFT_MESSAGE =
   'This is their last working shift at this branch. Removing it would make them bookable whenever the salon is open. Change their working hours instead. To stop bookings at this branch, turn off "Takes bookings" on their staff profile. For a holiday, add time off.';
 
 // Schema for bulk schedule creation (week template)
+const weekShift = z.object({
+  dayOfWeek: z.number().int().min(0).max(6),
+  startTime: z.string().regex(timeRegex),
+  endTime: z.string().regex(timeRegex),
+  shiftType: z.nativeEnum(ShiftType).default(ShiftType.REGULAR),
+  isAvailable: z.boolean().default(true),
+});
+
 export const weekScheduleSchema = z.object({
   staffId: z.string().min(1, "Staff member is required"),
-  schedules: z.array(
-    z.object({
-      dayOfWeek: z.number().int().min(0).max(6),
-      startTime: z.string().regex(timeRegex),
-      endTime: z.string().regex(timeRegex),
-      shiftType: z.nativeEnum(ShiftType).default(ShiftType.REGULAR),
-      isAvailable: z.boolean().default(true),
-    })
-  ),
+  schedules: z.array(weekShift).max(100),
+  /** Their week here as the editor opened with it: if it's changed since, nothing is saved (someone else's change kept). */
+  was: z.array(weekShift).max(100).optional(),
 }).refine((week) => week.schedules.some((s) => s.isAvailable), {
   // A week with no working day would leave them bookable any time (no rows: "no hours set") or never (every row
   // off), neither of which is what an empty week looks like it means. Bookings and holidays have their own controls

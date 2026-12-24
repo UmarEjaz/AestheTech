@@ -125,6 +125,10 @@ async function assertStillHere(tx: Prisma.TransactionClient, staffId: string, sa
   if (!(await isActiveStaffHere(staffId, salonId, tx))) throw new ScheduleRefusal("Staff member not found or inactive");
 }
 
+const WEEK_CHANGED = "Someone else changed these working hours since you opened them, so nothing was saved. Close this, refresh the page and try again.";
+/** A week of shifts, the same however its rows are ordered. */
+const weekKey = (week: ReadonlyArray<{ dayOfWeek: number; startTime: string; endTime: string; shiftType: string; isAvailable: boolean }>): string =>
+  week.map((s) => `${s.dayOfWeek}|${s.startTime}|${s.endTime}|${s.shiftType}|${s.isAvailable}`).sort().join(",");
 const SWITCHED_BRANCH = "You've switched to another branch since this page was opened, so nothing was saved. Refresh the page and try again.";
 /** Opened at one branch (`forSalonId`): never saved to another one switched to since. */
 const switchedBranch = (salonId: string, forSalonId: unknown): boolean => forSalonId !== undefined && (!z.string().safeParse(forSalonId).success || forSalonId !== salonId);
@@ -454,7 +458,7 @@ export async function setWeekSchedule(data: WeekScheduleFormData, forSalonId?: s
     return { success: false, error: validationResult.error.issues[0].message };
   }
 
-  const { staffId, schedules } = validationResult.data;
+  const { staffId, schedules, was } = validationResult.data;
   if (!(await mayChangeSchedules(authResult))) {
     return { success: false, error: "You don't have permission to change schedules" };
   }
@@ -485,8 +489,10 @@ export async function setWeekSchedule(data: WeekScheduleFormData, forSalonId?: s
     const createdSchedules = await prisma.$transaction(async (tx) => {
       await lockStaffSchedule(tx, staffId); // first, before touching their shifts
       await assertStillHere(tx, staffId, authResult.salonId);
-      // Which days they have now is read under the lock, so the check matches what's replaced
-      assertWeekSavePermitted(await tx.schedule.findMany({ where: { staffId, salonId: authResult.salonId }, select: { dayOfWeek: true } }), perms, schedules);
+      // Their week now, read under the lock: the check matches what's replaced, and it's the week the editor opened with
+      const now = await tx.schedule.findMany({ where: { staffId, salonId: authResult.salonId }, select: { dayOfWeek: true, startTime: true, endTime: true, shiftType: true, isAvailable: true } });
+      if (was && weekKey(now) !== weekKey(was)) throw new ScheduleRefusal(WEEK_CHANGED);
+      assertWeekSavePermitted(now, perms, schedules);
       await tx.schedule.deleteMany({
         where: { staffId, salonId: authResult.salonId },
       });

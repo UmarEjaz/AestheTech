@@ -111,7 +111,7 @@ describe("worksCheckFor", () => {
     const week = 7 * 86_400_000;
     expect(await works.why("emma", at("10:00"), at("11:00"))).toBeNull();
     expect(await works.why("emma", at("18:00"), at("19:00"))).toBe("Emma Wilson isn't working at that time (Emma works 9:00 AM–5:00 PM on Thursdays).");
-    expect(await works.why("emma", at("10:00") + week, at("11:00") + week)).toBe("Emma Wilson is off on Thu 17 Dec (Holiday).");
+    expect(await works.why("emma", at("10:00") + week, at("11:00") + week)).toBe("Emma Wilson is off on Thu 17 Dec.");
     expect(db.user.findUnique).toHaveBeenCalledTimes(1);
   });
   it("reads time off back as far as the earliest time checked, reloading only when a check reaches further back", async () => {
@@ -153,7 +153,7 @@ describe("time off", () => {
     db.schedule.findMany.mockResolvedValue([row(4, "09:00", "12:00")]); // a 10:00-13:00 booking now runs past her hours
     expect(await timeOffRefusal("main", [seg("emma", "10:00", "13:00")])).toBeNull();
     db.timeOff.findMany.mockResolvedValue([away("2026-12-10", "2026-12-10")]);
-    expect(await timeOffRefusal("main", [seg("emma", "10:00", "13:00")])).toBe("Emma Wilson is off on Thu 10 Dec (Holiday).");
+    expect(await timeOffRefusal("main", [seg("emma", "10:00", "13:00")])).toBe("Emma Wilson is off on Thu 10 Dec.");
     expect(await timeOffRefusal("main", [])).toBeNull();
   });
 
@@ -172,11 +172,11 @@ describe("time off", () => {
     expect(worksDuring(hours, { staffId: "emma", startMs: at("10:00") + 2 * 86_400_000, endMs: at("11:00") + 2 * 86_400_000 }, TZ)).toBe(true); // Sat 12
     // 00:30 on Thu 10 Dec in Karachi is still 9 Dec in UTC: it's the salon's day that counts
     expect(worksDuring(hours, seg("emma", "00:30", "01:00"), TZ)).toBe(false);
-    expect(await offHoursRefusal(hours, [seg("emma", "10:00", "11:00")], TZ)).toBe("Emma Wilson is off on Thu 10 Dec (Holiday).");
+    expect(await offHoursRefusal(hours, [seg("emma", "10:00", "11:00")], TZ)).toBe("Emma Wilson is off on Thu 10 Dec.");
     // A late booking on Wed 9 Dec that runs past midnight into her day off is refused too, naming that day
     const lateWed = { staffId: "emma", startMs: at("23:00") - 86_400_000, endMs: at("01:00") };
     expect(worksDuring(hours, lateWed, TZ)).toBe(false);
-    expect(await offHoursRefusal(hours, [lateWed], TZ)).toBe("Emma Wilson is off on Thu 10 Dec (Holiday).");
+    expect(await offHoursRefusal(hours, [lateWed], TZ)).toBe("Emma Wilson is off on Thu 10 Dec.");
     expect(db.timeOff.findMany.mock.calls[0][0].where.staffId).toEqual({ in: ["emma"] });
     // Time off recorded at any branch of this organization counts, and only this organization's
     expect(db.timeOff.findMany.mock.calls[0][0].where.salon).toEqual(sameOrganizationAs("main"));

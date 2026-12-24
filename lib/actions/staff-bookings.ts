@@ -10,12 +10,11 @@ import { seesAppointmentsAt } from "@/lib/appointment-visibility";
 import { branchAuthorities, loadOrg } from "@/lib/branch-authority";
 import { activeMemberAt, bookableStaffAt, pastStaffAfter } from "@/lib/bookable-staff";
 import { runSerializable } from "@/lib/db-retry";
-import { holdStaffAtBranch, StaffGone } from "@/lib/staff-providers";
+import { holdStaffAtBranch, StaffAway, StaffGone } from "@/lib/staff-providers";
 import { invalidateDashboardCache } from "@/lib/redis";
 import { upcomingBookingsWhere } from "@/lib/upcoming-bookings";
 import { busySegments, computeSegments, hasSegmentConflict, isOverlapConstraintError, type Segment } from "@/lib/appointment-segments";
-import { loadStaffHours, staffHoursRefusal, timeOffRefusal, worksDuring } from "@/lib/staff-hours";
-import { lockStaffSchedule } from "@/lib/schedule-conflicts";
+import { loadStaffHours, staffHoursRefusal, worksDuring } from "@/lib/staff-hours";
 import type { ActionResult } from "@/lib/types";
 import type { Prisma } from "@prisma/client";
 import { dayStartInTz } from "@/lib/utils/timezone";
@@ -211,19 +210,20 @@ export async function getUpcomingBookings(input: { userId: string; salonId: stri
   }
 }
 
-const reassignSchema = z.object({ appointmentId: z.string().min(1), fromStaffId: z.string().min(1), toStaffId: z.string().min(1) });
+// seenStart: when the booking was as the list showed it (moved since, e.g. out of the days off being covered: not moved)
+const reassignSchema = z.object({ appointmentId: z.string().min(1), fromStaffId: z.string().min(1), toStaffId: z.string().min(1), seenStart: z.string().datetime().optional() });
 
 /**
  * Give one person's part of an upcoming booking at the branch you're using to someone else who takes bookings
  * there (or had this booking before) and is free then. Checked and written together, so two reassignments
  * can't double-book anyone. The person it's taken from is remembered, so it can be given back to them.
  */
-export async function reassignBooking(input: { appointmentId: string; fromStaffId: string; toStaffId: string }): Promise<ActionResult<{ toName: string }>> {
+export async function reassignBooking(input: { appointmentId: string; fromStaffId: string; toStaffId: string; seenStart?: string }): Promise<ActionResult<{ toName: string }>> {
   const authResult = await checkAuth("appointments:update");
   if (!authResult) return { success: false, error: "You don't have permission to do this." };
   const parsed = reassignSchema.safeParse(input);
   if (!parsed.success || parsed.data.fromStaffId === parsed.data.toStaffId) return { success: false, error: "Invalid request" };
-  const { appointmentId, fromStaffId, toStaffId } = parsed.data;
+  const { appointmentId, fromStaffId, toStaffId, seenStart } = parsed.data;
   const salonId = authResult.salonId;
 
   try {
@@ -234,7 +234,7 @@ export async function reassignBooking(input: { appointmentId: string; fromStaffI
       }),
       prisma.userSalon.findFirst({ where: { userId: toStaffId, ...activeMemberAt(salonId) }, select: { isServiceProvider: true, user: { select: { firstName: true, lastName: true } } } }),
     ]);
-    if (!appt) return { success: false, error: "This booking has already changed. Refresh the list and try again." };
+    if (!appt || (seenStart !== undefined && appt.startTime.getTime() !== new Date(seenStart).getTime())) return { success: false, error: "This booking has already changed. Refresh the list and try again." };
     // Anyone who takes bookings here, or someone it's going back to
     if (!to || (!to.isServiceProvider && !appt.pastStaffIds.includes(toStaffId))) return { success: false, error: "That staff member can't take bookings." };
     const toName = `${to.user.firstName} ${to.user.lastName}`;
@@ -249,21 +249,16 @@ export async function reassignBooking(input: { appointmentId: string; fromStaffI
     const theirsBusy = busySegments(appt.startTime.getTime(), lines).filter((_, i) => movesLine(appt.services[i]));
     const offHours = await staffHoursRefusal(salonId, theirs);
     if (offHours) return { success: false, error: offHours };
-    const outcome = await runSerializable(async (tx): Promise<"moved" | "busy" | "changed" | "cant" | { off: string }> => {
+    const outcome = await runSerializable(async (tx): Promise<"moved" | "busy" | "changed" | "cant"> => {
       // Someone may have edited, reassigned, cancelled or finished it since we read it: then nothing is moved
       // ...its lengths and buffer included: the slices checked here were worked out from them
       const now = await tx.appointment.findFirst({ where: { id: appointmentId, ...upcomingBookingsWhere(fromStaffId, salonId, new Date()) }, select: { startTime: true, pastStaffIds: true, services: { orderBy: { order: "asc" }, select: { id: true, staffId: true, duration: true, active: true, segmentEnd: true } } } });
       const same = now && now.startTime.getTime() === appt.startTime.getTime() && now.services.length === appt.services.length && now.services.every((s, i) => sameLine(s, appt.services[i]));
       if (!same) return "changed";
-      await holdStaffAtBranch(tx, [toStaffId], salonId); // still works here, and stays so until it's saved
+      await holdStaffAtBranch(tx, [toStaffId], salonId, theirs); // still works here (and isn't off then), and stays so until it's saved
       // ...and still takes bookings here (or it's going back to them): "Takes bookings" switched off meanwhile stops it
       const toNow = await tx.userSalon.findFirst({ where: { userId: toStaffId, ...activeMemberAt(salonId) }, select: { isServiceProvider: true } });
       if (!toNow || (!toNow.isServiceProvider && !now.pastStaffIds.includes(toStaffId))) return "cant";
-      // Their time off is saved under this lock: held, a day off added since the check above stops it too. Read through
-      // the shared client on purpose, not `tx`: this save's snapshot was taken before the wait and wouldn't see it
-      await lockStaffSchedule(tx, toStaffId);
-      const off = await timeOffRefusal(salonId, theirs);
-      if (off) return { off };
       // At any branch of the organization: someone booked at another branch is busy too
       if (await hasSegmentConflict(tx, salonId, theirsBusy, appointmentId)) return "busy";
       await tx.appointmentService.updateMany({ where: { id: { in: moved }, staffId: fromStaffId }, data: { staffId: toStaffId } });
@@ -274,7 +269,6 @@ export async function reassignBooking(input: { appointmentId: string; fromStaffI
     if (outcome === "changed") return { success: false, error: "This booking has already changed. Refresh the list and try again." };
     if (outcome === "cant") return { success: false, error: `${toName} no longer takes bookings here. Refresh the list and pick someone else.` };
     if (outcome === "busy") return { success: false, error: `${toName} is already booked at that time.` };
-    if (typeof outcome === "object") return { success: false, error: outcome.off };
 
     await logAudit({
       action: "APPOINTMENT_REASSIGNED",
@@ -292,6 +286,7 @@ export async function reassignBooking(input: { appointmentId: string; fromStaffI
   } catch (error) {
     if (isOverlapConstraintError(error)) return { success: false, error: "That staff member is already booked at that time." };
     if (error instanceof StaffGone) return { success: false, error: "The person you picked no longer works at this branch. Refresh the list and pick someone else." };
+    if (error instanceof StaffAway) return { success: false, error: error.message }; // time off saved meanwhile
     console.error("Error reassigning booking:", error);
     return { success: false, error: "Failed to reassign the booking" };
   }

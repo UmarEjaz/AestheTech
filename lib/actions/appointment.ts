@@ -29,10 +29,10 @@ import { APPOINTMENT_NOT_FOUND, ActionResult, type DaysOff } from "@/lib/types";
 import { invalidateDashboardCache } from "@/lib/redis";
 import { getOrganizationSalonIds } from "./branch";
 import { bookableStaffAt, familiarStaffIds } from "@/lib/bookable-staff";
-import { holdStaffAtBranch, pastStaffNow, StaffGone, verifyStaffProviders } from "@/lib/staff-providers";
+import { holdStaffAtBranch, pastStaffNow, StaffAway, StaffGone, verifyStaffProviders } from "@/lib/staff-providers";
 import { busySegments, computeSegments, hasSegmentConflict, isOverlapConstraintError } from "@/lib/appointment-segments";
 import { sameOrganizationAs } from "@/lib/org-scope";
-import { loadStaffHours, offHoursRefusal, staffHoursRefusal, timeOffRefusal, worksDuring, type StaffHours } from "@/lib/staff-hours";
+import { changedSlices, loadStaffHours, offHoursRefusal, staffHoursRefusal, timeOffRefusal, worksDuring, type StaffHours } from "@/lib/staff-hours";
 
 // Include relations for appointment list
 const appointmentListInclude = Prisma.validator<Prisma.AppointmentInclude>()({
@@ -294,7 +294,7 @@ export async function createAppointment(
     // bookings can't both pass the check. The DB exclusion constraint is the final backstop; this
     // makes the friendly pre-check race-proof too.
     const outcome = await runSerializable(async (tx) => {
-      await holdStaffAtBranch(tx, segments.map((g) => g.staffId), authResult.salonId); // still there, and stays so until saved
+      await holdStaffAtBranch(tx, segments.map((g) => g.staffId), authResult.salonId, segments); // still there (and not off), and stays so until saved
       if (await hasSegmentConflict(tx, authResult.salonId, segments)) {
         return { ok: false as const };
       }
@@ -347,7 +347,7 @@ export async function createAppointment(
     await invalidateDashboardCache(authResult.salonId);
     return { success: true, data: serializeAppointment(appointment) };
   } catch (error) {
-    if (error instanceof StaffGone) return { success: false, error: error.message };
+    if (error instanceof StaffGone || error instanceof StaffAway) return { success: false, error: error.message }; // removed, or time off saved meanwhile
     if (isOverlapConstraintError(error)) {
       return { success: false, error: "This time slot conflicts with another appointment" };
     }
@@ -427,7 +427,7 @@ export async function updateAppointment(
 
     // Conflict check + write in one serializable transaction (with retry) + DB constraint backstop.
     const outcome = await runSerializable(async (tx) => {
-      await holdStaffAtBranch(tx, segments.map((g) => g.staffId), authResult.salonId);
+      await holdStaffAtBranch(tx, segments.map((g) => g.staffId), authResult.salonId, changedSlices(segments, computeSegments(existing.startTime.getTime(), existing.services)));
       if (await hasSegmentConflict(tx, authResult.salonId, segments, id)) {
         return { ok: false as const };
       }
@@ -483,7 +483,7 @@ export async function updateAppointment(
     await invalidateDashboardCache(authResult.salonId);
     return { success: true, data: serializeAppointment(appointment) };
   } catch (error) {
-    if (error instanceof StaffGone) return { success: false, error: error.message };
+    if (error instanceof StaffGone || error instanceof StaffAway) return { success: false, error: error.message }; // removed, or time off saved meanwhile
     if (isOverlapConstraintError(error)) {
       return { success: false, error: "This time slot conflicts with another appointment" };
     }
@@ -560,7 +560,7 @@ export async function updateAppointmentStatus(
     // transaction (with retry). Flipping rows back to active also hits the DB exclusion constraint
     // as the final backstop.
     const outcome = await runSerializable(async (tx) => {
-      if (isReactivation) await holdStaffAtBranch(tx, existing.services.map((l) => l.staffId), authResult.salonId);
+      if (isReactivation) await holdStaffAtBranch(tx, existing.services.map((l) => l.staffId), authResult.salonId, computeSegments(existing.startTime.getTime(), existing.services));
       if (
         isReactivation &&
         (await hasSegmentConflict(
@@ -605,6 +605,7 @@ export async function updateAppointmentStatus(
     return { success: true, data: serializeAppointment(appointment) };
   } catch (error) {
     if (error instanceof StaffGone) return { success: false, error: "Someone on this booking no longer works at this branch, so it can't be reopened. Book a new appointment with someone else instead." };
+    if (error instanceof StaffAway) return { success: false, error: error.message }; // time off saved meanwhile
     if (isOverlapConstraintError(error)) {
       return {
         success: false,
@@ -684,7 +685,7 @@ export async function rescheduleAppointment(
     // The time changed, so refresh every service row's busy window (and move the primary line to the
     // new staff if it changed) to keep the constraint's data accurate.
     const outcome = await runSerializable(async (tx) => {
-      await holdStaffAtBranch(tx, rescheduleSegments.map((g) => g.staffId), authResult.salonId);
+      await holdStaffAtBranch(tx, rescheduleSegments.map((g) => g.staffId), authResult.salonId, changedSlices(rescheduleSegments, computeSegments(existing.startTime.getTime(), existing.services)));
       if (await hasSegmentConflict(tx, authResult.salonId, rescheduleSegments, id)) {
         return { ok: false as const };
       }
@@ -729,7 +730,7 @@ export async function rescheduleAppointment(
     await invalidateDashboardCache(authResult.salonId);
     return { success: true, data: serializeAppointment(appointment) };
   } catch (error) {
-    if (error instanceof StaffGone) return { success: false, error: error.message };
+    if (error instanceof StaffGone || error instanceof StaffAway) return { success: false, error: error.message }; // removed, or time off saved meanwhile
     if (isOverlapConstraintError(error)) {
       return { success: false, error: "This time slot conflicts with another appointment" };
     }
@@ -1253,7 +1254,7 @@ export async function getStaffForAppointments(): Promise<ActionResult<{
       distinct: ["userId"],
       orderBy: { user: { firstName: "asc" } },
     });
-    const staff = staffRows.map(({ user: { timeOff, ...u } }) => ({ ...u, daysOff: timeOff.map(toDaysOff) }));
+    const why = toDaysOff(staffRows.some((r) => r.user.timeOff.length > 0) && (await seesWhyOff())), staff = staffRows.map(({ user: { timeOff, ...u } }) => ({ ...u, daysOff: timeOff.map(why) }));
 
     return { success: true, data: staff };
   } catch (error) {
@@ -1263,7 +1264,9 @@ export async function getStaffForAppointments(): Promise<ActionResult<{
 }
 
 type TimeOffRow = { startDate: Date; endDate: Date; reason: string | null; createdBy: { firstName: string; lastName: string } | null };
-const toDaysOff = (t: TimeOffRow): DaysOff => ({ from: t.startDate.toISOString().slice(0, 10), to: t.endDate.toISOString().slice(0, 10), reason: t.reason, addedBy: t.createdBy && `${t.createdBy.firstName} ${t.createdBy.lastName}` });
+// `why`: the reason only for those who may see someone's time off (Staff view); everyone else sees just the days
+const toDaysOff = (why: boolean) => (t: TimeOffRow): DaysOff => ({ from: t.startDate.toISOString().slice(0, 10), to: t.endDate.toISOString().slice(0, 10), reason: why ? t.reason : null, addedBy: t.createdBy && `${t.createdBy.firstName} ${t.createdBy.lastName}` });
+const seesWhyOff = async (): Promise<boolean> => (await checkAuth("staff:view")) !== null; // as the Time off list itself (Staff module on)
 
 // Get appointments for calendar view (optimized for date range)
 export async function getAppointmentsForCalendar(params: {
@@ -1304,7 +1307,8 @@ export async function getAppointmentsForCalendar(params: {
       select: { staffId: true, startDate: true, endDate: true, reason: true, createdBy: { select: { firstName: true, lastName: true } } },
     });
     const offBy = new Map<string, DaysOff[]>(); // grouped once, not re-filtered for every service
-    for (const t of offRows) offBy.set(t.staffId, [...(offBy.get(t.staffId) ?? []), toDaysOff(t)]);
+    const why = toDaysOff(offRows.length > 0 && (await seesWhyOff()));
+    for (const t of offRows) offBy.set(t.staffId, [...(offBy.get(t.staffId) ?? []), why(t)]);
     const daysOffOf = (id: string): DaysOff[] => offBy.get(id) ?? [];
     const data = appointments.map(serializeAppointment).map((a) => ({ ...a, services: a.services.map((sv) => ({ ...sv, staff: { ...sv.staff, daysOff: daysOffOf(sv.staff.id) } })) }));
     return { success: true, data };
@@ -1330,7 +1334,8 @@ export async function getLaneTimeOff(params: { startDate: Date; endDate: Date })
       select: { staffId: true, startDate: true, endDate: true, reason: true, createdBy: { select: { firstName: true, lastName: true } } },
     });
     const byStaff: Record<string, DaysOff[]> = {};
-    for (const t of rows) (byStaff[t.staffId] ??= []).push(toDaysOff(t));
+    const why = toDaysOff(rows.length > 0 && (await seesWhyOff()));
+    for (const t of rows) (byStaff[t.staffId] ??= []).push(why(t));
     return { success: true, data: byStaff };
   } catch (error) {
     console.error("Error fetching time off for the calendar:", error);

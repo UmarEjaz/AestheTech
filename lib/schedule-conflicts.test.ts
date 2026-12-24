@@ -133,10 +133,10 @@ describe("overlapRefusal and refusalText", () => {
   const north = { conflictWith: "08:00 - 10:00 on Monday at North", at: "north" };
   it("says another branch's day and hours only to someone who may see its schedules; anyone else gets the safe version", async () => {
     const refusal = overlapRefusal("Schedule overlaps with existing shift", north);
-    expect(refusal.message).toBe("Schedule overlaps with existing shift (at another branch)"); // the default is the safe one
+    expect(refusal.message).toBe("Schedule overlaps with existing shift at another branch"); // the default is the safe one
     expect(await refusalText(refusal, async (id) => id === "north")).toBe("Schedule overlaps with existing shift (08:00 - 10:00 on Monday at North)");
-    expect(await refusalText(refusal, async () => false)).toBe("Schedule overlaps with existing shift (at another branch)");
-    expect(await refusalText(refusal, async () => { throw new Error("down"); })).toBe("Schedule overlaps with existing shift (at another branch)"); // the check failing: the safe one
+    expect(await refusalText(refusal, async () => false)).toBe("Schedule overlaps with existing shift at another branch");
+    expect(await refusalText(refusal, async () => { throw new Error("down"); })).toBe("Schedule overlaps with existing shift at another branch"); // the check failing: the safe one
   });
 
   it("a clash at this branch says it in full, without asking", async () => {

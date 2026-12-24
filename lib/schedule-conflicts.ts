@@ -167,7 +167,7 @@ export class ScheduleRefusal extends Error {
 /** A refusal for an overlap: `${lead} (${what it overlaps})${end}`, giving another branch's day and hours only to those who may see them (`refusalText`). */
 export function overlapRefusal(lead: string, conflict: { conflictWith?: string; at?: string }, end = ""): ScheduleRefusal {
   const full = `${lead} (${conflict.conflictWith})${end}`;
-  return conflict.at ? new ScheduleRefusal(`${lead} (at another branch)${end}`, { at: conflict.at, full }) : new ScheduleRefusal(full);
+  return conflict.at ? new ScheduleRefusal(`${lead} at another branch${end}`, { at: conflict.at, full }) : new ScheduleRefusal(full);
 }
 
 /** What to tell this person, worked out after the save has ended (not while it holds their lock). If that check fails: the safe version. */
