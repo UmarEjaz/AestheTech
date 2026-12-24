@@ -36,7 +36,7 @@ vi.mock("@/lib/payment-guards", () => ({ assertPaymentOwner: vi.fn() }));
 vi.mock("next/cache", () => ({ revalidatePath: vi.fn() }));
 vi.mock("server-only", () => ({}));
 
-import { StaffGone } from "@/lib/staff-providers";
+import { StaffAway, StaffGone } from "@/lib/staff-providers";
 import { createAppointment, rescheduleAppointment, updateAppointment, updateAppointmentStatus } from "./appointment";
 
 const AT = new Date("2027-01-05T10:00:00Z");
@@ -54,7 +54,7 @@ describe("holding each person's place at the branch while a booking is saved", (
     mockHold.mockRejectedValueOnce(new StaffGone());
     const result = await createAppointment({ clientId: "c1", services: [{ serviceId: "sv1", staffId: "emma" }], startTime: AT });
     expect(result).toEqual({ success: false, error: GONE });
-    expect(mockHold).toHaveBeenCalledWith(db, ["emma"], "main");
+    expect(mockHold).toHaveBeenCalledWith(db, ["emma"], "main", [expect.objectContaining({ staffId: "emma", startMs: AT.getTime() })]); // her slice: checked again for time off
     expect(db.appointment.create).not.toHaveBeenCalled();
   });
 
@@ -63,7 +63,7 @@ describe("holding each person's place at the branch while a booking is saved", (
     mockHold.mockRejectedValueOnce(new StaffGone());
     const result = await updateAppointment("a1", { clientId: "c1", services: [{ serviceId: "sv1", staffId: "liam" }], startTime: AT });
     expect(result).toEqual({ success: false, error: GONE });
-    expect(mockHold).toHaveBeenCalledWith(db, ["liam"], "main");
+    expect(mockHold).toHaveBeenCalledWith(db, ["liam"], "main", [expect.objectContaining({ staffId: "liam" })]); // only the slice that changed
   });
 
   it("moving a booking does too", async () => {
@@ -71,7 +71,7 @@ describe("holding each person's place at the branch while a booking is saved", (
     mockHold.mockRejectedValueOnce(new StaffGone());
     const result = await rescheduleAppointment("a1", { startTime: new Date("2027-01-05T11:00:00Z"), staffId: "liam" });
     expect(result).toEqual({ success: false, error: GONE });
-    expect(mockHold).toHaveBeenCalledWith(db, ["liam"], "main");
+    expect(mockHold).toHaveBeenCalledWith(db, ["liam"], "main", [expect.objectContaining({ staffId: "liam" })]); // only the slice that changed
   });
 
   it("changing or moving a booking to someone else remembers who has it as it is in the save (a reassignment since it was read counts)", async () => {
@@ -86,12 +86,18 @@ describe("holding each person's place at the branch while a booking is saved", (
     expect([sql.join("?"), id]).toEqual(["SELECT 1 FROM appointments WHERE id = ? FOR UPDATE", "a1"]); // held first
   });
 
+  it("says who is off, and saves nothing, when time off was saved for them while the booking was being saved", async () => {
+    mockHold.mockRejectedValueOnce(new StaffAway("Emma Wilson is off on Tue 5 Jan."));
+    expect(await createAppointment({ clientId: "c1", services: [{ serviceId: "sv1", staffId: "emma" }], startTime: AT })).toEqual({ success: false, error: "Emma Wilson is off on Tue 5 Jan." });
+    expect(db.appointment.create).not.toHaveBeenCalled();
+  });
+
   it("reopening a cancelled booking does too, and says it can't be reopened when its person has left", async () => {
     db.appointment.findFirst.mockResolvedValue(booking("CANCELLED"));
     mockHold.mockRejectedValueOnce(new StaffGone());
     const result = await updateAppointmentStatus("a1", { status: "SCHEDULED" });
     expect(result).toEqual({ success: false, error: "Someone on this booking no longer works at this branch, so it can't be reopened. Book a new appointment with someone else instead." });
-    expect(mockHold).toHaveBeenCalledWith(db, ["emma"], "main");
+    expect(mockHold).toHaveBeenCalledWith(db, ["emma"], "main", [expect.objectContaining({ staffId: "emma" })]);
   });
 
   it("won't reopen a booking on a day its person is now off", async () => {

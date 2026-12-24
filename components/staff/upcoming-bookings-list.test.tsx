@@ -109,7 +109,7 @@ describe("UpcomingBookingsList", () => {
     expect(options.find((o) => o.textContent === "Zoe Khan (busy then)")?.getAttribute("aria-disabled")).toBe("true");
     expect(options.find((o) => o.textContent === "Ava Lee (not working then)")?.getAttribute("aria-disabled")).toBe("true");
     fireEvent.click(screen.getByRole("option", { name: "Liam Brown" }));
-    await waitFor(() => expect(mockReassign).toHaveBeenCalledWith({ appointmentId: "a1", fromStaffId: "sara", toStaffId: "liam" }));
+    await waitFor(() => expect(mockReassign).toHaveBeenCalledWith({ appointmentId: "a1", fromStaffId: "sara", toStaffId: "liam", seenStart: "2027-01-05T10:01:00.000Z" }));
     await waitFor(() => expect(mockToast.success).toHaveBeenCalledWith("Maria Garcia's Haircut on Tue 5 Jan 2027, 10:01 AM is now with Liam Brown."));
     expect(await screen.findByText(/Reassigned to Liam Brown/)).toBeTruthy();
     expect(screen.getByText("Maria Garcia · Haircut")).toBeTruthy(); // still listed

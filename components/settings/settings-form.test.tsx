@@ -36,7 +36,8 @@ describe("SettingsForm", () => {
     // The dropdowns too, by their own setting (they open on a press, which a locked form alone doesn't stop)
     expect(document.getElementById("defaultBookingMode")!.hasAttribute("data-disabled")).toBe(true);
     expect(document.getElementById("receiptSize")!.hasAttribute("data-disabled")).toBe(true);
-    expect(mockUpdate).toHaveBeenCalledWith(expect.objectContaining({ salonName: "AestheTech Downtown" }), "set1");
+    expect(mockUpdate).toHaveBeenCalledWith(expect.objectContaining({ salonName: "AestheTech Downtown" }), "set1", settings.timezone);
+    expect(mockUpdate.mock.calls[0][0].timezone).toBeUndefined(); // not changed here: not sent, so it never puts back an older one
     finish({ success: true, data: { ...settings, salonName: "AestheTech Downtown" } });
     await waitFor(() => expect(name.matches(":disabled")).toBe(false));
   }, 15_000); // the whole form renders: slow on a busy machine

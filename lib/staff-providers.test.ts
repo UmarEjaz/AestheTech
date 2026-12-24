@@ -4,7 +4,7 @@ import { Prisma } from "@prisma/client";
 vi.mock("server-only", () => ({}));
 vi.mock("@/lib/prisma", () => ({ prisma: {} }));
 
-import { holdStaffAtBranch, StaffGone } from "./staff-providers";
+import { holdStaffAtBranch, StaffAway, StaffGone } from "./staff-providers";
 import { isSerializationFailure } from "./db-retry";
 
 const txWith = (rows: { userId: string }[]): { $queryRaw: ReturnType<typeof vi.fn> } => ({ $queryRaw: vi.fn(async () => rows) });
@@ -23,6 +23,35 @@ describe("holdStaffAtBranch: a booking's people still work at the branch while i
     const refused = holdStaffAtBranch(tx as never, ["emma", "sara"], "north");
     await expect(refused).rejects.toBeInstanceOf(StaffGone);
     await expect(refused).rejects.toThrow("no longer works at this branch");
+  });
+
+  it("holds their account too, and counts a switched-off account as gone", async () => {
+    const tx = txWith([]); // Emma's account was switched off: her row doesn't come back
+    await expect(holdStaffAtBranch(tx as never, ["emma"], "north")).rejects.toBeInstanceOf(StaffGone);
+    const [sql] = tx.$queryRaw.mock.calls[0] as [TemplateStringsArray];
+    expect(sql.join("?")).toContain('JOIN users u ON u.id = us."userId"');
+    expect(sql.join("?")).toContain('u."isActive" = true FOR SHARE'); // switching it off, or saving time off, waits for this save
+  });
+
+  it("then reads their time off through this save, and refuses with who and when if they're off then", async () => {
+    const day = new Date("2027-01-05T00:00:00Z");
+    const tx = {
+      ...txWith([{ userId: "emma" }]),
+      settings: { findFirst: vi.fn(async () => ({ timezone: "UTC" })) },
+      schedule: { findMany: vi.fn(async () => []) },
+      timeOff: { findMany: vi.fn(async () => [{ staffId: "emma", startDate: day, endDate: day, reason: "Medical" }]) },
+      user: { findUnique: vi.fn(async () => ({ firstName: "Emma", lastName: "Wilson" })) },
+    };
+    const at = { staffId: "emma", startMs: Date.parse("2027-01-05T10:00:00Z"), endMs: Date.parse("2027-01-05T10:30:00Z") };
+    const refused = holdStaffAtBranch(tx as never, ["emma"], "north", [at]);
+    await expect(refused).rejects.toBeInstanceOf(StaffAway);
+    await expect(refused).rejects.toThrow("Emma Wilson is off on Tue 5 Jan."); // not why
+    expect(tx.timeOff.findMany).toHaveBeenCalled(); // through the save itself, after the hold
+    expect(tx.$queryRaw.mock.invocationCallOrder[0]).toBeLessThan(tx.timeOff.findMany.mock.invocationCallOrder[0]);
+    // With no slices to check, it reads no time off at all
+    tx.timeOff.findMany.mockClear();
+    await expect(holdStaffAtBranch(tx as never, ["emma"], "north")).resolves.toBeUndefined();
+    expect(tx.timeOff.findMany).not.toHaveBeenCalled();
   });
 
   it("asks nothing when nobody changes", async () => {

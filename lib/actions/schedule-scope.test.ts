@@ -187,12 +187,12 @@ describe("schedules: only the actor's own salon's can be changed", () => {
       expect(errorLog).not.toHaveBeenCalled();
       // Someone who can't see North's schedules is told only that it's at another branch: not its day or hours
       mockSees.mockResolvedValue(false);
-      const hidden = "Schedule overlaps with existing shift (at another branch)";
+      const hidden = "Schedule overlaps with existing shift at another branch";
       expect(await createSchedule({ staffId: "s1", dayOfWeek: 1, startTime: "09:00", endTime: "17:00", shiftType: "REGULAR", isAvailable: true })).toEqual({ success: false, error: hidden });
       db.schedule.findUnique.mockResolvedValueOnce({ staffId: "s1" }).mockResolvedValueOnce(shift);
       expect(await updateSchedule("sch1", { staffId: "s1", dayOfWeek: 1, startTime: "09:00", endTime: "17:00", shiftType: "REGULAR", isAvailable: true })).toEqual({ success: false, error: hidden });
       db.schedule.findUnique.mockResolvedValueOnce({ staffId: "s1" }).mockResolvedValueOnce(shift);
-      expect(await reassignSchedule("sch1", 1)).toEqual({ success: false, error: "Cannot move: overlaps with existing shift (at another branch)" });
+      expect(await reassignSchedule("sch1", 1)).toEqual({ success: false, error: "Cannot move: overlaps with existing shift at another branch" });
       expect(mockSees).toHaveBeenCalledWith("north");
       expect(mockLater).toHaveBeenCalledWith(await mockCheckAuth()); // asked about the person signed in
       expect(db.schedule.create).not.toHaveBeenCalled();
@@ -320,12 +320,12 @@ describe("schedules: only the actor's own salon's can be changed", () => {
     it("is refused without that branch's day or hours for someone who can't see its schedules", async () => {
       mockSees.mockResolvedValue(false);
       db.schedule.findMany.mockResolvedValueOnce([]).mockResolvedValue([elsewhere]);
-      expect(await setWeekSchedule({ staffId: "s9", schedules: [{ dayOfWeek: 1, startTime: "09:00", endTime: "17:00", shiftType: "REGULAR", isAvailable: true }] })).toEqual({ success: false, error: "This overlaps a shift they already have (at another branch)." });
+      expect(await setWeekSchedule({ staffId: "s9", schedules: [{ dayOfWeek: 1, startTime: "09:00", endTime: "17:00", shiftType: "REGULAR", isAvailable: true }] })).toEqual({ success: false, error: "This overlaps a shift they already have at another branch." });
       db.schedule.findMany
         .mockResolvedValueOnce([{ dayOfWeek: 1, startTime: "09:00", endTime: "17:00", shiftType: "REGULAR", isAvailable: true }]) // copying: the source's
         .mockResolvedValueOnce([]) // the target's at this branch
         .mockResolvedValue([elsewhere]);
-      expect(await copySchedule("s1", "s9")).toEqual({ success: false, error: "This overlaps a shift they already have (at another branch)." });
+      expect(await copySchedule("s1", "s9")).toEqual({ success: false, error: "This overlaps a shift they already have at another branch." });
     });
 
     it("but a shift marked Off at the other branch isn't work there, so it doesn't clash", async () => {
@@ -358,7 +358,7 @@ describe("schedules: only the actor's own salon's can be changed", () => {
       const result = await setWeekSchedule({ staffId: "s9", schedules: monday });
       expect(result).toEqual({ success: false, error: "You don't have permission to update schedules" });
       expect(db.$executeRaw.mock.invocationCallOrder[0]).toBeLessThan(db.schedule.findMany.mock.invocationCallOrder[0]);
-      expect(db.schedule.findMany).toHaveBeenCalledWith({ where: { staffId: "s9", salonId: "branch_b" }, select: { dayOfWeek: true } });
+      expect(db.schedule.findMany).toHaveBeenCalledWith({ where: { staffId: "s9", salonId: "branch_b" }, select: { dayOfWeek: true, startTime: true, endTime: true, shiftType: true, isAvailable: true } }); // the whole week, also to see it unchanged
       expect(db.schedule.deleteMany).not.toHaveBeenCalled();
       expect(db.schedule.create).not.toHaveBeenCalled();
       expect(mockLogAudit).not.toHaveBeenCalled();

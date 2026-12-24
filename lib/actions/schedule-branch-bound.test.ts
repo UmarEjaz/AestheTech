@@ -8,7 +8,7 @@ const { mockCheckAuth, db } = vi.hoisted(() => ({
   db: {
     user: { count: vi.fn() },
     settings: { findUnique: vi.fn(async () => ({ timezone: "UTC" })) },
-    schedule: { findMany: vi.fn(async () => []) },
+    schedule: { findMany: vi.fn(async (): Promise<object[]> => []), deleteMany: vi.fn() },
     $transaction: vi.fn(),
     $executeRaw: vi.fn(),
   },
@@ -44,6 +44,13 @@ describe("a save from a page opened at another branch than the one you're using 
     expect(db.$transaction).not.toHaveBeenCalled();
     db.user.count.mockResolvedValue(0);
     expect(await setWeekSchedule({ staffId: "s9", schedules: [monday] }, "branch_b")).toEqual({ success: false, error: "Staff member not found or inactive" });
+  });
+
+  it("setting a whole week changes nothing when someone else changed it since the editor opened (theirs is kept)", async () => {
+    db.user.count.mockResolvedValue(1);
+    db.schedule.findMany.mockResolvedValueOnce([{ ...monday, endTime: "13:00" }]); // shortened meanwhile
+    expect(await setWeekSchedule({ staffId: "s9", schedules: [{ ...monday, dayOfWeek: 2 }], was: [monday] }, "branch_b")).toEqual({ success: false, error: "Someone else changed these working hours since you opened them, so nothing was saved. Close this, refresh the page and try again." });
+    expect(db.schedule.deleteMany).not.toHaveBeenCalled();
   });
 
   it("copying a week changes nothing", async () => {

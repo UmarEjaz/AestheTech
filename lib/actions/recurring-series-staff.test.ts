@@ -22,7 +22,7 @@ const { db, mockVerify, mockWorks, mockHold, mockPastNow } = vi.hoisted(() => ({
 }));
 vi.mock("server-only", () => ({}));
 vi.mock("@/lib/prisma", () => ({ prisma: db }));
-vi.mock("@/lib/staff-providers", () => ({ verifyStaffProviders: (...a: unknown[]) => mockVerify(...a), holdStaffAtBranch: (...a: unknown[]) => mockHold(...(a as [])), pastStaffNow: (...a: unknown[]) => mockPastNow(...(a as [])), StaffGone: class extends Error { constructor() { super("Someone on this booking no longer works at this branch. Refresh the page and pick someone else."); } } }));
+vi.mock("@/lib/staff-providers", () => ({ verifyStaffProviders: (...a: unknown[]) => mockVerify(...a), holdStaffAtBranch: (...a: unknown[]) => mockHold(...(a as [])), pastStaffNow: (...a: unknown[]) => mockPastNow(...(a as [])), StaffAway: class extends Error {}, StaffGone: class extends Error { constructor() { super("Someone on this booking no longer works at this branch. Refresh the page and pick someone else."); } } }));
 vi.mock("@/lib/auth-helpers", () => ({ checkAuth: vi.fn(async () => ({ userId: "me", role: "admin", roleId: "admin", salonId: "main", isSuperAdmin: false })) }));
 vi.mock("@/lib/actions/settings", () => ({ getTimezone: vi.fn(async () => "UTC") }));
 vi.mock("./branch", () => ({ getOrganizationSalonIds: vi.fn(async () => ["main"]) }));
@@ -59,6 +59,19 @@ describe("repeat bookings and who can be booked", () => {
     // Even moving occurrences back to the series' own person checks that person still works here
     expect(await updateSeriesAppointments("s1", { staffId: "emma" })).toEqual({ success: false, error: refused.error });
     expect(mockVerify).toHaveBeenLastCalledWith(["emma"], "main");
+  });
+
+  it("changes the series' person only over the one it was read with: someone else's choice made meanwhile is kept", async () => {
+    mockVerify.mockResolvedValue({ ok: true });
+    const changed = { success: false, error: "Someone else changed this series' staff member just now, so nothing was saved. Refresh the page and try again." };
+    db.recurringAppointmentSeries.findFirst.mockResolvedValue({ id: "s1", staffId: "zoe", isActive: true, bufferMinutes: 0 }); // Zoe picked meanwhile
+    expect(await updateRecurringSeries("s1", { staffId: "liam" }, "emma")).toEqual(changed); // read as Emma's
+    expect(db.recurringAppointmentSeries.update).not.toHaveBeenCalled();
+    // Changed between this read and the write: the write only lands over Zoe, so it changes nothing and says so
+    const { Prisma } = await import("@prisma/client");
+    db.recurringAppointmentSeries.update.mockRejectedValueOnce(new Prisma.PrismaClientKnownRequestError("not found", { code: "P2025", clientVersion: "x" }));
+    expect(await updateRecurringSeries("s1", { staffId: "liam" })).toEqual(changed);
+    expect(db.recurringAppointmentSeries.update.mock.calls[0][0].where).toEqual({ id: "s1", staffId: "zoe" });
   });
 
   it("when the person is found removed partway through extending, counts the dates already added and says so", async () => {
@@ -220,6 +233,16 @@ describe("moving a series' coming bookings to someone else", () => {
     expect(JSON.stringify(result)).toContain("Jan 5, 2027");
   });
 
+  it("moving only the time holds the series' person too, and checks that new time against their time off inside the save", async () => {
+    mockVerify.mockResolvedValue({ ok: true });
+    const at = new Date("2027-01-05T10:00:00Z");
+    db.recurringAppointmentSeries.findFirst.mockResolvedValue({ id: "s1", staffId: "emma", isActive: true, bufferMinutes: 0, appointments: [{ id: "a1", startTime: at, endTime: new Date(at.getTime() + 1_800_000), pastStaffIds: [], services: [{ id: "x1", staffId: "emma", duration: 30 }] }], exceptions: [], service: { duration: 30, price: 20 } });
+    await updateSeriesAppointments("s1", { timeOfDay: "15:00" });
+    expect(mockHold).toHaveBeenCalledWith(expect.anything(), ["emma"], "main", [expect.objectContaining({ staffId: "emma", startMs: Date.parse("2027-01-05T15:00:00Z") })]);    // Her account switched off since: that date is skipped (nobody can be booked on it), not the whole edit stopped
+    mockHold.mockRejectedValueOnce(new StaffGone());
+    expect(await updateSeriesAppointments("s1", { timeOfDay: "15:00" })).toMatchObject({ success: true, data: { updatedCount: 0, skippedDueToConflict: ["Jan 5, 2027"] } });
+  });
+
   it("says so, and moves nothing, when the person picked was removed from the branch while it was saving", async () => {
     mockVerify.mockResolvedValue({ ok: true });
     const at = new Date("2027-01-05T10:00:00Z");
@@ -227,7 +250,7 @@ describe("moving a series' coming bookings to someone else", () => {
     mockHold.mockRejectedValueOnce(new StaffGone());
     const result = await updateSeriesAppointments("s1", { staffId: "liam" });
     expect(result).toEqual({ success: false, error: "Someone on this booking no longer works at this branch. Refresh the page and pick someone else." });
-    expect(mockHold).toHaveBeenCalledWith(expect.anything(), ["liam"], "main");
+    expect(mockHold).toHaveBeenCalledWith(expect.anything(), ["liam"], "main", [expect.objectContaining({ staffId: "liam" })]); // her date, checked again for Liam's time off
     // The series itself goes back to Emma, as its bookings stayed with her: only if it's still on Liam, our choice
     expect(db.recurringAppointmentSeries.updateMany).toHaveBeenLastCalledWith({ where: { id: "s1", staffId: "liam" }, data: { staffId: "emma" } });
     expect(mockHold).toHaveBeenLastCalledWith(expect.anything(), ["emma"], "main"); // Emma held while it's decided

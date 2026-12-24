@@ -3,10 +3,10 @@
 import { revalidatePath } from "next/cache";
 import { prisma } from "@/lib/prisma";
 import { worksCheckFor, type WorksCheck } from "@/lib/staff-hours";
-import { holdStaffAtBranch, pastStaffNow, StaffGone, verifyStaffProviders } from "@/lib/staff-providers";
+import { holdStaffAtBranch, pastStaffNow, StaffAway, StaffGone, verifyStaffProviders } from "@/lib/staff-providers";
 import { putSeriesBack } from "@/lib/series-staff-rollback";
 import { sameOrganizationAs } from "@/lib/org-scope";
-import { busySegments, hasSegmentConflict, isOverlapConstraintError } from "@/lib/appointment-segments";
+import { busySegments, hasSegmentConflict, isOverlapConstraintError, type Segment } from "@/lib/appointment-segments";
 import { checkAuth } from "@/lib/auth-helpers";
 import {
   recurringAppointmentSchema,
@@ -24,6 +24,7 @@ import {
   CloneSeriesFormData,
   CancelFromDateFormData,
 } from "@/lib/validations/appointment";
+import { z } from "zod";
 import { Prisma, RecurrencePattern, RecurrenceEndType } from "@prisma/client";
 import { format, isBefore, addMonths } from "date-fns";
 import { TZDate } from "@date-fns/tz";
@@ -126,8 +127,9 @@ const dropNewSeries = (id: string, staffId: string): Promise<{ success: false; e
   await (kept === 0 ? tx.recurringAppointmentSeries.delete({ where: { id } }) : tx.recurringAppointmentSeries.update({ where: { id }, data: { occurrencesCreated: kept } })); // kept: counted, as a finished save would
   return kept;
 }).then((kept) => ({ success: false, error: `The staff member was removed from this branch while the series was being saved, so ${kept === 0 ? "nothing was saved" : `only ${kept === 1 ? "the date" : `the ${kept} dates`} already given to someone else ${kept === 1 ? "was" : "were"} kept`}. Refresh the page and pick someone else.` }));
-const saved = (salonId: string, staffIds: string[], write: (tx: Prisma.TransactionClient) => Promise<unknown>): Promise<string | null> =>
-  prisma.$transaction(async (tx) => { await holdStaffAtBranch(tx, staffIds, salonId); await write(tx); }).then(() => null, (e: unknown) => (isOverlapConstraintError(e) ? "Time slot conflict" : e instanceof StaffGone ? GONE : Promise.reject(e)));
+const SERIES_STAFF_CHANGED = "Someone else changed this series' staff member just now, so nothing was saved. Refresh the page and try again.";
+const saved = (salonId: string, slices: Segment[], write: (tx: Prisma.TransactionClient) => Promise<unknown>): Promise<string | null> => // slices: who, when (checked again for time off)
+  prisma.$transaction(async (tx) => { await holdStaffAtBranch(tx, slices.map((s) => s.staffId), salonId, slices); await write(tx); }).then(() => null, (e: unknown) => (isOverlapConstraintError(e) ? "Time slot conflict" : e instanceof StaffGone ? GONE : e instanceof StaffAway ? e.message : Promise.reject(e)));
 
 // Log audit action
 async function logAuditAction(
@@ -279,7 +281,7 @@ export async function createRecurringSeries(
           continue;
         }
 
-        const skip = await saved(authResult.salonId, [altStaffId], (tx) => tx.appointment.create({
+        const skip = await saved(authResult.salonId, [{ staffId: altStaffId, startMs: altStartTime.getTime(), endMs: altEndTime.getTime() }], (tx) => tx.appointment.create({
           data: {
             salonId: authResult.salonId,
             clientId: validData.clientId,
@@ -326,7 +328,7 @@ export async function createRecurringSeries(
         continue;
       }
 
-      const skip = await saved(authResult.salonId, [validData.staffId], (tx) => tx.appointment.create({
+      const skip = await saved(authResult.salonId, [{ staffId: validData.staffId, startMs: startTime.getTime(), endMs: endTime.getTime() }], (tx) => tx.appointment.create({
         data: {
           salonId: authResult.salonId,
           clientId: validData.clientId,
@@ -447,7 +449,8 @@ export async function getRecurringSeriesById(id: string): Promise<ActionResult<R
  */
 export async function updateRecurringSeries(
   seriesId: string,
-  data: UpdateRecurringSeriesFormData
+  data: UpdateRecurringSeriesFormData,
+  staffWas?: string // who the series was with when the caller read it: changed since, nothing is saved
 ): Promise<ActionResult<RecurringSeriesListItem>> {
   const authResult = await checkAuth("appointments:update");
   if (!authResult) {
@@ -459,18 +462,16 @@ export async function updateRecurringSeries(
     return { success: false, error: validationResult.error.issues[0].message };
   }
 
+  let staffGuarded = false; // the write lands only over the person it was read with
   try {
     const series = await prisma.recurringAppointmentSeries.findFirst({
       where: { id: seriesId, salonId: authResult.salonId },
     });
 
-    if (!series) {
-      return { success: false, error: "Recurring series not found" };
-    }
-
-    if (!series.isActive) {
-      return { success: false, error: "Cannot update cancelled series" };
-    }
+    if (!series) return { success: false, error: "Recurring series not found" };
+    if (!series.isActive) return { success: false, error: "Cannot update cancelled series" };
+    if (staffWas !== undefined && !z.string().min(1).safeParse(staffWas).success) return { success: false, error: "Invalid request" };
+    if (staffWas !== undefined && series.staffId !== staffWas) return { success: false, error: SERIES_STAFF_CHANGED };
 
     const { staffId, timeOfDay, notes, bufferMinutes } = validationResult.data;
 
@@ -496,21 +497,17 @@ export async function updateRecurringSeries(
       changes.bufferMinutes = { from: series.bufferMinutes, to: bufferMinutes };
     }
 
-    const updatedSeries = await prisma.recurringAppointmentSeries.update({
-      where: { id: seriesId },
-      data: updateData,
-      include: recurringSeriesInclude,
-    });
-
-    if (Object.keys(changes).length > 0) {
-      await logAuditAction(seriesId, "UPDATED", authResult.userId, changes);
-    }
+    // A new person only over the one it was read with: someone else's choice made since isn't overwritten
+    staffGuarded = Boolean(changes.staffId);
+    const updatedSeries = await prisma.recurringAppointmentSeries.update({ where: { id: seriesId, ...(staffGuarded ? { staffId: series.staffId } : {}) }, data: updateData, include: recurringSeriesInclude });
+    if (Object.keys(changes).length > 0) await logAuditAction(seriesId, "UPDATED", authResult.userId, changes);
 
     revalidatePath("/dashboard/appointments");
     revalidatePath("/dashboard/clients");
 
     return { success: true, data: updatedSeries };
   } catch (error) {
+    if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === "P2025") return { success: false, error: staffGuarded ? SERIES_STAFF_CHANGED : "Recurring series not found" };
     console.error("Error updating recurring series:", error);
     return { success: false, error: "Failed to update recurring series" };
   }
@@ -565,7 +562,7 @@ export async function updateSeriesAppointments(
       return { success: false, error: "This recurring series has been cancelled" };
     }
 
-    const seriesSaved = await updateRecurringSeries(seriesId, data); // the series first; refused (its person stopped taking bookings meanwhile): change nothing else
+    const seriesSaved = await updateRecurringSeries(seriesId, data, series.staffId); // the series first (only over who it was read with, the one put back below if this stops); refused (its person stopped taking bookings meanwhile): change nothing else
     if (!seriesSaved.success) return { success: false, error: seriesSaved.error };
 
     // Update future appointments (use new bufferMinutes if provided, otherwise use existing)
@@ -624,10 +621,12 @@ export async function updateSeriesAppointments(
       }
 
       if (Object.keys(appointmentUpdateData).length > 0) {
-        const skip = await saved(authResult.salonId, staffChanging ? [targetStaffId] : [], async (tx) => tx.appointment.update({
+        // Moving it (another person or time): each part's person held and checked again for time off; a notes-only change holds no one
+        const moving = appointmentUpdateData.services ? parts.map((pt) => ({ staffId: pt.staffId, startMs: pt.start.getTime(), endMs: Math.min(pt.end.getTime(), pt.start.getTime() + pt.duration * 60_000) })) : [];
+        const skip = await saved(authResult.salonId, moving, async (tx) => tx.appointment.update({
           where: { id: appointment.id }, // with who had it (so it can be given back), as it is now: it may have been reassigned since it was read
           data: { ...appointmentUpdateData, ...(staffChanging && appointmentUpdateData.services && { pastStaffIds: (await pastStaffNow(tx, appointment.id, [targetStaffId])) ?? undefined }) },
-        })); if (skip === GONE) { gone = true; break; } // the person picked was found removed: stop here (the changes saved stay)
+        })); if (skip === GONE && staffChanging) { gone = true; break; } // the person picked was found removed: stop here (the changes saved stay); else only this date (its person can't be booked) is skipped
         if (skip) { skippedDueToConflict.push(formatInTz(appointment.startTime, "MMM d, yyyy", tz)); continue; }
         updatedCount++;
       }
@@ -954,7 +953,7 @@ export async function extendSeries(
         continue;
       }
 
-      const skip = await saved(series.salonId, [series.staffId], (tx) => tx.appointment.create({
+      const skip = await saved(series.salonId, [{ staffId: series.staffId, startMs: startTime.getTime(), endMs: endTime.getTime() }], (tx) => tx.appointment.create({
         data: {
           salonId: series.salonId,
           clientId: series.clientId,

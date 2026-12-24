@@ -35,6 +35,7 @@ describe("StaffScheduleCard", () => {
           { dayOfWeek: 1, startTime: "09:00", endTime: "17:00", shiftType: "REGULAR", isAvailable: true },
           { dayOfWeek: 2, startTime: "09:00", endTime: "13:00", shiftType: "REGULAR", isAvailable: true },
         ],
+        was: [{ dayOfWeek: 1, startTime: "09:00", endTime: "17:00", shiftType: "REGULAR", isAvailable: true }], // the week it opened with: changed since, nothing is saved
       }, "north")
     );
     expect(mockToast.success).toHaveBeenCalledWith("Emma Wilson's working hours saved.");

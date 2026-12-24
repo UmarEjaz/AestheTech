@@ -137,6 +137,8 @@ export async function addTimeOff(input: { staffId: string; from: string; to: str
         select: { startDate: true, endDate: true },
       });
       if (clash) return { clash, row: null, refusal: null };
+      // Written with it: a booking being saved for them meanwhile (it holds this row) finishes first, or is checked again
+      await tx.$executeRaw`UPDATE users SET "updatedAt" = now() WHERE id = ${staffId}`;
       const row = await tx.timeOff.create({
         data: { salonId, staffId, startDate: asDate(from), endDate: asDate(to), reason, createdById: authResult.userId },
         select: { id: true, createdAt: true, createdBy: { select: { firstName: true, lastName: true } } },

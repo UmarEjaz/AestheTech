@@ -134,16 +134,16 @@ export function SettingsForm({ settings, canManage }: SettingsFormProps): ReactE
         toast.error("Business hours end time must be after start time");
         return; // (finally, below, ends the "saving" state)
       }
-      if (data.timezone !== (defaultValues?.timezone ?? settings.timezone) && !(await confirmTimezone(data.timezone))) return; // vs what was last saved
+      const tzWas = defaultValues?.timezone ?? settings.timezone, tzChanged = data.timezone !== tzWas; if (tzChanged && !(await confirmTimezone(data.timezone))) return; // vs what was last saved
 
       const result = await updateSettings({
-        ...data,
+        ...data, timezone: tzChanged ? data.timezone : undefined, // only when changed here: never puts back an older one
         salonAddress: data.salonAddress || null,
         salonPhone: data.salonPhone || null,
         salonEmail: data.salonEmail || null,
         taxNumber: data.taxNumber?.trim() || null,
         receiptFooter: data.receiptFooter?.trim() || null,
-      }, settings.id); // only to the branch this page was opened on
+      }, settings.id, tzWas); // only to the branch this page was opened on, and over the timezone it was opened with
       if (result.success) {
         savedToast(result.data.shiftClashes);
         reset(data); // what's saved is the new starting point: Save stays off until something else changes

@@ -13,6 +13,7 @@ const { db, mockCheckAuth, mockHasPermission, mockLogAudit, mockModuleOn, mockLo
     settings: { findFirst: vi.fn() },
     timeOff: { findMany: vi.fn(), findFirst: vi.fn(), findUnique: vi.fn(), create: vi.fn(), deleteMany: vi.fn(async () => ({ count: 1 })) },
     $transaction: vi.fn(),
+    $executeRaw: vi.fn(async () => 1), // the person's account row, written with their time off
   },
 }));
 vi.mock("server-only", () => ({}));
@@ -56,6 +57,10 @@ describe("addTimeOff", () => {
     expect(db.timeOff.create.mock.calls[0][0].data).toEqual({ salonId: "main", staffId: "emma", startDate: d("2026-12-24"), endDate: d("2026-12-26"), reason: "Holiday", createdById: "me" });
     expect(db.userSalon.findFirst.mock.calls[0][0].where).toMatchObject({ userId: "emma", salonId: "main", isActive: true });
     expect(mockLock).toHaveBeenCalledWith(db, "emma"); // one save per person at a time, so two can't overlap
+    // Their account row is written with it: a booking being saved for them (which holds that row) finishes first or is checked again
+    const [sql, id] = db.$executeRaw.mock.calls[0] as unknown as [TemplateStringsArray, string];
+    expect([sql.join("?"), id]).toEqual(['UPDATE users SET "updatedAt" = now() WHERE id = ?', "emma"]);
+    expect(db.$executeRaw.mock.invocationCallOrder[0]).toBeLessThan(db.timeOff.create.mock.invocationCallOrder[0]);
     expect(mockLogAudit).toHaveBeenCalledWith(expect.objectContaining({ action: "TIME_OFF_ADDED", salonId: "main", details: { staffId: "emma", from: "2026-12-24", to: "2026-12-26", reason: "Holiday" } }));
   });
 

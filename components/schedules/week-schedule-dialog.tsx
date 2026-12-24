@@ -13,6 +13,9 @@ import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/comp
 import { setWeekSchedule } from "@/lib/actions/schedule";
 import { DAY_NAMES, dayProblems, shiftsFromWeek, useWeekEditor, type SavedShift } from "./week-schedule-editor";
 
+/** A shift as saved (without its id): the week this editor opened with, so a save never overwrites a newer one. */
+const asSaved = ({ dayOfWeek, startTime, endTime, shiftType, isAvailable }: SavedShift): SavedShift => ({ dayOfWeek, startTime, endTime, shiftType, isAvailable });
+
 /** Whose week is being set, and what they have now. */
 export interface WeekScheduleTarget {
   staffId: string;
@@ -43,7 +46,7 @@ export function WeekScheduleDialog({ target, onClose, onSaved }: WeekScheduleDia
   async function save(): Promise<void> {
     setSaving(true);
     try {
-      const result = await setWeekSchedule({ staffId: target.staffId, schedules: shiftsFromWeek(week) }, target.salonId);
+      const result = await setWeekSchedule({ staffId: target.staffId, schedules: shiftsFromWeek(week), was: target.shifts.map(asSaved) }, target.salonId); // changed since: not overwritten
       if (!result.success) {
         toast.error(result.error);
         return;

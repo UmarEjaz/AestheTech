@@ -311,9 +311,10 @@ describe("getAppointmentsForCalendar", () => {
   it("gives each provider their time off in view (from any branch), for the lanes of people who no longer take bookings", async () => {
     mockAppointmentFindMany.mockResolvedValue([{ id: "a1", payments: [], services: [{ id: "as1", price: 10, duration: 30, staff: { id: "zoe", firstName: "Zoe", lastName: "Ng" } }] }]);
     mockTimeOffFindMany.mockResolvedValueOnce([{ staffId: "zoe", startDate: new Date("2026-12-15T00:00:00Z"), endDate: new Date("2026-12-16T00:00:00Z"), reason: "Holiday", createdBy: { firstName: "Sara", lastName: "Khan" } }]);
+    mockCheckAuth.mockImplementation(async (perm: string) => (perm === "staff:view" ? null : { salonId: "salon_1", userId: "u1" })); // can't see staff's time off
     const res = await getAppointmentsForCalendar({ startDate: new Date("2026-12-14T00:00:00Z"), endDate: new Date("2026-12-21T00:00:00Z") });
     if (!res.success) throw new Error(res.error);
-    expect(res.data[0].services[0].staff.daysOff).toEqual([{ from: "2026-12-15", to: "2026-12-16", reason: "Holiday", addedBy: "Sara Khan" }]);
+    expect(res.data[0].services[0].staff.daysOff).toEqual([{ from: "2026-12-15", to: "2026-12-16", reason: null, addedBy: "Sara Khan" }]); // the days, not why: they can't see staff's time off
     const where = (mockTimeOffFindMany.mock.calls[0][0] as { where: { staffId: unknown; salon: { OR: unknown[] } } }).where;
     expect(where.staffId).toEqual({ in: ["zoe"] });
     expect(where.salon.OR).toEqual(expect.arrayContaining([{ id: "salon_1" }]));
@@ -323,8 +324,10 @@ describe("getAppointmentsForCalendar", () => {
 describe("getLaneTimeOff", () => {
   it("gives everyone bookable here their time off on the days in view, past days included", async () => {
     mockTimeOffFindMany.mockResolvedValueOnce([{ staffId: "emma", startDate: new Date("2026-11-01T00:00:00Z"), endDate: new Date("2026-11-01T00:00:00Z"), reason: "Sick", createdBy: null }]);
+    mockCheckAuth.mockImplementation(async (perm: string) => ({ userId: "u1", salonId: "salon_1", isSuperAdmin: false, perm })); // may see staff's time off too: told why
     const res = await getLaneTimeOff({ startDate: new Date("2026-11-01T00:00:00Z"), endDate: new Date("2026-11-07T23:59:59Z") });
     expect(res).toEqual({ success: true, data: { emma: [{ from: "2026-11-01", to: "2026-11-01", reason: "Sick", addedBy: null }] } });
+    expect(mockCheckAuth).toHaveBeenLastCalledWith("staff:view"); // asked as the Time off list asks (the Staff module on too)
     const where = (mockTimeOffFindMany.mock.calls[0][0] as { where: { staff: object; salon: { OR: unknown[] } } }).where;
     expect(where.staff).toEqual({ userSalons: { some: expect.objectContaining({ salonId: "salon_1", isServiceProvider: true }) } }); // bookable here
     expect(where.salon.OR).toEqual(expect.arrayContaining([{ id: "salon_1" }])); // recorded at any branch

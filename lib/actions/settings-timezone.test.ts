@@ -43,6 +43,16 @@ describe("changing a branch's timezone", () => {
     expect(mockClashes).toHaveBeenCalledWith(db, "karachi", "Europe/London", { describes: onlyHere }); // another branch described only where you may see its schedules
   });
 
+  it("won't put a timezone over one someone else saved since the page was opened", async () => {
+    expect(await updateSettings({ timezone: "Europe/London" }, undefined, "Asia/Dubai")).toEqual({ success: false, error: "Someone else changed the timezone to Asia/Karachi since this page was opened, so nothing was saved. Refresh the page and try again." });
+    expect(db.settings.update).not.toHaveBeenCalled();
+    expect(mockClashes).not.toHaveBeenCalled();    // ...and over the one it was opened with even when another save lands between the check and the save
+    const { Prisma } = await import("@prisma/client");
+    db.settings.update.mockRejectedValueOnce(new Prisma.PrismaClientKnownRequestError("not found", { code: "P2025", clientVersion: "x" }));
+    expect(await updateSettings({ timezone: "Europe/London" }, undefined, "Asia/Karachi")).toEqual({ success: false, error: "Someone else changed the timezone since this page was opened, so nothing was saved. Refresh the page and try again." });
+    expect(db.settings.update.mock.calls[0][0].where).toEqual({ id: "set1", timezone: "Asia/Karachi" });
+  });
+
   it("isn't checked when the timezone stays the same, and a failed check doesn't fail the save", async () => {
     const same = await updateSettings({ timezone: "Asia/Karachi" });
     expect(same.success && same.data.shiftClashes).toBeUndefined();

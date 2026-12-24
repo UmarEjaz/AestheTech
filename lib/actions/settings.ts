@@ -1,5 +1,7 @@
 "use server";
 
+import { z } from "zod";
+import { Prisma } from "@prisma/client";
 import { revalidatePath } from "next/cache";
 import { prisma } from "@/lib/prisma";
 import { ActionResult } from "@/lib/types";
@@ -190,7 +192,9 @@ async function seesSchedules(auth: { roleId: string | null; isSuperAdmin: boolea
 export async function updateSettings(
   input: Partial<Omit<SettingsData, "id">>,
   /** The settings the form was opened on: refused if the branch you're using has changed since (e.g. in another tab). */
-  forSettingsId?: string
+  forSettingsId?: string,
+  /** The timezone the form was opened with: a new one is refused if someone else changed it since. */
+  timezoneWas?: string
 ): Promise<ActionResult<SettingsData & { shiftClashes?: { clashes: string[]; more: number } }>> {
   const data = normalizeDocumentFields(input);
   const authResult = await checkAuth("settings:manage");
@@ -208,6 +212,10 @@ export async function updateSettings(
     }
     if (forSettingsId !== undefined && forSettingsId !== existingSettings.id) {
       return { success: false, error: "You've switched to another branch since this page was opened, so nothing was saved. Refresh the page and try again." };
+    }
+    if (timezoneWas !== undefined && !z.string().min(1).safeParse(timezoneWas).success) return { success: false, error: "Invalid request" };
+    if (data.timezone !== undefined && timezoneWas !== undefined && timezoneWas !== existingSettings.timezone) {
+      return { success: false, error: `Someone else changed the timezone to ${existingSettings.timezone} since this page was opened, so nothing was saved. Refresh the page and try again.` };
     }
 
     // Validate timezone if provided. Use Intl.DateTimeFormat (accepts "UTC" and all
@@ -296,7 +304,8 @@ export async function updateSettings(
     }
 
     const updatedSettings = await prisma.settings.update({
-      where: { id: existingSettings.id },
+      // A new timezone only over the one the page was opened with, even if another save lands just now
+      where: { id: existingSettings.id, ...(data.timezone !== undefined && timezoneWas !== undefined ? { timezone: timezoneWas } : {}) },
       data,
     });
 
@@ -365,6 +374,8 @@ export async function updateSettings(
       },
     };
   } catch (error) {
+    // The timezone changed between the check above and the save: nothing saved
+    if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === "P2025" && input.timezone !== undefined && timezoneWas !== undefined) return { success: false, error: "Someone else changed the timezone since this page was opened, so nothing was saved. Refresh the page and try again." };
     console.error("Error updating settings:", error);
     return { success: false, error: "Failed to update settings" };
   }

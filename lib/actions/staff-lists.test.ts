@@ -110,3 +110,17 @@ describe("the payroll summary's staff count", () => {
     expect(calls.find((c) => c.model === "userSalon" && c.method === "findMany")?.args).toMatchObject({ distinct: ["userId"], where: { user: { isActive: true } } });
   });
 });
+
+describe("the booking staff picker's days off", () => {
+  const day = new Date("2027-01-05T00:00:00Z");
+  const emma = { user: { id: "emma", firstName: "Emma", lastName: "Wilson", timeOff: [{ startDate: day, endDate: day, reason: "Medical", createdBy: { firstName: "Sara", lastName: "Khan" } }] } };
+
+  it("gives the days but not why to someone who can't see staff's time off, and why to someone who can", async () => {
+    returns["userSalon.findMany"] = [emma];
+    mockCheckAuth.mockResolvedValueOnce({ userId: "u1", role: "staff", roleId: "r1", salonId: "north", isSuperAdmin: false }).mockResolvedValueOnce(null); // may see appointments, not staff
+    const hidden = (await getStaffForAppointments()) as { data: { daysOff: unknown[] }[] };
+    expect(hidden.data[0].daysOff).toEqual([{ from: "2027-01-05", to: "2027-01-05", reason: null, addedBy: "Sara Khan" }]);
+    const shown = (await getStaffForAppointments()) as { data: { daysOff: unknown[] }[] }; // both, by default
+    expect(shown.data[0].daysOff).toEqual([{ from: "2027-01-05", to: "2027-01-05", reason: "Medical", addedBy: "Sara Khan" }]);
+  });
+});

@@ -244,10 +244,19 @@ describe("reassignBooking", () => {
   it("moves nothing when a day off for the new person was saved just before it saved (checked again while held)", async () => {
     const dayOff = { staffId: "zoe", startDate: new Date("2027-01-05T00:00:00Z"), endDate: new Date("2027-01-05T00:00:00Z"), reason: "Holiday" };
     db.timeOff.findMany.mockResolvedValueOnce([]).mockResolvedValueOnce([dayOff]); // not off at the first check; off by the save
-    expect(await reassignBooking(input)).toEqual({ success: false, error: "Zoe Smith is off on Tue 5 Jan (Holiday)." });
+    expect(await reassignBooking(input)).toEqual({ success: false, error: "Zoe Smith is off on Tue 5 Jan." }); // not why: that's on their Time off
     expect(db.appointmentService.updateMany).not.toHaveBeenCalled();
-    const held = (db.$executeRaw.mock.calls[0] as unknown as [TemplateStringsArray, ...unknown[]]);
-    expect([held[0].join("?"), held.slice(1)]).toEqual(["SELECT pg_advisory_xact_lock(hashtext(?), hashtext(?))", ["staff-schedule", "zoe"]]); // the lock time off is saved under
+    // Her place and her account are held first (saving time off writes the account), then her time off is read again
+    const [sql] = db.$queryRaw.mock.calls[0] as unknown as [TemplateStringsArray];
+    expect(sql.join("?")).toContain('JOIN users u ON u.id = us."userId"');
+    expect(sql.join("?")).toContain('u."isActive" = true FOR SHARE');
+    expect(db.$queryRaw.mock.invocationCallOrder[0]).toBeLessThan(db.timeOff.findMany.mock.invocationCallOrder[1]);
+  });
+
+  it("moves nothing when the booking was moved since the list showed it (e.g. out of the days off being covered)", async () => {
+    expect(await reassignBooking({ ...input, seenStart: "2027-01-04T10:00:00.000Z" })).toEqual({ success: false, error: "This booking has already changed. Refresh the list and try again." });
+    expect(db.appointmentService.updateMany).not.toHaveBeenCalled();
+    expect((await reassignBooking({ ...input, seenStart: AT.toISOString() })).success).toBe(true); // as shown: moved
   });
 
   it("refuses when the new person is already booked then", async () => {

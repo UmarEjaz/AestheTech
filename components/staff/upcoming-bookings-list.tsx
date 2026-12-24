@@ -88,7 +88,7 @@ export function UpcomingBookingsList({ userId, salonId, timezone, within, onStat
 
   function reassign(b: UpcomingBooking, toStaffId: string): void {
     startTransition(async () => {
-      const result = await reassignBooking({ appointmentId: b.id, fromStaffId: userId, toStaffId }).catch(() => ({ success: false as const, error: "Couldn't reassign this booking. Check the connection and try again." }));
+      const result = await reassignBooking({ appointmentId: b.id, fromStaffId: userId, toStaffId, seenStart: b.startTime }).catch(() => ({ success: false as const, error: "Couldn't reassign this booking. Check the connection and try again." }));
       if (!result.success) {
         toast.error(result.error);
         return;

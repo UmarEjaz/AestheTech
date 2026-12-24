@@ -1,5 +1,6 @@
 import "server-only";
 import { TZDate } from "@date-fns/tz";
+import type { Prisma } from "@prisma/client";
 import { prisma } from "@/lib/prisma";
 import { formatInTz } from "@/lib/utils/timezone";
 import { sameOrganizationAs } from "@/lib/org-scope";
@@ -37,19 +38,19 @@ const toMin = (hhmm: string): number => {
  * Two queries for everyone asked about: weekly hours here (days marked unavailable count as not working), and
  * time off from two days back on. Time off belongs to the person, so it counts at every branch they work at.
  */
-export async function loadStaffHours(salonId: string, staffIds: string[], fromMs = Date.now()): Promise<StaffHours> {
+export async function loadStaffHours(salonId: string, staffIds: string[], fromMs = Date.now(), db: Prisma.TransactionClient = prisma): Promise<StaffHours> {
   const hours: StaffHours = { shifts: new Map(), off: new Map() };
   if (staffIds.length === 0) return hours;
   const ids = [...new Set(staffIds)];
   const [rows, offRows] = await Promise.all([
-    prisma.schedule.findMany({
+    db.schedule.findMany({
       where: { salonId, staffId: { in: ids } },
       select: { staffId: true, dayOfWeek: true, startTime: true, endTime: true, isAvailable: true },
     }),
     // From two days before today (or before the earliest moment asked about, when that's earlier: editing a
     // past booking). A day off is stored as midnight UTC, so this keeps that salon day in every timezone (from
     // UTC−12 to UTC+14), even late in the evening west of UTC
-    prisma.timeOff.findMany({
+    db.timeOff.findMany({
       where: { staffId: { in: ids }, endDate: { gte: new Date(Math.min(fromMs, Date.now()) - 2 * 86_400_000) }, salon: sameOrganizationAs(salonId) },
       select: { staffId: true, startDate: true, endDate: true, reason: true },
     }),
@@ -122,16 +123,16 @@ export async function offHoursRefusal(hours: StaffHours, segs: Segment[], tz: st
   return offHoursMessage(await fullName(off.staffId), hours, off, tz);
 }
 
-const fullName = async (staffId: string): Promise<string> => {
-  const user = await prisma.user.findUnique({ where: { id: staffId }, select: { firstName: true, lastName: true } });
+const fullName = async (staffId: string, db: Prisma.TransactionClient = prisma): Promise<string> => {
+  const user = await db.user.findUnique({ where: { id: staffId }, select: { firstName: true, lastName: true } });
   return user ? `${user.firstName} ${user.lastName}` : "This staff member";
 };
 
-/** Why `name` can't take this slice: their day off (with its reason), or their hours that day. */
+/** Why `name` can't take this slice: their day off (not why: that's for those who may see their time off), or their hours that day. */
 function offHoursMessage(name: string, hours: StaffHours, off: Segment, tz: string): string {
   const away = dayOff(hours, off, tz);
   // Name the day off itself: a slice that starts the evening before runs into it
-  if (away) return `${name} is off on ${formatInTz(new Date(salonDay(off.startMs, tz) >= away.from ? off.startMs : off.endMs - 1), "EEE d MMM", tz)}${away.reason ? ` (${away.reason})` : ""}.`;
+  if (away) return `${name} is off on ${formatInTz(new Date(salonDay(off.startMs, tz) >= away.from ? off.startMs : off.endMs - 1), "EEE d MMM", tz)}.`;
   return `${name} isn't working at that time (${name.split(" ")[0]} ${hoursThatDay(hours, off, tz)}).`;
 }
 
@@ -141,7 +142,7 @@ function offHoursMessage(name: string, hours: StaffHours, off: Segment, tz: stri
  * re-checked, so a booking made before their hours were set can still be edited in other ways.
  */
 export async function staffHoursRefusal(salonId: string, segs: Segment[], unchanged: Segment[] = []): Promise<string | null> {
-  const fresh = segs.filter((s) => !unchanged.some((u) => u.staffId === s.staffId && u.startMs === s.startMs && u.endMs === s.endMs));
+  const fresh = changedSlices(segs, unchanged);
   if (fresh.length === 0) return null;
   const [settings, hours] = await Promise.all([
     prisma.settings.findFirst({ where: { salonId }, select: { timezone: true } }),
@@ -150,19 +151,23 @@ export async function staffHoursRefusal(salonId: string, segs: Segment[], unchan
   return offHoursRefusal(hours, fresh, settings?.timezone || "UTC");
 }
 
+/** The slices of a booking a change gives a new person or time (the rest stay as they were, and aren't checked again). */
+export const changedSlices = (segs: Segment[], unchanged: Segment[] = []): Segment[] =>
+  segs.filter((s) => !unchanged.some((u) => u.staffId === s.staffId && u.startMs === s.startMs && u.endMs === s.endMs));
+
 /**
  * Reopening a cancelled or no-show booking: refused if someone on it is off that day. Their weekly hours aren't
  * checked again: the booking was already theirs, like an edit that keeps them at the same time.
  */
-export async function timeOffRefusal(salonId: string, segs: Segment[]): Promise<string | null> {
+export async function timeOffRefusal(salonId: string, segs: Segment[], db: Prisma.TransactionClient = prisma): Promise<string | null> {
   if (segs.length === 0) return null;
   const [settings, hours] = await Promise.all([
-    prisma.settings.findFirst({ where: { salonId }, select: { timezone: true } }),
-    loadStaffHours(salonId, segs.map((s) => s.staffId), Math.min(...segs.map((s) => s.startMs))),
+    db.settings.findFirst({ where: { salonId }, select: { timezone: true } }),
+    loadStaffHours(salonId, segs.map((s) => s.staffId), Math.min(...segs.map((s) => s.startMs)), db),
   ]);
   const tz = settings?.timezone || "UTC";
   const away = segs.find((s) => dayOff(hours, s, tz));
-  return away ? offHoursMessage(await fullName(away.staffId), hours, away, tz) : null;
+  return away ? offHoursMessage(await fullName(away.staffId, db), hours, away, tz) : null;
 }
 
 /** Is `staffId` working for the whole of [startMs, endMs)? */
