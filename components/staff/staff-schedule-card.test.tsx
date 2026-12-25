@@ -43,6 +43,27 @@ describe("StaffScheduleCard", () => {
     await waitFor(() => expect(screen.queryByText(/entire week at once/)).toBeNull());
   });
 
+  it("compares with the week it opened with, even when the page refreshes while it's open", async () => {
+    mockSetWeek.mockResolvedValue({ success: true, data: [] });
+    const { rerender } = render(<StaffScheduleCard staffId="emma" fullName="Emma Wilson" shifts={[monday]} canEdit salonId="north" />);
+    fireEvent.click(screen.getByRole("button", { name: "Edit" }));
+    await screen.findByText(/Set Emma Wilson's entire week at once/);
+    // Someone else shortened Monday; the page refreshes, but this editor still shows (and edits) the week it opened with
+    rerender(<StaffScheduleCard staffId="emma" fullName="Emma Wilson" shifts={[{ ...monday, endTime: "13:00" }]} canEdit salonId="north" />);
+    fireEvent.click(screen.getByRole("button", { name: "Save Week Schedule" }));
+    await waitFor(() => expect(mockSetWeek).toHaveBeenCalled());
+    expect(mockSetWeek.mock.calls[0][0].was).toEqual([{ dayOfWeek: 1, startTime: "09:00", endTime: "17:00", shiftType: "REGULAR", isAvailable: true }]); // so the server sees it changed and saves nothing
+  });
+
+  it("keeps the hint for a week it opened empty with, even when the page refreshes with hours meanwhile", async () => {
+    const { rerender } = render(<StaffScheduleCard staffId="emma" fullName="Emma Wilson" shifts={[]} canEdit salonId="north" />);
+    fireEvent.click(screen.getByRole("button", { name: "Edit" }));
+    expect(await screen.findByText("Turn on the days Emma Wilson works to set their availability.")).toBeTruthy();
+    rerender(<StaffScheduleCard staffId="emma" fullName="Emma Wilson" shifts={[monday]} canEdit salonId="north" />);
+    expect(screen.getByText("Turn on the days Emma Wilson works to set their availability.")).toBeTruthy(); // still what the editor shows
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
   it("won't save a shift that ends before it starts, and shows the server's refusal", async () => {
     mockSetWeek.mockResolvedValue({ success: false, error: "You don't have permission to delete schedules" });
     render(<StaffScheduleCard staffId="emma" fullName="Emma Wilson" shifts={[monday]} canEdit />);

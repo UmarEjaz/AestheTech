@@ -20,7 +20,7 @@ beforeAll((): void => {
 
 import { UpcomingBookingsList } from "./upcoming-bookings-list";
 
-const item = (n: number, extra: object = {}): object => ({ id: `a${n}`, startTime: `2027-01-05T10:${String(n % 60).padStart(2, "0")}:00.000Z`, clientName: `Client ${n}`, services: ["Haircut"], busyIds: [], offIds: [], ...extra });
+const item = (n: number, extra: object = {}): object => ({ id: `a${n}`, startTime: `2027-01-05T10:${String(n % 60).padStart(2, "0")}:00.000Z`, clientName: `Client ${n}`, services: ["Haircut"], lineIds: [`l${n}`], busyIds: [], offIds: [], ...extra });
 /** Ten bookings starting at number `from`, out of `total`. */
 const pageFrom = (from: number, total = 1234, reassignTo: object[] | null = null): object => ({
   success: true,
@@ -109,7 +109,7 @@ describe("UpcomingBookingsList", () => {
     expect(options.find((o) => o.textContent === "Zoe Khan (busy then)")?.getAttribute("aria-disabled")).toBe("true");
     expect(options.find((o) => o.textContent === "Ava Lee (not working then)")?.getAttribute("aria-disabled")).toBe("true");
     fireEvent.click(screen.getByRole("option", { name: "Liam Brown" }));
-    await waitFor(() => expect(mockReassign).toHaveBeenCalledWith({ appointmentId: "a1", fromStaffId: "sara", toStaffId: "liam", seenStart: "2027-01-05T10:01:00.000Z" }));
+    await waitFor(() => expect(mockReassign).toHaveBeenCalledWith({ appointmentId: "a1", fromStaffId: "sara", toStaffId: "liam", seenStart: "2027-01-05T10:01:00.000Z", seenLines: ["l1"] }));
     await waitFor(() => expect(mockToast.success).toHaveBeenCalledWith("Maria Garcia's Haircut on Tue 5 Jan 2027, 10:01 AM is now with Liam Brown."));
     expect(await screen.findByText(/Reassigned to Liam Brown/)).toBeTruthy();
     expect(screen.getByText("Maria Garcia · Haircut")).toBeTruthy(); // still listed

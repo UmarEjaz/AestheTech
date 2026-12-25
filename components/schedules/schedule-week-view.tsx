@@ -494,7 +494,7 @@ export function ScheduleWeekView({ staffWithSchedules, canManage, timeOff, salon
       </Dialog>
 
       {/* Set Week Schedule Dialog */}
-      {weekTarget && <WeekScheduleDialog target={weekTarget} onClose={() => setWeekTarget(null)} onSaved={() => router.refresh()} />}
+      {weekTarget && <WeekScheduleDialog key={weekTarget.staffId} target={weekTarget} onClose={() => setWeekTarget(null)} onSaved={() => router.refresh()} />}
       {timeOff && timeOffFor && <AddTimeOffDialog staffId={timeOffFor.id} personName={timeOffFor.firstName} {...timeOff} onClose={() => setTimeOffFor(null)} onAdded={() => router.refresh()} />}
 
       {/* Delete Confirmation Dialog */}

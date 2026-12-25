@@ -36,17 +36,18 @@ interface WeekScheduleDialogProps {
 /** Set a person's whole week of working hours at the branch you're using, replacing what they had. */
 export function WeekScheduleDialog({ target, onClose, onSaved }: WeekScheduleDialogProps): ReactElement {
   const editor = useWeekEditor(target.shifts);
+  const [was] = useState(() => target.shifts.map(asSaved)); // the week the editor opened with, kept even if the page refreshes meanwhile
   const { week } = editor;
   const [saving, setSaving] = useState(false);
   const problems = dayProblems(week);
   const allOff = shiftsFromWeek(week).length === 0; // can't be saved: see weekScheduleSchema
   // No hours yet (bookable any time): a plain prompt to start, not a warning about something they haven't done
-  const startedEmpty = !target.shifts.some((s) => s.isAvailable);
+  const startedEmpty = !was.some((s) => s.isAvailable); // the week it opened with, as the editor shows
 
   async function save(): Promise<void> {
     setSaving(true);
     try {
-      const result = await setWeekSchedule({ staffId: target.staffId, schedules: shiftsFromWeek(week), was: target.shifts.map(asSaved) }, target.salonId); // changed since: not overwritten
+      const result = await setWeekSchedule({ staffId: target.staffId, schedules: shiftsFromWeek(week), was }, target.salonId); // changed since: not overwritten
       if (!result.success) {
         toast.error(result.error);
         return;
