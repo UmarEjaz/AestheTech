@@ -43,8 +43,8 @@ const row = (id: string): object => ({
   startTime: AT,
   client: { firstName: "Maria", lastName: "Garcia" },
   services: [
-    { staffId: "sara", duration: 30, active: true, service: { name: "Haircut" } },
-    { staffId: "liam", duration: 30, active: true, service: { name: "Blow-dry" } },
+    { id: "s1", staffId: "sara", duration: 30, active: true, service: { name: "Haircut" } },
+    { id: "s2", staffId: "liam", duration: 30, active: true, service: { name: "Blow-dry" } },
   ],
 });
 const person = (id: string, firstName: string): object => ({ user: { id, firstName, lastName: "Smith" } });
@@ -70,7 +70,7 @@ describe("getUpcomingBookings", () => {
     expect(mockHasPermission).toHaveBeenCalledWith(expect.anything(), "appointments:view", false, "north", "me"); // judged at that branch, by your role there
     expect(result).toEqual({
       success: true,
-      data: { total: 25, hasMore: false, before: 0, reassignTo: null, timezone: "UTC", items: [{ id: "a1", startTime: "2027-01-05T10:00:00.000Z", clientName: "Maria Garcia", services: ["Haircut"], busyIds: [], offIds: [] }] },
+      data: { total: 25, hasMore: false, before: 0, reassignTo: null, timezone: "UTC", items: [{ id: "a1", startTime: "2027-01-05T10:00:00.000Z", clientName: "Maria Garcia", services: ["Haircut"], lineIds: ["s1"], busyIds: [], offIds: [] }] }, // her line, so a move takes exactly it
     });
     const args = db.appointment.findMany.mock.calls[0][0];
     expect(args).toMatchObject({ take: 11, orderBy: [{ startTime: "asc" }, { id: "asc" }] });
@@ -256,7 +256,11 @@ describe("reassignBooking", () => {
   it("moves nothing when the booking was moved since the list showed it (e.g. out of the days off being covered)", async () => {
     expect(await reassignBooking({ ...input, seenStart: "2027-01-04T10:00:00.000Z" })).toEqual({ success: false, error: "This booking has already changed. Refresh the list and try again." });
     expect(db.appointmentService.updateMany).not.toHaveBeenCalled();
-    expect((await reassignBooking({ ...input, seenStart: AT.toISOString() })).success).toBe(true); // as shown: moved
+    expect((await reassignBooking({ ...input, seenStart: AT.toISOString(), seenLines: ["s1"] })).success).toBe(true); // as shown (same time, same services): moved
+    // Same time, but its services were changed since: the lines the list showed aren't the ones there now
+    db.appointmentService.updateMany.mockClear();
+    expect(await reassignBooking({ ...input, seenStart: AT.toISOString(), seenLines: ["old-line"] })).toEqual({ success: false, error: "This booking has already changed. Refresh the list and try again." });
+    expect(db.appointmentService.updateMany).not.toHaveBeenCalled();
   });
 
   it("refuses when the new person is already booked then", async () => {

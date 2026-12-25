@@ -64,7 +64,7 @@ export const weekScheduleSchema = z.object({
   staffId: z.string().min(1, "Staff member is required"),
   schedules: z.array(weekShift).max(100),
   /** Their week here as the editor opened with it: if it's changed since, nothing is saved (someone else's change kept). */
-  was: z.array(weekShift).max(100).optional(),
+  was: z.array(weekShift).max(1000).optional(), // however many rows they had: only compared, never saved
 }).refine((week) => week.schedules.some((s) => s.isAvailable), {
   // A week with no working day would leave them bookable any time (no rows: "no hours set") or never (every row
   // off), neither of which is what an empty week looks like it means. Bookings and holidays have their own controls

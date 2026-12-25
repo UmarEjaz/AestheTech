@@ -27,6 +27,8 @@ export interface UpcomingBooking {
   clientName: string;
   /** The services on it that this person does. */
   services: string[];
+  /** Those services' lines, as listed: a reassignment moves exactly these, or nothing if they've changed since. */
+  lineIds: string[];
   /** Of the people it could go to, those already busy during this person's part of it. */
   busyIds: string[];
   /** Of the people it could go to, those not working then (their weekly hours). */
@@ -172,7 +174,7 @@ export async function getUpcomingBookings(input: { userId: string; salonId: stri
         id: true,
         startTime: true,
         client: { select: { firstName: true, lastName: true } },
-        services: { orderBy: { order: "asc" }, select: { staffId: true, duration: true, active: true, segmentEnd: true, service: { select: { name: true } } } },
+        services: { orderBy: { order: "asc" }, select: { id: true, staffId: true, duration: true, active: true, segmentEnd: true, service: { select: { name: true } } } },
       },
     });
     const rows = page.slice(0, PAGE_SIZE);
@@ -199,6 +201,7 @@ export async function getUpcomingBookings(input: { userId: string; salonId: stri
           startTime: r.startTime.toISOString(),
           clientName: `${r.client.firstName} ${r.client.lastName}`,
           services: r.services.filter((s) => s.staffId === userId && s.active).map((s) => s.service.name),
+          lineIds: r.services.filter((s) => s.staffId === userId && s.active).map((s) => s.id),
           busyIds: busy.get(r.id) ?? [],
           offIds: offFor(r.id),
         })),
@@ -211,19 +214,20 @@ export async function getUpcomingBookings(input: { userId: string; salonId: stri
 }
 
 // seenStart: when the booking was as the list showed it (moved since, e.g. out of the days off being covered: not moved)
-const reassignSchema = z.object({ appointmentId: z.string().min(1), fromStaffId: z.string().min(1), toStaffId: z.string().min(1), seenStart: z.string().datetime().optional() });
+// seenLines: the services' lines the list showed (another service set since, e.g. after an edit at the same time: not moved)
+const reassignSchema = z.object({ appointmentId: z.string().min(1), fromStaffId: z.string().min(1), toStaffId: z.string().min(1), seenStart: z.string().datetime().optional(), seenLines: z.array(z.string().min(1)).max(50).optional() });
 
 /**
  * Give one person's part of an upcoming booking at the branch you're using to someone else who takes bookings
  * there (or had this booking before) and is free then. Checked and written together, so two reassignments
  * can't double-book anyone. The person it's taken from is remembered, so it can be given back to them.
  */
-export async function reassignBooking(input: { appointmentId: string; fromStaffId: string; toStaffId: string; seenStart?: string }): Promise<ActionResult<{ toName: string }>> {
+export async function reassignBooking(input: { appointmentId: string; fromStaffId: string; toStaffId: string; seenStart?: string; seenLines?: string[] }): Promise<ActionResult<{ toName: string }>> {
   const authResult = await checkAuth("appointments:update");
   if (!authResult) return { success: false, error: "You don't have permission to do this." };
   const parsed = reassignSchema.safeParse(input);
   if (!parsed.success || parsed.data.fromStaffId === parsed.data.toStaffId) return { success: false, error: "Invalid request" };
-  const { appointmentId, fromStaffId, toStaffId, seenStart } = parsed.data;
+  const { appointmentId, fromStaffId, toStaffId, seenStart, seenLines } = parsed.data;
   const salonId = authResult.salonId;
 
   try {
@@ -243,6 +247,7 @@ export async function reassignBooking(input: { appointmentId: string; fromStaffI
     const movesLine = (s: { staffId: string; active: boolean }): boolean => s.staffId === fromStaffId && s.active;
     const lines = appt.services.map((s) => ({ staffId: movesLine(s) ? toStaffId : s.staffId, duration: s.duration, segmentEnd: s.segmentEnd }));
     const moved = appt.services.filter(movesLine).map((s) => s.id);
+    if (seenLines !== undefined && [...moved].sort().join() !== [...seenLines].sort().join()) return { success: false, error: "This booking has already changed. Refresh the list and try again." };
     // Only the slices they'd take over are checked: the service itself against their hours (a buffer may run past the
     // end of their shift), and below the whole busy time, buffer included, against their other bookings
     const theirs = computeSegments(appt.startTime.getTime(), lines).filter((_, i) => movesLine(appt.services[i]));
