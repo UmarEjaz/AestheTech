@@ -2,9 +2,9 @@
 
 import { useState, type ReactElement } from "react";
 import { useRouter } from "next/navigation";
-import { useForm } from "react-hook-form";
+import { useForm, type FieldErrors } from "react-hook-form";
 import { zodResolver } from "@hookform/resolvers/zod";
-import { Loader2, Eye, EyeOff, Scissors } from "lucide-react";
+import { Loader2, Scissors } from "lucide-react";
 import { toast } from "sonner";
 
 import { Button } from "@/components/ui/button";
@@ -19,45 +19,34 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
-import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
-import { userSchema, UserFormData, UserFormInput, UserUpdateData } from "@/lib/validations/user";
-import { createUser, updateUser } from "@/lib/actions/user";
+import { userSchema, UserFormData, UserFormInput } from "@/lib/validations/user";
+import { createUser } from "@/lib/actions/user";
 import { useRoles, type RoleInfo } from "@/lib/roles-context";
-import { SYSTEM_ROLES, SYSTEM_ROLE_HIERARCHY } from "@/lib/roles";
+import { SYSTEM_ROLE_HIERARCHY } from "@/lib/roles";
+import type { StaffBranchRow } from "@/lib/actions/staff-transfer";
+import { PasswordField } from "./password-field";
+import { NewStaffBranches, type NewStaffBranch } from "./new-staff-branches";
+import { ExistingPersonMessage, ExistingPersonNotice, existingPersonAnnouncement, useExistingPerson } from "./existing-person-notice";
+import { orOffline } from "@/lib/types";
 
 interface StaffFormProps {
-  user?: {
-    id: string;
-    firstName: string;
-    lastName: string;
-    email: string;
-    phone: string | null;
-    role: string;                      // slug (for display fallback)
-    roleDefinitionId?: string | null;  // the role's id at this salon
-    isActive: boolean;
-    isServiceProvider: boolean;
-  };
-  mode: "create" | "edit";
   currentUserRole: string | null;
   isSuperAdmin?: boolean;
-  /** True when the logged-in user is editing their own profile. */
-  isSelf?: boolean;
+  /** The other branches they may also start at. */
+  otherBranches?: StaffBranchRow[];
 }
 
-export function StaffForm({ user, mode, currentUserRole, isSuperAdmin = false, isSelf = false }: StaffFormProps): ReactElement {
+/** "Add Staff": a new person, their role and bookings here, any other branches, and their password.
+ *  (An existing person is edited on their profile.) */
+export function StaffForm({ currentUserRole, isSuperAdmin = false, otherBranches = [] }: StaffFormProps): ReactElement {
   const router = useRouter();
   const roles = useRoles();
   const [isSubmitting, setIsSubmitting] = useState(false);
-  const [showPassword, setShowPassword] = useState(false);
-  const [showConfirmPassword, setShowConfirmPassword] = useState(false);
-  // Roles are identified by their RoleDefinition id. On edit, preselect the
-  // user's current role; on create, default to the Staff role.
-  const initialRoleId =
-    user?.roleDefinitionId ??
-    roles.find((r) => r.slug === SYSTEM_ROLES.STAFF)?.id ??
-    "";
-  const [selectedRole, setSelectedRole] = useState<string>(initialRoleId);
-  const [isServiceProvider, setIsServiceProvider] = useState(user?.isServiceProvider ?? false);
+  const [extraBranches, setExtraBranches] = useState<NewStaffBranch[]>([]);
+  // Roles are identified by their RoleDefinition id; none is picked for you, so the role given is a deliberate choice
+  const [selectedRole, setSelectedRole] = useState<string>("");
+  const [triedCreate, setTriedCreate] = useState(false); // Create was pressed: mark any branch still without a role
+  const [isServiceProvider, setIsServiceProvider] = useState(true); // on by default, like every other branch ticked
 
   // Filter available roles based on current user's role hierarchy
   const getAvailableRoles = (): RoleInfo[] => {
@@ -68,78 +57,59 @@ export function StaffForm({ user, mode, currentUserRole, isSuperAdmin = false, i
     const currentLevel = roles.find((r) => r.slug === currentUserRole)?.hierarchyLevel
       ?? SYSTEM_ROLE_HIERARCHY[currentUserRole] ?? 0;
 
-    const assignable = roles.filter((r) => currentLevel > r.hierarchyLevel);
-
-    // When editing someone else, always include their CURRENT role so it shows
-    // (and isn't lost on save) even if it's at/above your level. You still can't
-    // assign a higher role — canManageRole enforces that server-side.
-    if (mode === "edit" && user?.roleDefinitionId) {
-      const current = roles.find((r) => r.id === user.roleDefinitionId);
-      if (current && !assignable.some((r) => r.id === current.id)) {
-        return [current, ...assignable];
-      }
-    }
-    return assignable;
+    return roles.filter((r) => currentLevel > r.hierarchyLevel);
   };
 
   const availableRoles = getAvailableRoles();
-
-  const targetIsOwner = (user?.role ?? "") === SYSTEM_ROLES.OWNER;
-  // Role is read-only for your own profile, and for the owner (ownership isn't
-  // reassignable through this form).
-  const roleLocked = isSelf || targetIsOwner;
-  // Only the owner (or a super admin) may change the service-provider flag on
-  // their OWN profile; any other staff member must ask the owner.
-  const canToggleServiceProvider = !isSelf || isSuperAdmin || currentUserRole === SYSTEM_ROLES.OWNER;
+  const pickRole = (value: string): void => {
+    setSelectedRole(value);
+    setValue("role", value, { shouldValidate: true });
+  };
 
   const {
     register,
     handleSubmit,
+    watch,
+    setValue,
     formState: { errors },
   } = useForm<UserFormInput, unknown, UserFormData>({
-    resolver: mode === "create" ? zodResolver(userSchema) : undefined,
+    resolver: zodResolver(userSchema),
     defaultValues: {
-      firstName: user?.firstName || "",
-      lastName: user?.lastName || "",
-      email: user?.email || "",
-      phone: user?.phone || "",
-      role: initialRoleId,
+      firstName: "",
+      lastName: "",
+      email: "",
+      phone: "",
+      role: "",
       password: "",
       confirmPassword: "",
     },
   });
 
+  // Someone already in the organization with this email or phone: offer to add them here instead
+  // An email or phone belongs to one person, so a second account can't be made with either
+  const existing = useExistingPerson(watch("email") ?? "", watch("phone") ?? "");
+
+  // Something's missing: the role box is a picker the form can't move to itself, so move there when it's the only gap
+  const onInvalid = (errs: FieldErrors<UserFormData>): void => {
+    setTriedCreate(true);
+    if (Object.keys(errs).length === 1 && errs.role) document.getElementById("role")?.focus();
+  };
+
   const onSubmit = async (data: UserFormData): Promise<void> => {
+    const roleless = otherBranches.find((b) => extraBranches.some((x) => x.salonId === b.salonId && !x.roleId));
+    setTriedCreate(true);
+    if (roleless) return void document.getElementById(`new-branch-${roleless.salonId}-role`)?.focus();
     setIsSubmitting(true);
 
     try {
       const formData = { ...data, role: selectedRole, isServiceProvider };
 
-      if (mode === "create") {
-        const result = await createUser(formData);
-        if (result.success) {
-          toast.success("Staff member created successfully");
-          router.push(`/dashboard/staff/${result.data.id}`);
-        } else {
-          toast.error(result.error);
-        }
-      } else if (user) {
-        const updateData: UserUpdateData = {
-          id: user.id,
-          firstName: formData.firstName,
-          lastName: formData.lastName,
-          email: formData.email,
-          phone: formData.phone,
-          role: selectedRole,
-          isServiceProvider,
-        };
-        const result = await updateUser(updateData);
-        if (result.success) {
-          toast.success("Staff member updated successfully");
-          router.push(`/dashboard/staff/${user.id}`);
-        } else {
-          toast.error(result.error);
-        }
+      const result = await orOffline(createUser({ ...formData, otherBranches: extraBranches }));
+      if (result.success) {
+        toast.success(`${formData.firstName} ${formData.lastName} was added${extraBranches.length > 0 ? ` at ${extraBranches.length + 1} branches` : ""}`);
+        router.push(`/dashboard/staff/${result.data.id}`);
+      } else {
+        toast.error(result.error);
       }
     } finally {
       setIsSubmitting(false);
@@ -147,7 +117,7 @@ export function StaffForm({ user, mode, currentUserRole, isSuperAdmin = false, i
   };
 
   return (
-    <form onSubmit={handleSubmit(onSubmit)} className="space-y-6">
+    <form onSubmit={handleSubmit(onSubmit, onInvalid)} className="space-y-6">
       <Card>
         <CardHeader>
           <CardTitle>Basic Information</CardTitle>
@@ -156,7 +126,8 @@ export function StaffForm({ user, mode, currentUserRole, isSuperAdmin = false, i
           </CardDescription>
         </CardHeader>
         <CardContent className="space-y-4">
-          <div className="grid gap-4 sm:grid-cols-2">
+          {/* Someone who already has an account keeps their name: they're added, not created */}
+          {!existing && <div className="grid gap-4 sm:grid-cols-2">
             <div className="space-y-2">
               <Label htmlFor="firstName">First Name *</Label>
               <Input
@@ -179,10 +150,12 @@ export function StaffForm({ user, mode, currentUserRole, isSuperAdmin = false, i
                 <p className="text-sm text-destructive">{errors.lastName.message}</p>
               )}
             </div>
-          </div>
+          </div>}
 
+          {/* Once someone is found, only the detail that found them shows (the other one wouldn't be saved),
+              in its usual half, with the message about them in the other half */}
           <div className="grid gap-4 sm:grid-cols-2">
-            <div className="space-y-2">
+            <div className={`space-y-2 ${existing?.matchedBy === "phone" ? "hidden" : ""}`}>
               <Label htmlFor="email">Email *</Label>
               <Input
                 id="email"
@@ -194,7 +167,9 @@ export function StaffForm({ user, mode, currentUserRole, isSuperAdmin = false, i
                 <p className="text-sm text-destructive">{errors.email.message}</p>
               )}
             </div>
-            <div className="space-y-2">
+            {/* Between the two, so it fills whichever half the hidden one leaves */}
+            {existing && <ExistingPersonMessage person={existing} />}
+            <div className={`space-y-2 ${existing?.matchedBy === "email" ? "hidden" : ""}`}>
               <Label htmlFor="phone">Phone</Label>
               <Input
                 id="phone"
@@ -209,6 +184,20 @@ export function StaffForm({ user, mode, currentUserRole, isSuperAdmin = false, i
         </CardContent>
       </Card>
 
+      {/* Always on the page, so a screen reader reads out who was found the moment they are */}
+      <p role="status" className="sr-only">{existing ? existingPersonAnnouncement(existing) : ""}</p>
+      {existing && (
+        <ExistingPersonNotice person={existing} roles={availableRoles} roleId={selectedRole} onRoleChange={pickRole} isServiceProvider={isServiceProvider} onBookableChange={setIsServiceProvider} />
+      )}
+      {/* Nothing to add (already here, or inactive): still a way back */}
+      {existing && (existing.worksHere || !existing.isActive) && (
+        <div className="flex justify-end">
+          <Button type="button" variant="outline" onClick={() => router.back()}>Cancel</Button>
+        </div>
+      )}
+
+      {/* An existing person is added to this branch only, from the box above; the rest is for a new account */}
+      {!existing && <>
       <Card>
         <CardHeader>
           <CardTitle>Role & Permissions</CardTitle>
@@ -219,42 +208,26 @@ export function StaffForm({ user, mode, currentUserRole, isSuperAdmin = false, i
         <CardContent className="space-y-4">
           <div className="space-y-2">
             <Label htmlFor="role">Role *</Label>
-            {roleLocked ? (
-              <>
-                <div className="flex h-10 items-center rounded-md border bg-muted/40 px-3 text-sm">
-                  {roles.find((r) => r.id === selectedRole)?.name ?? user?.role ?? "—"}
-                </div>
-                <p className="text-sm text-muted-foreground">
-                  {targetIsOwner
-                    ? "The owner's role can't be changed."
-                    : "You can't change your own role — ask your owner or an admin to change it for you."}
-                </p>
-              </>
-            ) : (
-              <>
-                <Select
-                  value={selectedRole}
-                  onValueChange={(value) => setSelectedRole(value)}
-                >
-                  <SelectTrigger id="role">
-                    <SelectValue placeholder="Select a role" />
-                  </SelectTrigger>
-                  <SelectContent>
-                    {availableRoles.map((role) => (
-                      <SelectItem key={role.id} value={role.id}>
-                        <div className="flex flex-col">
-                          <span>{role.name}</span>
-                        </div>
-                      </SelectItem>
-                    ))}
-                  </SelectContent>
-                </Select>
-                {availableRoles.length === 0 && (
-                  <p className="text-sm text-muted-foreground">
-                    You can only assign roles lower than your own.
-                  </p>
-                )}
-              </>
+            <Select
+              value={selectedRole}
+              onValueChange={pickRole}
+            >
+              <SelectTrigger id="role" aria-invalid={!!errors.role} aria-describedby={errors.role ? "role-error" : undefined}>
+                <SelectValue placeholder="Select a role" />
+              </SelectTrigger>
+              <SelectContent>
+                {availableRoles.map((role) => (
+                  <SelectItem key={role.id} value={role.id}>
+                    {role.name}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+            {errors.role && <p id="role-error" className="text-sm text-destructive">Pick a role.</p>}
+            {availableRoles.length === 0 && (
+              <p className="text-sm text-muted-foreground">
+                You can only assign roles lower than your own.
+              </p>
             )}
           </div>
 
@@ -262,115 +235,42 @@ export function StaffForm({ user, mode, currentUserRole, isSuperAdmin = false, i
             <div className="space-y-0.5">
               <div className="flex items-center gap-2">
                 <Scissors className="h-4 w-4 text-muted-foreground" />
-                <Label htmlFor="isServiceProvider" className="font-medium">Service Provider</Label>
+                <Label htmlFor="isServiceProvider" className="font-medium">Takes bookings</Label>
               </div>
               <p className="text-sm text-muted-foreground">
-                Enable if this person provides services to clients (e.g., haircuts, makeup). They will appear in the appointment booking dropdown.
+                Turn on for someone who provides services (e.g. haircuts, makeup), so clients can book this person.
               </p>
             </div>
-            {canToggleServiceProvider ? (
-              <Switch
-                id="isServiceProvider"
-                checked={isServiceProvider}
-                onCheckedChange={setIsServiceProvider}
-              />
-            ) : (
-              <TooltipProvider>
-                <Tooltip>
-                  <TooltipTrigger asChild>
-                    {/* span wrapper so the tooltip still fires on a disabled control */}
-                    <span tabIndex={0}>
-                      <Switch
-                        id="isServiceProvider"
-                        checked={isServiceProvider}
-                        disabled
-                        aria-disabled
-                      />
-                    </span>
-                  </TooltipTrigger>
-                  <TooltipContent>
-                    You can&apos;t change your own service-provider status — ask the salon owner or an admin to update it for you.
-                  </TooltipContent>
-                </Tooltip>
-              </TooltipProvider>
-            )}
+            <Switch id="isServiceProvider" checked={isServiceProvider} onCheckedChange={setIsServiceProvider} />
           </div>
         </CardContent>
       </Card>
 
-      {mode === "create" && (
-        <Card>
-          <CardHeader>
-            <CardTitle>Account Security</CardTitle>
-            <CardDescription>
-              Set a password for the staff member to login
-            </CardDescription>
-          </CardHeader>
-          <CardContent className="space-y-4">
-            <div className="grid gap-4 sm:grid-cols-2">
-              <div className="space-y-2">
-                <Label htmlFor="password">Password *</Label>
-                <div className="relative">
-                  <Input
-                    id="password"
-                    type={showPassword ? "text" : "password"}
-                    {...register("password")}
-                    placeholder="Enter password"
-                  />
-                  <Button
-                    type="button"
-                    variant="ghost"
-                    size="sm"
-                    className="absolute right-0 top-0 h-full px-3 hover:bg-transparent"
-                    onClick={() => setShowPassword(!showPassword)}
-                  >
-                    {showPassword ? (
-                      <EyeOff className="h-4 w-4" />
-                    ) : (
-                      <Eye className="h-4 w-4" />
-                    )}
-                  </Button>
-                </div>
-                {errors.password && (
-                  <p className="text-sm text-destructive">{errors.password.message}</p>
-                )}
-                <p className="text-xs text-muted-foreground">
-                  Must be at least 8 characters with uppercase, lowercase, and number
-                </p>
-              </div>
-              <div className="space-y-2">
-                <Label htmlFor="confirmPassword">Confirm Password *</Label>
-                <div className="relative">
-                  <Input
-                    id="confirmPassword"
-                    type={showConfirmPassword ? "text" : "password"}
-                    {...register("confirmPassword")}
-                    placeholder="Confirm password"
-                  />
-                  <Button
-                    type="button"
-                    variant="ghost"
-                    size="sm"
-                    className="absolute right-0 top-0 h-full px-3 hover:bg-transparent"
-                    onClick={() => setShowConfirmPassword(!showConfirmPassword)}
-                  >
-                    {showConfirmPassword ? (
-                      <EyeOff className="h-4 w-4" />
-                    ) : (
-                      <Eye className="h-4 w-4" />
-                    )}
-                  </Button>
-                </div>
-                {errors.confirmPassword && (
-                  <p className="text-sm text-destructive">{errors.confirmPassword.message}</p>
-                )}
-              </div>
-            </div>
-          </CardContent>
-        </Card>
-      )}
+      <NewStaffBranches rows={otherBranches} value={extraBranches} onChange={setExtraBranches} showMissing={triedCreate} />
 
-      <div className="flex gap-4">
+      <Card>
+        <CardHeader>
+          <CardTitle>Account Security</CardTitle>
+          <CardDescription>
+            Set a password for the staff member to login
+          </CardDescription>
+        </CardHeader>
+        <CardContent className="space-y-4">
+          <div className="grid gap-4 sm:grid-cols-2">
+            <PasswordField
+              id="password"
+              label="Password *"
+              placeholder="Enter password"
+              registration={register("password")}
+              error={errors.password?.message}
+              hint="Must be at least 8 characters with uppercase, lowercase, and number"
+            />
+            <PasswordField id="confirmPassword" label="Confirm Password *" placeholder="Confirm password" registration={register("confirmPassword")} error={errors.confirmPassword?.message} />
+          </div>
+        </CardContent>
+      </Card>
+
+      <div className="flex justify-end gap-4">
         <Button
           type="button"
           variant="outline"
@@ -379,11 +279,12 @@ export function StaffForm({ user, mode, currentUserRole, isSuperAdmin = false, i
         >
           Cancel
         </Button>
-        <Button type="submit" disabled={isSubmitting || (!roleLocked && availableRoles.length === 0)}>
+        <Button type="submit" disabled={isSubmitting || availableRoles.length === 0}>
           {isSubmitting && <Loader2 className="mr-2 h-4 w-4 animate-spin" />}
-          {mode === "create" ? "Create Staff Member" : "Update Staff Member"}
+          Create Staff Member
         </Button>
       </div>
+      </>}
     </form>
   );
 }

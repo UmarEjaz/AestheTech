@@ -12,6 +12,8 @@ import { getUpcomingBookings, reassignBooking, type BookingsCursor, type DayRang
 export interface BookingsStatus {
   left: number;
   canReassign: boolean;
+  /** Only how many: you may not see appointments there, so switching there wouldn't let you reassign them either. */
+  hidden?: boolean;
 }
 
 interface UpcomingBookingsListProps {
@@ -77,7 +79,7 @@ export function UpcomingBookingsList({ userId, salonId, timezone, within, onStat
         setData(result.data);
         setDone(new Map());
       }
-      onStatus(result.success ? { left: result.data.total, canReassign: Boolean(result.data.reassignTo) } : null);
+      onStatus(result.success ? { left: result.data.total, canReassign: Boolean(result.data.reassignTo), ...(result.data.countOnly && { hidden: true }) } : null);
     });
     return () => {
       live = false;
@@ -86,7 +88,7 @@ export function UpcomingBookingsList({ userId, salonId, timezone, within, onStat
 
   function reassign(b: UpcomingBooking, toStaffId: string): void {
     startTransition(async () => {
-      const result = await reassignBooking({ appointmentId: b.id, fromStaffId: userId, toStaffId }).catch(() => ({ success: false as const, error: "Couldn't reassign this booking. Check the connection and try again." }));
+      const result = await reassignBooking({ appointmentId: b.id, fromStaffId: userId, toStaffId, seenStart: b.startTime, seenLines: b.lineIds }).catch(() => ({ success: false as const, error: "Couldn't reassign this booking. Check the connection and try again." }));
       if (!result.success) {
         toast.error(result.error);
         return;

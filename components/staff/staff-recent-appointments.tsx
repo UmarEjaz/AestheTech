@@ -1,6 +1,7 @@
 "use client";
 
-import { useState } from "react";
+import { useRef, useState, type ReactElement } from "react";
+import { useRouter } from "next/navigation";
 import { toast } from "sonner";
 import { formatInTz } from "@/lib/utils/timezone";
 import {
@@ -14,6 +15,7 @@ import {
 import { Badge } from "@/components/ui/badge";
 import { AppointmentDetailModal } from "@/components/appointments/appointment-detail-modal";
 import { getAppointment, type AppointmentListItem } from "@/lib/actions/appointment";
+import { APPOINTMENT_NOT_FOUND, orOffline } from "@/lib/types";
 
 // Limited shape carried in the staff-detail page (see UserDetail.appointments).
 type Row = {
@@ -34,23 +36,53 @@ const STATUS_COLORS: Record<string, string> = {
   NO_SHOW: "bg-orange-100 text-orange-800 dark:bg-orange-900/30 dark:text-orange-200",
 };
 
+/** What the viewer may do to an appointment at this branch (the same choices as on the calendar). */
+export interface AppointmentPermissions {
+  canUpdate: boolean;
+  canCancel: boolean;
+  canDelete: boolean;
+}
+
 /**
- * Recent-appointments table on a staff profile. Rows open a READ-ONLY appointment drawer
- * (info only — no checkout / lifecycle / edit), scoped to the staff-detail context.
+ * Recent-appointments table on a staff profile (this branch only). Rows open the same appointment drawer as the
+ * calendar, with whatever the viewer is allowed to do there: edit, confirm, check out, cancel and so on.
  */
 export function StaffRecentAppointments({
   appointments,
   timezone,
   currencyCode,
+  permissions,
 }: {
   appointments: Row[];
   timezone: string;
   currencyCode: string;
-}) {
-  const [selected, setSelected] = useState<AppointmentListItem | null>(null);
+  permissions: AppointmentPermissions;
+}): ReactElement {
+  const router = useRouter();
+  const [selected, setSelectedState] = useState<AppointmentListItem | null>(null);
+  // The appointment open in the drawer right now, so a reload that finishes after it's closed doesn't reopen it.
+  // Noted at the same moment it's shown (not a moment later), so a quick click on the drawer is never ignored
+  const openId = useRef<string | null>(null);
+  const setSelected = (appointment: AppointmentListItem | null): void => {
+    openId.current = appointment?.id ?? null;
+    setSelectedState(appointment);
+  };
   const [loadingId, setLoadingId] = useState<string | null>(null);
 
-  const openAppointment = async (id: string) => {
+  // After a change in the drawer: refresh the table, and show the appointment as it is now. Close only if it's
+  // gone; if it couldn't be read (connection, server), keep it open and say so
+  const reload = async (): Promise<void> => {
+    router.refresh();
+    if (!selected) return;
+    const id = selected.id;
+    const result = await orOffline(getAppointment(id));
+    if (openId.current !== id) return;
+    if (result.success) setSelected(result.data);
+    else if (result.error === APPOINTMENT_NOT_FOUND) setSelected(null);
+    else toast.error("The change was saved, but this window might still show outdated details. Close and reopen it to see the latest changes.");
+  };
+
+  const openAppointment = async (id: string): Promise<void> => {
     if (loadingId) return;
     setLoadingId(id);
     try {
@@ -144,9 +176,10 @@ export function StaffRecentAppointments({
           appointment={selected}
           isOpen={!!selected}
           onClose={() => setSelected(null)}
+          onDataChange={reload}
+          {...permissions}
           timezone={timezone}
           currencyCode={currencyCode}
-          readOnly
         />
       )}
     </>
