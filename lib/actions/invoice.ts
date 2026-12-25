@@ -113,7 +113,7 @@ export async function getInvoices(params: InvoiceSearchParams = {}): Promise<Act
 }>> {
   const authResult = await checkAuth("invoices:view");
   if (!authResult) {
-    return { success: false, error: "Unauthorized" };
+    return { success: false, error: "You don't have permission to do this." };
   }
 
   const validatedParams = invoiceSearchSchema.safeParse(params);
@@ -208,7 +208,7 @@ export async function getInvoices(params: InvoiceSearchParams = {}): Promise<Act
 export async function getInvoice(id: string): Promise<ActionResult<InvoiceListItem>> {
   const authResult = await checkAuth("invoices:view");
   if (!authResult) {
-    return { success: false, error: "Unauthorized" };
+    return { success: false, error: "You don't have permission to do this." };
   }
 
   try {
@@ -232,7 +232,7 @@ export async function getInvoice(id: string): Promise<ActionResult<InvoiceListIt
 export async function getInvoiceByNumber(invoiceNumber: string): Promise<ActionResult<InvoiceListItem>> {
   const authResult = await checkAuth("invoices:view");
   if (!authResult) {
-    return { success: false, error: "Unauthorized" };
+    return { success: false, error: "You don't have permission to do this." };
   }
 
   try {
@@ -256,7 +256,7 @@ export async function getInvoiceByNumber(invoiceNumber: string): Promise<ActionR
 export async function addPaymentToInvoice(data: AddPaymentInput): Promise<ActionResult<InvoiceListItem>> {
   const authResult = await checkAuth("invoices:update");
   if (!authResult) {
-    return { success: false, error: "Unauthorized" };
+    return { success: false, error: "You don't have permission to do this." };
   }
 
   const validationResult = addPaymentSchema.safeParse(data);
@@ -370,7 +370,7 @@ export async function addPaymentToInvoice(data: AddPaymentInput): Promise<Action
 export async function getClientInvoices(clientId: string): Promise<ActionResult<InvoiceListItem[]>> {
   const authResult = await checkAuth("invoices:view");
   if (!authResult) {
-    return { success: false, error: "Unauthorized" };
+    return { success: false, error: "You don't have permission to do this." };
   }
 
   try {
@@ -402,7 +402,7 @@ export async function getInvoiceStats(): Promise<ActionResult<{
 }>> {
   const authResult = await checkAuth("invoices:view");
   if (!authResult) {
-    return { success: false, error: "Unauthorized" };
+    return { success: false, error: "You don't have permission to do this." };
   }
 
   try {
@@ -454,7 +454,7 @@ export async function createRefund(data: CreateRefundInput): Promise<ActionResul
 }>> {
   const authResult = await checkAuth("invoices:refund");
   if (!authResult) {
-    return { success: false, error: "Unauthorized" };
+    return { success: false, error: "You don't have permission to do this." };
   }
 
   const validationResult = createRefundSchema.safeParse(data);

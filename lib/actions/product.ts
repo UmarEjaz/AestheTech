@@ -38,7 +38,7 @@ export async function getProducts(params: ProductSearchParams = {}): Promise<Act
 }>> {
   const authResult = await checkAuth("products:view");
   if (!authResult) {
-    return { success: false, error: "Unauthorized" };
+    return { success: false, error: "You don't have permission to do this." };
   }
 
   const { query, category, isActive = true, lowStock, page = 1, limit = 12 } = params;
@@ -112,7 +112,7 @@ export async function getProducts(params: ProductSearchParams = {}): Promise<Act
 export async function getProduct(id: string): Promise<ActionResult<ProductListItem | null>> {
   const authResult = await checkAuth("products:view");
   if (!authResult) {
-    return { success: false, error: "Unauthorized" };
+    return { success: false, error: "You don't have permission to do this." };
   }
 
   try {
@@ -136,7 +136,7 @@ export async function getProduct(id: string): Promise<ActionResult<ProductListIt
 export async function createProduct(data: ProductFormData): Promise<ActionResult<{ id: string }>> {
   const authResult = await checkAuth("products:create");
   if (!authResult) {
-    return { success: false, error: "Unauthorized" };
+    return { success: false, error: "You don't have permission to do this." };
   }
 
   const validationResult = productSchema.safeParse(data);
@@ -177,6 +177,7 @@ export async function createProduct(data: ProductFormData): Promise<ActionResult
       entityId: product.id,
       userId: authResult.userId,
       userRole: authResult.role,
+      salonId: authResult.salonId,
       details: { name: rest.name, price: rest.price, stock: rest.stock, sku },
     });
 
@@ -199,7 +200,7 @@ export async function updateProduct(
 ): Promise<ActionResult> {
   const authResult = await checkAuth("products:update");
   if (!authResult) {
-    return { success: false, error: "Unauthorized" };
+    return { success: false, error: "You don't have permission to do this." };
   }
 
   const validationResult = productUpdateSchema.safeParse(data);
@@ -253,6 +254,7 @@ export async function updateProduct(
       entityId: id,
       userId: authResult.userId,
       userRole: authResult.role,
+      salonId: authResult.salonId,
       details: changes,
     });
 
@@ -273,7 +275,7 @@ export async function updateProduct(
 export async function deleteProduct(id: string): Promise<ActionResult> {
   const authResult = await checkAuth("products:delete");
   if (!authResult) {
-    return { success: false, error: "Unauthorized" };
+    return { success: false, error: "You don't have permission to do this." };
   }
 
   try {
@@ -297,6 +299,7 @@ export async function deleteProduct(id: string): Promise<ActionResult> {
       entityId: id,
       userId: authResult.userId,
       userRole: authResult.role,
+      salonId: authResult.salonId,
       details: { name: product.name, sku: product.sku },
     });
 
@@ -311,7 +314,7 @@ export async function deleteProduct(id: string): Promise<ActionResult> {
 export async function restoreProduct(id: string): Promise<ActionResult> {
   const authResult = await checkAuth("products:delete");
   if (!authResult) {
-    return { success: false, error: "Unauthorized" };
+    return { success: false, error: "You don't have permission to do this." };
   }
 
   try {
@@ -334,6 +337,7 @@ export async function restoreProduct(id: string): Promise<ActionResult> {
       entityId: id,
       userId: authResult.userId,
       userRole: authResult.role,
+      salonId: authResult.salonId,
       details: { name: product.name, sku: product.sku },
     });
 
@@ -357,7 +361,7 @@ export async function getActiveProducts(): Promise<ActionResult<{
 }[]>> {
   const authResult = await checkAuth("products:view");
   if (!authResult) {
-    return { success: false, error: "Unauthorized" };
+    return { success: false, error: "You don't have permission to do this." };
   }
 
   try {

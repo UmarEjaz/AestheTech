@@ -3,28 +3,28 @@ import { auth } from "@/lib/auth";
 import { prisma } from "@/lib/prisma";
 import { generateSeriesIcal, generateMultipleAppointmentsIcal } from "@/lib/utils/ical";
 import { RecurrencePattern, RecurrenceEndType } from "@prisma/client";
-import { hasPermission } from "@/lib/permissions";
+import { seesAppointmentsAt } from "@/lib/appointment-visibility";
 
 export async function GET(
   request: NextRequest,
   { params }: { params: Promise<{ id: string }> }
-) {
+): Promise<NextResponse> {
   try {
     const session = await auth();
     if (!session?.user) {
-      return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+      return NextResponse.json({ error: "You don't have permission to do this." }, { status: 401 });
     }
 
     const isSuperAdmin = session.user.isSuperAdmin === true;
     if (!session.user.salonRole && !isSuperAdmin) {
-      return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+      return NextResponse.json({ error: "You don't have permission to do this." }, { status: 401 });
     }
     const roleId = session.user.salonRoleId ?? null;
     const salonId = session.user.salonId;
     if (!salonId) {
       return NextResponse.json({ error: "No salon context" }, { status: 400 });
     }
-    if (!(await hasPermission(roleId, "appointments:view", isSuperAdmin, salonId, session.user.id))) {
+    if (!(await seesAppointmentsAt(salonId, roleId, isSuperAdmin, session.user.id))) { // with Appointments switched on here, as on its page
       return NextResponse.json({ error: "Forbidden" }, { status: 403 });
     }
 
@@ -50,6 +50,7 @@ export async function GET(
             endTime: true,
             notes: true,
             status: true,
+            services: { orderBy: { order: "asc" }, take: 1, select: { staffId: true, staff: { select: { firstName: true, lastName: true } } } }, // who has it now
           },
         },
       },
@@ -62,12 +63,15 @@ export async function GET(
     let icalContent: string;
     let filename: string;
 
-    if (exportType === "appointments") {
+    // A date given to someone else (reassigned on its own) can't be one repeating event under the series' person, so
+    // the dates are exported one by one, each under whoever has it
+    const reassigned = series.appointments.some((apt) => apt.services[0] && apt.services[0].staffId !== series.staffId);
+    if (exportType === "appointments" || reassigned) {
       // Export each appointment as a separate event
-      const appointmentsWithFullData = series.appointments.map((apt) => ({
+      const appointmentsWithFullData = series.appointments.map(({ services, ...apt }) => ({
         ...apt,
         service: series.service,
-        staff: series.staff,
+        staff: services[0]?.staff ?? series.staff,
         client: series.client,
       }));
 

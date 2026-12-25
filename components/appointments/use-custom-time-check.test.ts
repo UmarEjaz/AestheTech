@@ -75,6 +75,23 @@ describe("useCustomTimeCheck", () => {
     expect(result.current.customTimeReady).toBe(true);
   });
 
+  it("says why the staff member can't be booked then (time off, working hours), not that the time is taken", async () => {
+    const off = { success: true as const, data: { ok: false as const, reason: "staff-hours" as const, message: "Emma is off on Aug 20 (E2E holiday)." } };
+    mockValidate.mockResolvedValueOnce(off as never).mockResolvedValueOnce({ success: true, data: { ok: false, reason: "staff-hours" } } as never).mockResolvedValueOnce({ success: true, data: { ok: false, reason: "conflict" } } as never);
+    const { result } = renderHook(() => useCustomTimeCheck(makeParams()));
+    const check = async (hhmm: string): Promise<string | undefined> => {
+      act(() => result.current.applyCustomTime(hhmm));
+      await act(async () => {
+        vi.advanceTimersByTime(400);
+      });
+      await flush();
+      return result.current.customTimeCheck.message;
+    };
+    expect(await check("09:20")).toBe("Emma is off on Aug 20 (E2E holiday). Pick another time.");
+    expect(await check("09:40")).toBe("That staff member isn't working then. Pick another time."); // no reason given
+    expect(await check("10:00")).toBe("That time overlaps another booking for this staff — pick a free time."); // a real clash still says so
+  });
+
   it("drops a stale answer when the user re-types before it lands", async () => {
     const first = deferred<Awaited<ReturnType<typeof validateCustomTime>>>();
     const second = deferred<Awaited<ReturnType<typeof validateCustomTime>>>();

@@ -14,7 +14,7 @@ import {
 } from "@/lib/modules";
 
 const MODULE_CACHE_TTL = 300; // 5 minutes (matches permission cache)
-const cacheKey = (salonId: string) => `salon:${salonId}:modules`;
+const cacheKey = (salonId: string): string => `salon:${salonId}:modules`;
 
 // Request-level dedup so multiple module checks in one request hit the DB/Redis once.
 const requestCache = new Map<string, Promise<Set<ModuleKey>>>();
@@ -93,7 +93,7 @@ export async function getSalonModuleStates(
 ): Promise<ActionResult<SalonModuleState[]>> {
   const session = await auth();
   if (!session?.user?.isPlatformAdmin) {
-    return { success: false, error: "Unauthorized" };
+    return { success: false, error: "You don't have permission to do this." };
   }
 
   const disabled = await getDisabledSet(salonId);
@@ -117,7 +117,7 @@ export async function setSalonModules(
 ): Promise<ActionResult<{ disabledModules: ModuleKey[] }>> {
   const session = await auth();
   if (!session?.user?.isPlatformAdmin) {
-    return { success: false, error: "Unauthorized" };
+    return { success: false, error: "You don't have permission to do this." };
   }
 
   const salon = await prisma.salon.findUnique({

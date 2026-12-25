@@ -50,7 +50,7 @@ async function pdfAttachment(
 
 export async function sendReceiptEmail(saleId: string): Promise<ActionResult<{ emailId: string }>> {
   const authResult = await checkAuth("sales:view");
-  if (!authResult) return { success: false, error: "Unauthorized" };
+  if (!authResult) return { success: false, error: "You don't have permission to do this." };
 
   const { salonId, userId, role } = authResult;
 
@@ -157,7 +157,7 @@ export async function sendReceiptEmail(saleId: string): Promise<ActionResult<{ e
 
 export async function sendInvoiceEmail(saleId: string): Promise<ActionResult<{ emailId: string }>> {
   const invoiceAuth = await checkAuth("invoices:view");
-  if (!invoiceAuth) return { success: false, error: "Unauthorized" };
+  if (!invoiceAuth) return { success: false, error: "You don't have permission to do this." };
 
   const { salonId, userId: invoiceUserId, role: invoiceRole } = invoiceAuth;
 

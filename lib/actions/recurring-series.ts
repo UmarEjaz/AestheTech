@@ -2,6 +2,11 @@
 
 import { revalidatePath } from "next/cache";
 import { prisma } from "@/lib/prisma";
+import { worksCheckFor, type WorksCheck } from "@/lib/staff-hours";
+import { holdStaffAtBranch, pastStaffNow, StaffAway, StaffGone, verifyStaffProviders } from "@/lib/staff-providers";
+import { putSeriesBack } from "@/lib/series-staff-rollback";
+import { sameOrganizationAs } from "@/lib/org-scope";
+import { busySegments, hasSegmentConflict, isOverlapConstraintError, type Segment } from "@/lib/appointment-segments";
 import { checkAuth } from "@/lib/auth-helpers";
 import {
   recurringAppointmentSchema,
@@ -19,6 +24,7 @@ import {
   CloneSeriesFormData,
   CancelFromDateFormData,
 } from "@/lib/validations/appointment";
+import { z } from "zod";
 import { Prisma, RecurrencePattern, RecurrenceEndType } from "@prisma/client";
 import { format, isBefore, addMonths } from "date-fns";
 import { TZDate } from "@date-fns/tz";
@@ -97,30 +103,33 @@ export type RecurringSeriesListItem = Prisma.RecurringAppointmentSeriesGetPayloa
   include: typeof recurringSeriesInclude;
 }>;
 
-// Check for appointment conflicts
-async function checkConflict(
-  staffId: string,
-  startTime: Date,
-  endTime: Date,
-  excludeId?: string,
-  salonId?: string
-): Promise<boolean> {
-  const conflict = await prisma.appointment.findFirst({
-    where: {
-      services: { some: { staffId } },
-      ...(salonId && { salonId }),
-      id: excludeId ? { not: excludeId } : undefined,
-      status: { notIn: ["CANCELLED", "NO_SHOW"] },
-      OR: [
-        { startTime: { lte: startTime }, endTime: { gt: startTime } },
-        { startTime: { lt: endTime }, endTime: { gte: endTime } },
-        { startTime: { gte: startTime }, endTime: { lte: endTime } },
-      ],
-    },
-  });
-
-  return !!conflict;
+// Why this staff member can't take this time: "off-hours" (not working then, by their weekly hours) or
+// "booked" (another booking overlaps); false when they can.
+async function checkConflict(staffId: string, startTime: Date, endTime: Date, excludeId: string | undefined, salonId: string, works: WorksCheck, servedEnd: Date = endTime): Promise<false | "off-hours" | "booked"> {
+  if (!(await works(staffId, startTime.getTime(), servedEnd.getTime()))) return "off-hours"; // the service must fit their hours; its buffer may run past
+  // Busy at any branch of the organization is busy, and only during their own part of another booking (as for single bookings)
+  return (await hasSegmentConflict(prisma, salonId, [{ staffId, startMs: startTime.getTime(), endMs: endTime.getTime() }], excludeId)) ? "booked" : false;
 }
+/** Does this staff member's own part of any of these bookings overlap start–end? (Not the whole booking: others may do the rest.) */
+const busyIn = (rows: { startTime: Date; services: { staffId: string; duration: number; segmentEnd: Date | null }[] }[], staffId: string, start: Date, end: Date): boolean =>
+  rows.some((r) => busySegments(r.startTime.getTime(), r.services).some((g) => g.staffId === staffId && g.startMs < end.getTime() && g.endMs > start.getTime()));
+/** Bookings running into this day (its buffer included), not only those starting on it: none lasts over a day. */
+const overlapsDay = (dayStart: Date, dayEnd: Date): Prisma.AppointmentWhereInput => ({ startTime: { gte: new Date(dayStart.getTime() - 86_400_000), lt: dayEnd }, OR: [{ endTime: { gt: dayStart } }, { services: { some: { segmentEnd: { gt: dayStart } } } }] });
+const OFF_HOURS_REASON = "Staff member isn't working then";
+const GONE = "The staff member no longer works at this branch";
+// Saves one occurrence, holding its provider's place at the branch meanwhile (see holdStaffAtBranch). Null when saved, else why that
+// date is skipped: the database refused a double-booking made since the check, or the provider was removed from the branch meanwhile
+// The person was removed from the branch while a new series was being saved: every later date would fail too, so none is kept,
+// except a date already given to someone else meanwhile (that was confirmed to whoever moved it), and the series with it
+const dropNewSeries = (id: string, staffId: string): Promise<{ success: false; error: string }> => prisma.$transaction(async (tx) => {
+  await tx.appointment.deleteMany({ where: { seriesId: id, OR: [{ NOT: { pastStaffIds: { has: staffId } } }, { services: { some: { staffId } } }] } }); // kept: given away, and not back with them
+  const kept = await tx.appointment.count({ where: { seriesId: id } });
+  await (kept === 0 ? tx.recurringAppointmentSeries.delete({ where: { id } }) : tx.recurringAppointmentSeries.update({ where: { id }, data: { occurrencesCreated: kept } })); // kept: counted, as a finished save would
+  return kept;
+}).then((kept) => ({ success: false, error: `The staff member was removed from this branch while the series was being saved, so ${kept === 0 ? "nothing was saved" : `only ${kept === 1 ? "the date" : `the ${kept} dates`} already given to someone else ${kept === 1 ? "was" : "were"} kept`}. Refresh the page and pick someone else.` }));
+const SERIES_STAFF_CHANGED = "Someone else changed this series' staff member just now, so nothing was saved. Refresh the page and try again.";
+const saved = (salonId: string, slices: Segment[], write: (tx: Prisma.TransactionClient) => Promise<unknown>): Promise<string | null> => // slices: who, when (checked again for time off)
+  prisma.$transaction(async (tx) => { await holdStaffAtBranch(tx, slices.map((s) => s.staffId), salonId, slices); await write(tx); }).then(() => null, (e: unknown) => (isOverlapConstraintError(e) ? "Time slot conflict" : e instanceof StaffGone ? GONE : e instanceof StaffAway ? e.message : Promise.reject(e)));
 
 // Log audit action
 async function logAuditAction(
@@ -128,7 +137,7 @@ async function logAuditAction(
   action: string,
   performedBy: string,
   changes?: Record<string, unknown>
-) {
+): Promise<void> {
   await prisma.recurringSeriesAuditLog.create({
     data: {
       seriesId,
@@ -155,7 +164,7 @@ export async function createRecurringSeries(
 }>> {
   const authResult = await checkAuth("appointments:create");
   if (!authResult) {
-    return { success: false, error: "Unauthorized" };
+    return { success: false, error: "You don't have permission to do this." };
   }
 
   const validationResult = recurringAppointmentSchema.safeParse(data);
@@ -172,7 +181,7 @@ export async function createRecurringSeries(
     const [client, service, staff] = await Promise.all([
       prisma.client.findFirst({ where: { id: validData.clientId, salonId: { in: orgSalonIds } }, select: { isActive: true } }),
       prisma.service.findFirst({ where: { id: validData.serviceId, salonId: { in: orgSalonIds } }, select: { duration: true, price: true, isActive: true } }),
-      prisma.user.findUnique({ where: { id: validData.staffId }, select: { isActive: true } }),
+      verifyStaffProviders([validData.staffId], authResult.salonId), // works here and takes bookings here
     ]);
 
     if (!client?.isActive) {
@@ -181,9 +190,7 @@ export async function createRecurringSeries(
     if (!service?.isActive) {
       return { success: false, error: "Service not found or inactive" };
     }
-    if (!staff?.isActive) {
-      return { success: false, error: "Staff member not found or inactive" };
-    }
+    if (!staff.ok) return { success: false, error: staff.error };
 
     // Create the series
     const series = await prisma.recurringAppointmentSeries.create({
@@ -225,7 +232,8 @@ export async function createRecurringSeries(
 
     const dates = calculateRecurringDates(dateConfig);
 
-    // Create appointments for each date
+    // Create appointments for each date (checking working hours too)
+    const works = worksCheckFor(authResult.salonId, validData.bufferMinutes ?? 0);
     const skippedDates: { date: string; reason: string }[] = [];
     let createdCount = 0;
     const serviceDuration = service.duration + (validData.bufferMinutes ?? 0);
@@ -263,8 +271,8 @@ export async function createRecurringSeries(
         const altEndTime = new Date(alternative.endTime);
         const altStaffId = alternative.staffId;
 
-        // Verify alternative slot is still available
-        const altHasConflict = await checkConflict(altStaffId, altStartTime, altEndTime, undefined, authResult.salonId);
+        // Verify the alternative person can be booked here, and the slot is still available
+        const altHasConflict = !(await verifyStaffProviders([altStaffId], authResult.salonId)).ok || await checkConflict(altStaffId, altStartTime, altEndTime, undefined, authResult.salonId, works);
         if (altHasConflict) {
           skippedDates.push({
             date: formatInTz(date, "MMM d, yyyy", tz),
@@ -273,7 +281,7 @@ export async function createRecurringSeries(
           continue;
         }
 
-        await prisma.appointment.create({
+        const skip = await saved(authResult.salonId, [{ staffId: altStaffId, startMs: altStartTime.getTime(), endMs: altEndTime.getTime() }], (tx) => tx.appointment.create({
           data: {
             salonId: authResult.salonId,
             clientId: validData.clientId,
@@ -298,7 +306,8 @@ export async function createRecurringSeries(
               }],
             },
           },
-        });
+        })); if (skip === GONE && altStaffId === validData.staffId) return dropNewSeries(series.id, validData.staffId); // the series' own person gone: keep none
+        if (skip) { skippedDates.push({ date: formatInTz(date, "MMM d, yyyy", tz), reason: skip }); continue; } // another person gone: only this date
         createdCount++;
         continue;
       }
@@ -309,17 +318,17 @@ export async function createRecurringSeries(
       endTime.setMinutes(endTime.getMinutes() + serviceDuration);
 
       // Check for conflicts
-      const hasConflict = await checkConflict(validData.staffId, startTime, endTime, undefined, authResult.salonId);
+      const hasConflict = await checkConflict(validData.staffId, startTime, endTime, undefined, authResult.salonId, works);
 
       if (hasConflict) {
         skippedDates.push({
           date: formatInTz(date, "MMM d, yyyy", tz),
-          reason: "Time slot conflict",
+          reason: hasConflict === "off-hours" ? (await works.why(validData.staffId, startTime.getTime(), endTime.getTime())) ?? OFF_HOURS_REASON : "Time slot conflict",
         });
         continue;
       }
 
-      await prisma.appointment.create({
+      const skip = await saved(authResult.salonId, [{ staffId: validData.staffId, startMs: startTime.getTime(), endMs: endTime.getTime() }], (tx) => tx.appointment.create({
         data: {
           salonId: authResult.salonId,
           clientId: validData.clientId,
@@ -344,15 +353,12 @@ export async function createRecurringSeries(
             }],
           },
         },
-      });
+      })); if (skip === GONE) return dropNewSeries(series.id, validData.staffId); if (skip) { skippedDates.push({ date: formatInTz(date, "MMM d, yyyy", tz), reason: skip }); continue; }
       createdCount++;
     }
 
     // Update occurrences created count
-    await prisma.recurringAppointmentSeries.update({
-      where: { id: series.id },
-      data: { occurrencesCreated: createdCount },
-    });
+    await prisma.recurringAppointmentSeries.update({ where: { id: series.id }, data: { occurrencesCreated: createdCount } });
 
     // Log audit
     await logAuditAction(series.id, "CREATED", authResult.userId, {
@@ -371,14 +377,7 @@ export async function createRecurringSeries(
     revalidatePath("/dashboard/appointments");
     revalidatePath("/dashboard/clients");
 
-    return {
-      success: true,
-      data: {
-        series: updatedSeries!,
-        createdCount,
-        skippedDates,
-      },
-    };
+    return { success: true, data: { series: updatedSeries!, createdCount, skippedDates } };
   } catch (error) {
     console.error("Error creating recurring series:", error);
     return { success: false, error: "Failed to create recurring series" };
@@ -395,7 +394,7 @@ export async function getRecurringSeries(params?: {
 }): Promise<ActionResult<RecurringSeriesListItem[]>> {
   const authResult = await checkAuth("appointments:view");
   if (!authResult) {
-    return { success: false, error: "Unauthorized" };
+    return { success: false, error: "You don't have permission to do this." };
   }
 
   const { clientId, activeOnly = true, includePaused = true } = params || {};
@@ -425,7 +424,7 @@ export async function getRecurringSeries(params?: {
 export async function getRecurringSeriesById(id: string): Promise<ActionResult<RecurringSeriesListItem>> {
   const authResult = await checkAuth("appointments:view");
   if (!authResult) {
-    return { success: false, error: "Unauthorized" };
+    return { success: false, error: "You don't have permission to do this." };
   }
 
   try {
@@ -450,11 +449,12 @@ export async function getRecurringSeriesById(id: string): Promise<ActionResult<R
  */
 export async function updateRecurringSeries(
   seriesId: string,
-  data: UpdateRecurringSeriesFormData
+  data: UpdateRecurringSeriesFormData,
+  staffWas?: string // who the series was with when the caller read it: changed since, nothing is saved
 ): Promise<ActionResult<RecurringSeriesListItem>> {
   const authResult = await checkAuth("appointments:update");
   if (!authResult) {
-    return { success: false, error: "Unauthorized" };
+    return { success: false, error: "You don't have permission to do this." };
   }
 
   const validationResult = updateRecurringSeriesSchema.safeParse(data);
@@ -462,18 +462,16 @@ export async function updateRecurringSeries(
     return { success: false, error: validationResult.error.issues[0].message };
   }
 
+  let staffGuarded = false; // the write lands only over the person it was read with
   try {
     const series = await prisma.recurringAppointmentSeries.findFirst({
       where: { id: seriesId, salonId: authResult.salonId },
     });
 
-    if (!series) {
-      return { success: false, error: "Recurring series not found" };
-    }
-
-    if (!series.isActive) {
-      return { success: false, error: "Cannot update cancelled series" };
-    }
+    if (!series) return { success: false, error: "Recurring series not found" };
+    if (!series.isActive) return { success: false, error: "Cannot update cancelled series" };
+    if (staffWas !== undefined && !z.string().min(1).safeParse(staffWas).success) return { success: false, error: "Invalid request" };
+    if (staffWas !== undefined && series.staffId !== staffWas) return { success: false, error: SERIES_STAFF_CHANGED };
 
     const { staffId, timeOfDay, notes, bufferMinutes } = validationResult.data;
 
@@ -481,6 +479,8 @@ export async function updateRecurringSeries(
     const changes: Record<string, unknown> = {};
 
     if (staffId && staffId !== series.staffId) {
+      const check = await verifyStaffProviders([staffId], authResult.salonId);
+      if (!check.ok) return { success: false, error: check.error };
       updateData.staff = { connect: { id: staffId } };
       changes.staffId = { from: series.staffId, to: staffId };
     }
@@ -497,21 +497,17 @@ export async function updateRecurringSeries(
       changes.bufferMinutes = { from: series.bufferMinutes, to: bufferMinutes };
     }
 
-    const updatedSeries = await prisma.recurringAppointmentSeries.update({
-      where: { id: seriesId },
-      data: updateData,
-      include: recurringSeriesInclude,
-    });
-
-    if (Object.keys(changes).length > 0) {
-      await logAuditAction(seriesId, "UPDATED", authResult.userId, changes);
-    }
+    // A new person only over the one it was read with: someone else's choice made since isn't overwritten
+    staffGuarded = Boolean(changes.staffId);
+    const updatedSeries = await prisma.recurringAppointmentSeries.update({ where: { id: seriesId, ...(staffGuarded ? { staffId: series.staffId } : {}) }, data: updateData, include: recurringSeriesInclude });
+    if (Object.keys(changes).length > 0) await logAuditAction(seriesId, "UPDATED", authResult.userId, changes);
 
     revalidatePath("/dashboard/appointments");
     revalidatePath("/dashboard/clients");
 
     return { success: true, data: updatedSeries };
   } catch (error) {
+    if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === "P2025") return { success: false, error: staffGuarded ? SERIES_STAFF_CHANGED : "Recurring series not found" };
     console.error("Error updating recurring series:", error);
     return { success: false, error: "Failed to update recurring series" };
   }
@@ -526,7 +522,7 @@ export async function updateSeriesAppointments(
 ): Promise<ActionResult<{ updatedCount: number; skippedDueToConflict: string[] }>> {
   const authResult = await checkAuth("appointments:update");
   if (!authResult) {
-    return { success: false, error: "Unauthorized" };
+    return { success: false, error: "You don't have permission to do this." };
   }
 
   const validationResult = updateRecurringSeriesSchema.safeParse(data);
@@ -548,6 +544,8 @@ export async function updateSeriesAppointments(
             status: { notIn: ["COMPLETED", "CANCELLED", "NO_SHOW"] },
             isDetachedFromSeries: false,
           },
+          // Who does each part now (one may have been changed alone), and when
+          include: { services: { orderBy: { order: "asc" }, select: { id: true, staffId: true, duration: true, segmentStart: true, segmentEnd: true } } },
         },
       },
     });
@@ -555,24 +553,31 @@ export async function updateSeriesAppointments(
     if (!series) {
       return { success: false, error: "Recurring series not found" };
     }
+    // The person asked for must work here and take bookings here, even the series' own (some occurrences may
+    // have gone to someone else, and the series' person may since have left)
+    const check = staffId ? await verifyStaffProviders([staffId], authResult.salonId) : { ok: true as const };
+    if (!check.ok) return { success: false, error: check.error };
 
     if (!series.isActive) {
       return { success: false, error: "This recurring series has been cancelled" };
     }
 
-    // Update the series record first
-    await updateRecurringSeries(seriesId, data);
+    const seriesSaved = await updateRecurringSeries(seriesId, data, series.staffId); // the series first (only over who it was read with, the one put back below if this stops); refused (its person stopped taking bookings meanwhile): change nothing else
+    if (!seriesSaved.success) return { success: false, error: seriesSaved.error };
 
     // Update future appointments (use new bufferMinutes if provided, otherwise use existing)
-    let updatedCount = 0;
+    let updatedCount = 0, gone = false; // gone: the person picked was found removed partway
     const skippedDueToConflict: string[] = [];
+    const works = worksCheckFor(authResult.salonId); // each part's own service time must fit their hours (a stored end may or may not hold a buffer)
     const serviceDuration = series.service.duration + (bufferMinutes ?? series.bufferMinutes);
 
     for (const appointment of series.appointments) {
       const appointmentUpdateData: Prisma.AppointmentUpdateInput = {};
 
-      // Resolve the FINAL staff/time target for this occurrence before touching anything.
-      const targetStaffId = staffId || series.staffId;
+      // Resolve the FINAL staff/time target for this occurrence before touching anything: the new person, or
+      // whoever is on this occurrence now (it may have been given to someone else on its own)
+      const before = appointment.services.map((sv) => sv.staffId);
+      const targetStaffId = staffId || before[0] || series.staffId;
       let targetStart = appointment.startTime;
       let targetEnd = appointment.endTime;
       if (timeOfDay) {
@@ -585,24 +590,25 @@ export async function updateSeriesAppointments(
       // A staff and/or time change is validated as ONE unit against the final combination and
       // applied all-or-nothing. This also closes the gap where a staff-only change was applied
       // without ever checking whether the new provider was free.
-      const staffOrTimeChanging = Boolean(staffId) || Boolean(timeOfDay);
+      // Only an occurrence whose person actually changes counts as a staff change (and is checked for their hours)
+      const staffChanging = Boolean(staffId) && before.some((id) => id !== staffId);
+      const staffOrTimeChanging = staffChanging || Boolean(timeOfDay);
+      // A lone part spans the booking (its buffer included); with more, each keeps its own busy window, moved as far as the booking moves
+      const shift = targetStart.getTime() - appointment.startTime.getTime(), alone = appointment.services.length === 1;
+      if (!alone) targetEnd = new Date(appointment.endTime.getTime() + shift); // the series' length is for its own single service
+      const parts = appointment.services.map((sv) => ({ id: sv.id, staffId: staffChanging ? targetStaffId : sv.staffId, duration: sv.duration,
+        start: alone ? targetStart : new Date((sv.segmentStart ?? appointment.startTime).getTime() + shift), end: alone ? targetEnd : new Date((sv.segmentEnd ?? appointment.endTime).getTime() + shift) }));
       if (staffOrTimeChanging) {
-        const hasConflict = await checkConflict(
-          targetStaffId,
-          targetStart,
-          targetEnd,
-          appointment.id,
-          authResult.salonId
-        );
+        let hasConflict: Awaited<ReturnType<typeof checkConflict>> = false;
+        for (const pt of parts) hasConflict ||= await checkConflict(pt.staffId, pt.start, pt.end, appointment.id, authResult.salonId, works, new Date(Math.min(pt.end.getTime(), pt.start.getTime() + pt.duration * 60_000)));
 
         if (hasConflict) {
           // Skip the whole staff+time change for this occurrence (notes may still apply below).
           skippedDueToConflict.push(formatInTz(appointment.startTime, "MMM d, yyyy", tz));
         } else {
-          if (staffId) {
-            // Reassign the (single) service line's provider — services are the source of truth.
-            appointmentUpdateData.services = { updateMany: { where: {}, data: { staffId } } };
-          }
+          // The (single) service line: a new provider, and/or its busy window moved with the time, which the
+          // database's double-booking rule reads
+          appointmentUpdateData.services = { update: parts.map((pt) => ({ where: { id: pt.id }, data: { ...(staffChanging && { staffId: pt.staffId }), ...(timeOfDay && { segmentStart: pt.start, segmentEnd: pt.end }) } })) };
           if (timeOfDay) {
             appointmentUpdateData.startTime = targetStart;
             appointmentUpdateData.endTime = targetEnd;
@@ -615,21 +621,27 @@ export async function updateSeriesAppointments(
       }
 
       if (Object.keys(appointmentUpdateData).length > 0) {
-        await prisma.appointment.update({
-          where: { id: appointment.id },
-          data: appointmentUpdateData,
-        });
+        // Moving it (another person or time): each part's person held and checked again for time off; a notes-only change holds no one
+        const moving = appointmentUpdateData.services ? parts.map((pt) => ({ staffId: pt.staffId, startMs: pt.start.getTime(), endMs: Math.min(pt.end.getTime(), pt.start.getTime() + pt.duration * 60_000) })) : [];
+        const skip = await saved(authResult.salonId, moving, async (tx) => tx.appointment.update({
+          where: { id: appointment.id }, // with who had it (so it can be given back), as it is now: it may have been reassigned since it was read
+          data: { ...appointmentUpdateData, ...(staffChanging && appointmentUpdateData.services && { pastStaffIds: (await pastStaffNow(tx, appointment.id, [targetStaffId])) ?? undefined }) },
+        })); if (skip === GONE && staffChanging) { gone = true; break; } // the person picked was found removed: stop here (the changes saved stay); else only this date (its person can't be booked) is skipped
+        if (skip) { skippedDueToConflict.push(formatInTz(appointment.startTime, "MMM d, yyyy", tz)); continue; }
         updatedCount++;
       }
     }
 
+    // Stopped early: the series back to its person, if they can still be booked here (else the reply says to pick someone)
+    const putBack = gone && staffId ? await putSeriesBack(seriesId, series.staffId, staffId, authResult.salonId) : true;
     await logAuditAction(seriesId, "APPOINTMENTS_UPDATED", authResult.userId, {
       updatedCount,
       changes: { staffId, timeOfDay, notes },
+      ...(gone && { stoppedEarly: "staff member removed from the branch" }), // the bookings changed before it are logged too
     });
-
     revalidatePath("/dashboard/appointments");
     revalidatePath("/dashboard/clients");
+    if (gone) return { success: false, error: `${new StaffGone().message}${updatedCount ? ` ${updatedCount === 1 ? "1 booking was" : `${updatedCount} bookings were`} already changed.` : ""}${timeOfDay !== undefined || notes !== undefined || bufferMinutes !== undefined ? " The series' other changes were saved." : ""}${putBack ? "" : " Pick someone else for the series too."}` };
 
     return { success: true, data: { updatedCount, skippedDueToConflict } };
   } catch (error) {
@@ -650,7 +662,7 @@ function parseTimeOfDay(timeOfDay: string): { hours: number; minutes: number } {
 export async function cancelRecurringSeries(seriesId: string): Promise<ActionResult<{ cancelledCount: number }>> {
   const authResult = await checkAuth("appointments:cancel");
   if (!authResult) {
-    return { success: false, error: "Unauthorized" };
+    return { success: false, error: "You don't have permission to do this." };
   }
 
   try {
@@ -715,7 +727,7 @@ export async function pauseSeries(
 ): Promise<ActionResult<RecurringSeriesListItem>> {
   const authResult = await checkAuth("appointments:update");
   if (!authResult) {
-    return { success: false, error: "Unauthorized" };
+    return { success: false, error: "You don't have permission to do this." };
   }
 
   const validationResult = pauseSeriesSchema.safeParse(data);
@@ -772,7 +784,7 @@ export async function pauseSeries(
 export async function resumeSeries(seriesId: string): Promise<ActionResult<RecurringSeriesListItem>> {
   const authResult = await checkAuth("appointments:update");
   if (!authResult) {
-    return { success: false, error: "Unauthorized" };
+    return { success: false, error: "You don't have permission to do this." };
   }
 
   try {
@@ -826,7 +838,7 @@ export async function extendSeries(
 ): Promise<ActionResult<{ createdCount: number; skippedDates: string[] }>> {
   const authResult = await checkAuth("appointments:create");
   if (!authResult) {
-    return { success: false, error: "Unauthorized" };
+    return { success: false, error: "You don't have permission to do this." };
   }
 
   const validationResult = extendSeriesSchema.safeParse(data);
@@ -864,6 +876,8 @@ export async function extendSeries(
     if (series.isPaused) {
       return { success: false, error: "Cannot extend a paused series" };
     }
+    // New dates need someone who still works here and takes bookings here
+    if (!(await verifyStaffProviders([series.staffId], authResult.salonId)).ok) return { success: false, error: "This series' staff member can no longer take bookings. Change the series' staff member first." };
 
     // Check end conditions
     if (series.endType === "AFTER_COUNT" && series.endAfterCount) {
@@ -908,7 +922,8 @@ export async function extendSeries(
     const dates = calculateRecurringDates(dateConfig);
 
     const skippedDates: string[] = [];
-    let createdCount = 0;
+    let createdCount = 0, gone = false; // gone: the series' person was found removed partway (dates saved before it stay)
+    const works = worksCheckFor(authResult.salonId, series.bufferMinutes);
     const serviceDuration = series.service.duration + series.bufferMinutes;
 
     for (const date of dates) {
@@ -931,14 +946,14 @@ export async function extendSeries(
       endTime.setMinutes(endTime.getMinutes() + serviceDuration);
 
       // Check for conflicts
-      const hasConflict = await checkConflict(series.staffId, startTime, endTime, undefined, authResult.salonId);
+      const hasConflict = await checkConflict(series.staffId, startTime, endTime, undefined, authResult.salonId, works);
 
       if (hasConflict) {
         skippedDates.push(formatInTz(date, "MMM d, yyyy", tz));
         continue;
       }
 
-      await prisma.appointment.create({
+      const skip = await saved(series.salonId, [{ staffId: series.staffId, startMs: startTime.getTime(), endMs: endTime.getTime() }], (tx) => tx.appointment.create({
         data: {
           salonId: series.salonId,
           clientId: series.clientId,
@@ -963,7 +978,7 @@ export async function extendSeries(
             }],
           },
         },
-      });
+      })); if (skip === GONE) { gone = true; break; } if (skip) { skippedDates.push(formatInTz(date, "MMM d, yyyy", tz)); continue; }
       createdCount++;
     }
 
@@ -971,13 +986,15 @@ export async function extendSeries(
     await prisma.recurringAppointmentSeries.update({
       where: { id: seriesId },
       data: { occurrencesCreated: series.occurrencesCreated + createdCount },
-    });
+    }); // ...counting the dates saved before stopping, so "end after N" stays right
 
     await logAuditAction(seriesId, "EXTENDED", authResult.userId, {
       additionalMonths,
       appointmentsCreated: createdCount,
       skippedCount: skippedDates.length,
+      ...(gone && { stoppedEarly: "staff member removed from the branch" }), // the dates saved before it are logged too
     });
+    if (gone) { revalidatePath("/dashboard/appointments"); return { success: false, error: `${new StaffGone().message}${createdCount ? ` ${createdCount === 1 ? "1 new date was" : `${createdCount} new dates were`} added before that.` : ""}` }; }
 
     revalidatePath("/dashboard/appointments");
 
@@ -996,7 +1013,7 @@ export async function cloneSeries(
 ): Promise<ActionResult<RecurringSeriesListItem>> {
   const authResult = await checkAuth("appointments:create");
   if (!authResult) {
-    return { success: false, error: "Unauthorized" };
+    return { success: false, error: "You don't have permission to do this." };
   }
 
   const validationResult = cloneSeriesSchema.safeParse(data);
@@ -1065,7 +1082,7 @@ export async function addExceptionDate(
 ): Promise<ActionResult<{ id: string }>> {
   const authResult = await checkAuth("appointments:update");
   if (!authResult) {
-    return { success: false, error: "Unauthorized" };
+    return { success: false, error: "You don't have permission to do this." };
   }
 
   const validationResult = exceptionDateSchema.safeParse(data);
@@ -1145,7 +1162,7 @@ export async function addExceptionDate(
 export async function removeExceptionDate(exceptionId: string): Promise<ActionResult<void>> {
   const authResult = await checkAuth("appointments:update");
   if (!authResult) {
-    return { success: false, error: "Unauthorized" };
+    return { success: false, error: "You don't have permission to do this." };
   }
 
   try {
@@ -1187,7 +1204,7 @@ export async function getExceptionDates(seriesId: string): Promise<ActionResult<
 }[]>> {
   const authResult = await checkAuth("appointments:view");
   if (!authResult) {
-    return { success: false, error: "Unauthorized" };
+    return { success: false, error: "You don't have permission to do this." };
   }
 
   try {
@@ -1213,7 +1230,7 @@ export async function getExceptionDates(seriesId: string): Promise<ActionResult<
 export async function detachOccurrence(appointmentId: string): Promise<ActionResult<void>> {
   const authResult = await checkAuth("appointments:update");
   if (!authResult) {
-    return { success: false, error: "Unauthorized" };
+    return { success: false, error: "You don't have permission to do this." };
   }
 
   try {
@@ -1261,7 +1278,7 @@ export async function cancelFromDate(
 ): Promise<ActionResult<{ cancelledCount: number }>> {
   const authResult = await checkAuth("appointments:cancel");
   if (!authResult) {
-    return { success: false, error: "Unauthorized" };
+    return { success: false, error: "You don't have permission to do this." };
   }
 
   const validationResult = cancelFromDateSchema.safeParse(data);
@@ -1406,7 +1423,7 @@ export async function previewRecurringConflicts(
 ): Promise<ActionResult<RecurringPreviewResult>> {
   const authResult = await checkAuth("appointments:view");
   if (!authResult) {
-    return { success: false, error: "Unauthorized" };
+    return { success: false, error: "You don't have permission to do this." };
   }
 
   const validationResult = recurringAppointmentSchema.safeParse(data);
@@ -1466,6 +1483,7 @@ export async function previewRecurringConflicts(
 
     const availableDates: Date[] = [];
     const conflicts: ConflictPreview[] = [];
+    const works = worksCheckFor(authResult.salonId, validData.bufferMinutes ?? 0);
 
     for (const date of dates) {
       const startTime = date;
@@ -1473,7 +1491,7 @@ export async function previewRecurringConflicts(
       endTime.setMinutes(endTime.getMinutes() + serviceDuration);
 
       // Check for conflicts
-      const hasConflict = await checkConflict(validData.staffId, startTime, endTime, undefined, authResult.salonId);
+      const hasConflict = await checkConflict(validData.staffId, startTime, endTime, undefined, authResult.salonId, works);
 
       if (hasConflict) {
         // Find alternative slots for this date
@@ -1481,17 +1499,18 @@ export async function previewRecurringConflicts(
           validData.staffId,
           staffMember,
           date,
-          serviceDuration,
+          serviceDuration, validData.bufferMinutes ?? 0,
           validData.timeOfDay,
           businessStart,
           businessEnd,
           authResult.salonId,
-          settings?.timezone || "UTC"
+          settings?.timezone || "UTC",
+          works
         );
 
         conflicts.push({
           date,
-          reason: "Time slot already booked",
+          reason: hasConflict === "off-hours" ? (await works.why(validData.staffId, startTime.getTime(), endTime.getTime())) ?? OFF_HOURS_REASON : "Time slot already booked",
           alternatives,
         });
       } else {
@@ -1520,12 +1539,13 @@ async function findAlternativeSlotsForDate(
   staffId: string,
   staffMember: { firstName: string; lastName: string },
   date: Date,
-  serviceDuration: number,
+  serviceDuration: number, bufferMinutes: number, // the buffer may run past closing, like past the end of a shift
   preferredTime: string,
   businessStart: string,
   businessEnd: string,
-  salonId: string | undefined,
-  tz: string
+  salonId: string,
+  tz: string,
+  works: WorksCheck
 ): Promise<ConflictPreview["alternatives"]> {
   const [startHour, startMin = 0] = businessStart.split(":").map(Number);
   const [endHour, endMin = 0] = businessEnd.split(":").map(Number);
@@ -1539,14 +1559,11 @@ async function findAlternativeSlotsForDate(
 
   const existingAppointments = await prisma.appointment.findMany({
     where: {
-      ...(salonId && { salonId }),
+      salon: sameOrganizationAs(salonId), // busy at any branch is busy
       services: { some: { staffId } },
-      startTime: { gte: dayStart, lt: dayEnd },
+      ...overlapsDay(dayStart, dayEnd), // one from the night before that runs into the day counts too
       status: { notIn: ["CANCELLED", "NO_SHOW"] },
-    },
-    orderBy: { startTime: "asc" },
-    select: { startTime: true, endTime: true },
-  });
+    }, orderBy: { startTime: "asc" }, select: { startTime: true, services: { orderBy: { order: "asc" }, select: { staffId: true, duration: true, segmentEnd: true } } } });
 
   const alternatives: ConflictPreview["alternatives"] = [];
 
@@ -1560,7 +1577,7 @@ async function findAlternativeSlotsForDate(
     preferredHour * 60 + preferredMin - 90,
     preferredHour * 60 + preferredMin + 120,
     preferredHour * 60 + preferredMin - 120,
-  ].filter((t) => t >= businessStartMinutes && t + serviceDuration <= businessEndMinutes && t > 0);
+  ].filter((t) => t >= businessStartMinutes && t + serviceDuration - bufferMinutes <= businessEndMinutes && t > 0);
 
   for (const timeInMinutes of checkTimes) {
     if (alternatives.length >= 4) break;
@@ -1572,17 +1589,9 @@ async function findAlternativeSlotsForDate(
     const slotEnd = new Date(slotStart.getTime() + serviceDuration * 60 * 1000);
 
     // Check for conflicts
-    const hasConflict = existingAppointments.some((apt) => {
-      const aptStart = new Date(apt.startTime);
-      const aptEnd = new Date(apt.endTime);
-      return (
-        (slotStart >= aptStart && slotStart < aptEnd) ||
-        (slotEnd > aptStart && slotEnd <= aptEnd) ||
-        (slotStart <= aptStart && slotEnd >= aptEnd)
-      );
-    });
-
-    if (!hasConflict && !alternatives.some((a) => a.startTime.getTime() === slotStart.getTime())) {
+    // ...and only while they're working (weekly hours)
+    const hasConflict = busyIn(existingAppointments, staffId, slotStart, slotEnd);
+    if (!hasConflict && (await works(staffId, slotStart.getTime(), slotEnd.getTime())) && !alternatives.some((a) => a.startTime.getTime() === slotStart.getTime())) {
       alternatives.push({
         startTime: slotStart,
         endTime: slotEnd,
@@ -1606,10 +1615,11 @@ export async function getAlternativeSlots(params: {
 }): Promise<ActionResult<{ startTime: Date; endTime: Date }[]>> {
   const authResult = await checkAuth("appointments:view");
   if (!authResult) {
-    return { success: false, error: "Unauthorized" };
+    return { success: false, error: "You don't have permission to do this." };
   }
 
   const { staffId, date, serviceId, preferredTime } = params;
+  const works = worksCheckFor(authResult.salonId);
 
   try {
     // Org-scoped service lookup
@@ -1643,14 +1653,11 @@ export async function getAlternativeSlots(params: {
 
     const existingAppointments = await prisma.appointment.findMany({
       where: {
-        salonId: authResult.salonId,
+        salon: sameOrganizationAs(authResult.salonId), // busy at any branch is busy
         services: { some: { staffId } },
-        startTime: { gte: dayStart, lt: dayEnd },
+        ...overlapsDay(dayStart, dayEnd), // one from the night before that runs into the day counts too
         status: { notIn: ["CANCELLED", "NO_SHOW"] },
-      },
-      orderBy: { startTime: "asc" },
-      select: { startTime: true, endTime: true },
-    });
+      }, orderBy: { startTime: "asc" }, select: { startTime: true, services: { orderBy: { order: "asc" }, select: { staffId: true, duration: true, segmentEnd: true } } } });
 
     // Find available slots
     const slots: { startTime: Date; endTime: Date }[] = [];
@@ -1679,17 +1686,9 @@ export async function getAlternativeSlots(params: {
       const slotEnd = new Date(slotStart.getTime() + slotDuration * 60 * 1000);
 
       // Check for conflicts
-      const hasConflict = existingAppointments.some((apt) => {
-        const aptStart = new Date(apt.startTime);
-        const aptEnd = new Date(apt.endTime);
-        return (
-          (slotStart >= aptStart && slotStart < aptEnd) ||
-          (slotEnd > aptStart && slotEnd <= aptEnd) ||
-          (slotStart <= aptStart && slotEnd >= aptEnd)
-        );
-      });
-
-      if (!hasConflict && !slots.some((s) => s.startTime.getTime() === slotStart.getTime())) {
+      // ...and only while they're working (weekly hours)
+      const hasConflict = busyIn(existingAppointments, staffId, slotStart, slotEnd);
+      if (!hasConflict && (await works(staffId, slotStart.getTime(), slotEnd.getTime())) && !slots.some((s) => s.startTime.getTime() === slotStart.getTime())) {
         slots.push({ startTime: slotStart, endTime: slotEnd });
       }
     }

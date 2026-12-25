@@ -27,7 +27,7 @@ export type SalonListItem = {
   isActive: boolean;
   createdAt: Date;
   _count: {
-    users: number;
+    userSalons: number; // people who work here (active memberships, super admins excluded)
   };
 };
 
@@ -71,7 +71,7 @@ export async function getSalons(
 ): Promise<ActionResult<{ salons: SalonListItem[]; total: number; page: number; totalPages: number }>> {
   const session = await auth();
   if (!session?.user?.isSuperAdmin) {
-    return { success: false, error: "Unauthorized" };
+    return { success: false, error: "You don't have permission to do this." };
   }
 
   // Paginate + server-side search so this scales to thousands of salons instead of
@@ -105,7 +105,7 @@ export async function getSalons(
           isActive: true,
           createdAt: true,
           _count: {
-            select: { users: true },
+            select: { userSalons: { where: { isActive: true, user: { isSuperAdmin: false } } } },
           },
         },
       }),
@@ -167,7 +167,7 @@ export type PlatformStats = {
 export async function getPlatformStats(): Promise<ActionResult<PlatformStats>> {
   const session = await auth();
   if (!session?.user?.isSuperAdmin) {
-    return { success: false, error: "Unauthorized" };
+    return { success: false, error: "You don't have permission to do this." };
   }
 
   try {
@@ -226,14 +226,14 @@ export async function getPlatformStats(): Promise<ActionResult<PlatformStats>> {
           subscriptionPlan: true,
           isActive: true,
           createdAt: true,
-          _count: { select: { users: true } },
+          _count: { select: { userSalons: { where: { isActive: true, user: { isSuperAdmin: false } } } } },
         },
       }),
     ]);
 
-    const statusCount = (s: string) =>
+    const statusCount = (s: string): number =>
       statusGroups.find((g) => g.subscriptionStatus === s)?._count._all ?? 0;
-    const planCount = (p: string) =>
+    const planCount = (p: string): number =>
       planGroups.find((g) => g.subscriptionPlan === p)?._count._all ?? 0;
     const knownStatuses = ["ACTIVE", "TRIAL", "SUSPENDED", "CANCELLED"];
 
@@ -276,7 +276,7 @@ export async function getPlatformStats(): Promise<ActionResult<PlatformStats>> {
         subscriptionPlan: s.subscriptionPlan,
         isActive: s.isActive,
         createdAt: s.createdAt,
-        userCount: s._count.users,
+        userCount: s._count.userSalons,
       })),
     };
 
@@ -297,25 +297,20 @@ export async function getSalonById(
 ): Promise<ActionResult<SalonDetail>> {
   const session = await auth();
   if (!session?.user?.isSuperAdmin) {
-    return { success: false, error: "Unauthorized" };
+    return { success: false, error: "You don't have permission to do this." };
   }
 
   try {
     const salon = await prisma.salon.findUnique({
       where: { id },
       include: {
-        users: {
+        // Everyone who works here (their membership), with their role here.
+        userSalons: {
+          where: { isActive: true, user: { isSuperAdmin: false } },
           orderBy: { createdAt: "asc" },
           select: {
-            id: true,
-            firstName: true,
-            lastName: true,
-            email: true,
-            phone: true,
-            roleDefinitionId: true,
             roleDefinition: { select: { slug: true, name: true, color: true } },
-            isActive: true,
-            createdAt: true,
+            user: { select: { id: true, firstName: true, lastName: true, email: true, phone: true, isActive: true, createdAt: true } },
           },
         },
       },
@@ -325,18 +320,18 @@ export async function getSalonById(
       return { success: false, error: "Salon not found" };
     }
 
-    // Map users to include role name from roleDefinition relation
+    const { userSalons, ...salonFields } = salon;
     const mappedSalon: SalonDetail = {
-      ...salon,
-      users: salon.users.map((u) => ({
+      ...salonFields,
+      users: userSalons.map(({ user: u, roleDefinition }) => ({
         id: u.id,
         firstName: u.firstName,
         lastName: u.lastName,
         email: u.email,
         phone: u.phone,
-        role: u.roleDefinition?.slug ?? null,
-        roleName: u.roleDefinition?.name ?? null,
-        roleColor: u.roleDefinition?.color ?? null,
+        role: roleDefinition.slug,
+        roleName: roleDefinition.name,
+        roleColor: roleDefinition.color,
         isActive: u.isActive,
         createdAt: u.createdAt,
       })),
@@ -378,7 +373,7 @@ export async function createSalon(data: {
 }): Promise<ActionResult<{ id: string }>> {
   const session = await auth();
   if (!session?.user?.isSuperAdmin) {
-    return { success: false, error: "Unauthorized" };
+    return { success: false, error: "You don't have permission to do this." };
   }
 
   const parsed = createSalonSchema.safeParse(data);
@@ -474,7 +469,7 @@ export async function setSalonMaxStaff(
 ): Promise<ActionResult<{ maxStaff: number | null }>> {
   const session = await auth();
   if (!session?.user?.isSuperAdmin) {
-    return { success: false, error: "Unauthorized" };
+    return { success: false, error: "You don't have permission to do this." };
   }
 
   const salon = await prisma.salon.findUnique({

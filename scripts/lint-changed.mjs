@@ -61,7 +61,7 @@ const RETURN_TYPE_OVERLAY = [
 
 /** Run git with an argv array (no shell), so paths like `app/[id]/x.tsx` aren't glob-expanded. */
 function git(args) {
-  return execFileSync("git", args, { encoding: "utf8" });
+  return execFileSync("git", args, { encoding: "utf8", maxBuffer: 256 * 1024 * 1024 }); // a big branch's diff is over the 1 MB default
 }
 
 /** The ref we diff against: prefer origin/main, fall back to local main, else null. */
