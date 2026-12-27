@@ -3,7 +3,7 @@ import { describe, it, expect, vi } from "vitest";
 vi.mock("server-only", () => ({}));
 
 import type { Prisma } from "@prisma/client";
-import { overlapRefusal, refusalText, shiftsOverlappingElsewhere, weeklyShiftsOverlap } from "./schedule-conflicts";
+import { lockStaffHours, overlapRefusal, refusalText, shiftsOverlappingElsewhere, weeklyShiftsOverlap } from "./schedule-conflicts";
 
 // A fixed start, so the year of weeks looked at never depends on today's date. Mon 4 Jan 2027.
 const FROM = new Date("2027-01-04T00:00:00Z");
@@ -143,5 +143,17 @@ describe("overlapRefusal and refusalText", () => {
     const sees = vi.fn(async () => false);
     expect(await refusalText(overlapRefusal("This overlaps a shift they already have", { conflictWith: "08:00 - 10:00 on Monday at Main" }, "."), sees)).toBe("This overlaps a shift they already have (08:00 - 10:00 on Monday at Main).");
     expect(sees).not.toHaveBeenCalled();
+  });
+});
+
+describe("lockStaffHours", () => {
+  it("takes their shift lock, then writes their account row (a booking being saved for them holds it: one waits for the other)", async () => {
+    const executeRaw = vi.fn(async () => 1);
+    await lockStaffHours({ $executeRaw: executeRaw } as unknown as Prisma.TransactionClient, "emma");
+    const sqls = (executeRaw.mock.calls as unknown as [TemplateStringsArray, ...unknown[]][]).map(([sql, ...vals]) => [sql.join("?"), vals]);
+    expect(sqls).toEqual([
+      ["SELECT pg_advisory_xact_lock(hashtext(?), hashtext(?))", ["staff-schedule", "emma"]],
+      ['UPDATE users SET "updatedAt" = now() WHERE id = ?', ["emma"]],
+    ]);
   });
 });

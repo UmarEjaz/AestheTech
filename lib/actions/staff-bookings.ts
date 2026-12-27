@@ -215,14 +215,14 @@ export async function getUpcomingBookings(input: { userId: string; salonId: stri
 
 // seenStart: when the booking was as the list showed it (moved since, e.g. out of the days off being covered: not moved)
 // seenLines: the services' lines the list showed (another service set since, e.g. after an edit at the same time: not moved)
-const reassignSchema = z.object({ appointmentId: z.string().min(1), fromStaffId: z.string().min(1), toStaffId: z.string().min(1), seenStart: z.string().datetime().optional(), seenLines: z.array(z.string().min(1)).max(50).optional() });
+const reassignSchema = z.object({ appointmentId: z.string().min(1), fromStaffId: z.string().min(1), toStaffId: z.string().min(1), seenStart: z.string().datetime(), seenLines: z.array(z.string().min(1)).max(50) });
 
 /**
  * Give one person's part of an upcoming booking at the branch you're using to someone else who takes bookings
  * there (or had this booking before) and is free then. Checked and written together, so two reassignments
  * can't double-book anyone. The person it's taken from is remembered, so it can be given back to them.
  */
-export async function reassignBooking(input: { appointmentId: string; fromStaffId: string; toStaffId: string; seenStart?: string; seenLines?: string[] }): Promise<ActionResult<{ toName: string }>> {
+export async function reassignBooking(input: { appointmentId: string; fromStaffId: string; toStaffId: string; seenStart: string; seenLines: string[] }): Promise<ActionResult<{ toName: string }>> {
   const authResult = await checkAuth("appointments:update");
   if (!authResult) return { success: false, error: "You don't have permission to do this." };
   const parsed = reassignSchema.safeParse(input);
@@ -238,7 +238,7 @@ export async function reassignBooking(input: { appointmentId: string; fromStaffI
       }),
       prisma.userSalon.findFirst({ where: { userId: toStaffId, ...activeMemberAt(salonId) }, select: { isServiceProvider: true, user: { select: { firstName: true, lastName: true } } } }),
     ]);
-    if (!appt || (seenStart !== undefined && appt.startTime.getTime() !== new Date(seenStart).getTime())) return { success: false, error: "This booking has already changed. Refresh the list and try again." };
+    if (!appt || appt.startTime.getTime() !== new Date(seenStart).getTime()) return { success: false, error: "This booking has already changed. Refresh the list and try again." };
     // Anyone who takes bookings here, or someone it's going back to
     if (!to || (!to.isServiceProvider && !appt.pastStaffIds.includes(toStaffId))) return { success: false, error: "That staff member can't take bookings." };
     const toName = `${to.user.firstName} ${to.user.lastName}`;
@@ -247,7 +247,7 @@ export async function reassignBooking(input: { appointmentId: string; fromStaffI
     const movesLine = (s: { staffId: string; active: boolean }): boolean => s.staffId === fromStaffId && s.active;
     const lines = appt.services.map((s) => ({ staffId: movesLine(s) ? toStaffId : s.staffId, duration: s.duration, segmentEnd: s.segmentEnd }));
     const moved = appt.services.filter(movesLine).map((s) => s.id);
-    if (seenLines !== undefined && [...moved].sort().join() !== [...seenLines].sort().join()) return { success: false, error: "This booking has already changed. Refresh the list and try again." };
+    if ([...moved].sort().join() !== [...seenLines].sort().join()) return { success: false, error: "This booking has already changed. Refresh the list and try again." };
     // Only the slices they'd take over are checked: the service itself against their hours (a buffer may run past the
     // end of their shift), and below the whole busy time, buffer included, against their other bookings
     const theirs = computeSegments(appt.startTime.getTime(), lines).filter((_, i) => movesLine(appt.services[i]));

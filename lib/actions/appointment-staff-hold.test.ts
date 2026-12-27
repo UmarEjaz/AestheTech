@@ -74,16 +74,28 @@ describe("holding each person's place at the branch while a booking is saved", (
     expect(mockHold).toHaveBeenCalledWith(db, ["liam"], "main", [expect.objectContaining({ staffId: "liam" })]); // only the slice that changed
   });
 
-  it("changing or moving a booking to someone else remembers who has it as it is in the save (a reassignment since it was read counts)", async () => {
+  it("changing or moving a booking to someone else remembers who has had it, as it is in the save", async () => {
     db.appointment.findFirst.mockResolvedValue(booking()); // read as Emma's
-    db.appointment.findUnique.mockResolvedValue({ pastStaffIds: ["emma"], services: [{ staffId: "liam" }] }); // given to Liam meanwhile
+    db.appointment.findUnique.mockResolvedValue({ startTime: AT, pastStaffIds: ["zoe"], services: [{ staffId: "emma", duration: 30 }] }); // still so in the save
     db.appointment.update.mockResolvedValue({ id: "a1", services: [], payments: [] });
     expect((await updateAppointment("a1", { clientId: "c1", services: [{ serviceId: "sv1", staffId: "nora" }], startTime: AT })).success).toBe(true);
     expect((await rescheduleAppointment("a1", { startTime: new Date("2027-01-05T11:00:00Z"), staffId: "nora" })).success).toBe(true);
-    for (const [{ data }] of db.appointment.update.mock.calls as unknown as [{ data: { pastStaffIds?: string[] } }][]) expect(data.pastStaffIds).toEqual(["emma", "liam"]);
+    for (const [{ data }] of db.appointment.update.mock.calls as unknown as [{ data: { pastStaffIds?: string[] } }][]) expect(data.pastStaffIds).toEqual(["zoe", "emma"]);
     expect(db.appointment.update).toHaveBeenCalledTimes(2);
     const [sql, id] = db.$queryRaw.mock.calls[0] as unknown as [TemplateStringsArray, string];
     expect([sql.join("?"), id]).toEqual(["SELECT 1 FROM appointments WHERE id = ? FOR UPDATE", "a1"]); // held first
+  });
+
+  it("saves nothing over a booking someone else changed since it was read (e.g. gave it to Liam), so it isn't put back", async () => {
+    db.appointment.findFirst.mockResolvedValue(booking()); // read as Emma's
+    db.appointment.findUnique.mockResolvedValue({ startTime: AT, pastStaffIds: ["emma"], services: [{ staffId: "liam", duration: 30 }] }); // given to Liam meanwhile
+    const changed = { success: false, error: "Someone else changed this appointment since you opened it, so nothing was saved. Refresh the page and try again." };
+    expect(await updateAppointment("a1", { clientId: "c1", services: [{ serviceId: "sv1", staffId: "emma" }], startTime: AT, notes: "x" })).toEqual(changed);
+    expect(await rescheduleAppointment("a1", { startTime: new Date("2027-01-05T11:00:00Z"), staffId: "emma" })).toEqual(changed);
+    // Moved to another time meanwhile: the same
+    db.appointment.findUnique.mockResolvedValue({ startTime: new Date("2027-01-05T15:00:00Z"), pastStaffIds: [], services: [{ staffId: "emma", duration: 30 }] });
+    expect(await updateAppointment("a1", { clientId: "c1", services: [{ serviceId: "sv1", staffId: "emma" }], startTime: AT, notes: "x" })).toEqual(changed);
+    expect(db.appointment.update).not.toHaveBeenCalled();
   });
 
   it("says who is off, and saves nothing, when time off was saved for them while the booking was being saved", async () => {
@@ -97,7 +109,7 @@ describe("holding each person's place at the branch while a booking is saved", (
     mockHold.mockRejectedValueOnce(new StaffGone());
     const result = await updateAppointmentStatus("a1", { status: "SCHEDULED" });
     expect(result).toEqual({ success: false, error: "Someone on this booking no longer works at this branch, so it can't be reopened. Book a new appointment with someone else instead." });
-    expect(mockHold).toHaveBeenCalledWith(db, ["emma"], "main", [expect.objectContaining({ staffId: "emma" })]);
+    expect(mockHold).toHaveBeenCalledWith(db, ["emma"], "main", [expect.objectContaining({ staffId: "emma" })], false); // time off only: its hours aren't checked again
   });
 
   it("won't reopen a booking on a day its person is now off", async () => {

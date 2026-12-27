@@ -203,7 +203,7 @@ describe("getUpcomingBookings", () => {
 });
 
 describe("reassignBooking", () => {
-  const input = { appointmentId: "a1", fromStaffId: "sara", toStaffId: "zoe" };
+  const input = { appointmentId: "a1", fromStaffId: "sara", toStaffId: "zoe", seenStart: AT.toISOString(), seenLines: ["s1"] }; // as the list showed it
   beforeEach((): void => {
     db.appointment.findFirst.mockResolvedValue({
       startTime: AT,
@@ -256,10 +256,16 @@ describe("reassignBooking", () => {
   it("moves nothing when the booking was moved since the list showed it (e.g. out of the days off being covered)", async () => {
     expect(await reassignBooking({ ...input, seenStart: "2027-01-04T10:00:00.000Z" })).toEqual({ success: false, error: "This booking has already changed. Refresh the list and try again." });
     expect(db.appointmentService.updateMany).not.toHaveBeenCalled();
-    expect((await reassignBooking({ ...input, seenStart: AT.toISOString(), seenLines: ["s1"] })).success).toBe(true); // as shown (same time, same services): moved
+    expect((await reassignBooking(input)).success).toBe(true); // as shown (same time, same services): moved
     // Same time, but its services were changed since: the lines the list showed aren't the ones there now
     db.appointmentService.updateMany.mockClear();
-    expect(await reassignBooking({ ...input, seenStart: AT.toISOString(), seenLines: ["old-line"] })).toEqual({ success: false, error: "This booking has already changed. Refresh the list and try again." });
+    expect(await reassignBooking({ ...input, seenLines: ["old-line"] })).toEqual({ success: false, error: "This booking has already changed. Refresh the list and try again." });
+    expect(db.appointmentService.updateMany).not.toHaveBeenCalled();
+  });
+
+  it("refuses a request that doesn't say how the list showed the booking (nothing to check it against)", async () => {
+    const { seenStart: _s, seenLines: _l, ...bare } = input;
+    expect(await reassignBooking(bare as typeof input)).toEqual({ success: false, error: "Invalid request" });
     expect(db.appointmentService.updateMany).not.toHaveBeenCalled();
   });
 
@@ -372,7 +378,7 @@ describe("working hours when reassigning", () => {
     db.appointment.findFirst.mockResolvedValue({ startTime: AT, pastStaffIds: [], services: [{ id: "s1", staffId: "sara", duration: 30, active: true }] });
     db.userSalon.findFirst.mockResolvedValue({ isServiceProvider: true, user: { firstName: "Zoe", lastName: "Smith" } });
     db.schedule.findMany.mockResolvedValue(zoeAfternoons);
-    expect(await reassignBooking({ appointmentId: "a1", fromStaffId: "sara", toStaffId: "zoe" })).toEqual({
+    expect(await reassignBooking({ appointmentId: "a1", fromStaffId: "sara", toStaffId: "zoe", seenStart: AT.toISOString(), seenLines: ["s1"] })).toEqual({
       success: false,
       error: "Zoe Smith isn't working at that time (Zoe works 12:00 PM–6:00 PM on Tuesdays).",
     });

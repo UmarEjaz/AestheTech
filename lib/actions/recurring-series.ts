@@ -3,10 +3,10 @@
 import { revalidatePath } from "next/cache";
 import { prisma } from "@/lib/prisma";
 import { worksCheckFor, type WorksCheck } from "@/lib/staff-hours";
-import { holdStaffAtBranch, pastStaffNow, StaffAway, StaffGone, verifyStaffProviders } from "@/lib/staff-providers";
+import { bookingNow, holdStaffAtBranch, sameSlices, StaffAway, StaffGone, verifyStaffProviders } from "@/lib/staff-providers";
 import { putSeriesBack } from "@/lib/series-staff-rollback";
 import { sameOrganizationAs } from "@/lib/org-scope";
-import { busySegments, hasSegmentConflict, isOverlapConstraintError, type Segment } from "@/lib/appointment-segments";
+import { busySegments, computeSegments, hasSegmentConflict, isOverlapConstraintError, type Segment } from "@/lib/appointment-segments";
 import { checkAuth } from "@/lib/auth-helpers";
 import {
   recurringAppointmentSchema,
@@ -116,20 +116,21 @@ const busyIn = (rows: { startTime: Date; services: { staffId: string; duration: 
 /** Bookings running into this day (its buffer included), not only those starting on it: none lasts over a day. */
 const overlapsDay = (dayStart: Date, dayEnd: Date): Prisma.AppointmentWhereInput => ({ startTime: { gte: new Date(dayStart.getTime() - 86_400_000), lt: dayEnd }, OR: [{ endTime: { gt: dayStart } }, { services: { some: { segmentEnd: { gt: dayStart } } } }] });
 const OFF_HOURS_REASON = "Staff member isn't working then";
-const GONE = "The staff member no longer works at this branch";
-// Saves one occurrence, holding its provider's place at the branch meanwhile (see holdStaffAtBranch). Null when saved, else why that
-// date is skipped: the database refused a double-booking made since the check, or the provider was removed from the branch meanwhile
-// The person was removed from the branch while a new series was being saved: every later date would fail too, so none is kept,
-// except a date already given to someone else meanwhile (that was confirmed to whoever moved it), and the series with it
-const dropNewSeries = (id: string, staffId: string): Promise<{ success: false; error: string }> => prisma.$transaction(async (tx) => {
-  await tx.appointment.deleteMany({ where: { seriesId: id, OR: [{ NOT: { pastStaffIds: { has: staffId } } }, { services: { some: { staffId } } }] } }); // kept: given away, and not back with them
+const GONE = "The staff member no longer works at this branch"; class DateChanged extends Error {} // a date changed since the series was read (e.g. given to someone else): skipped, not moved
+// Its person can't be booked here any more (removed, account switched off) mid-save: it stops; dates saved stay (others may have edited them)
+const stopNewSeries = (id: string, userId: string, pattern: string, endType: string): Promise<{ success: false; error: string }> => prisma.$transaction(async (tx) => {
   const kept = await tx.appointment.count({ where: { seriesId: id } });
-  await (kept === 0 ? tx.recurringAppointmentSeries.delete({ where: { id } }) : tx.recurringAppointmentSeries.update({ where: { id }, data: { occurrencesCreated: kept } })); // kept: counted, as a finished save would
-  return kept;
-}).then((kept) => ({ success: false, error: `The staff member was removed from this branch while the series was being saved, so ${kept === 0 ? "nothing was saved" : `only ${kept === 1 ? "the date" : `the ${kept} dates`} already given to someone else ${kept === 1 ? "was" : "were"} kept`}. Refresh the page and pick someone else.` }));
+  await (kept === 0 ? tx.recurringAppointmentSeries.delete({ where: { id } }) : tx.recurringAppointmentSeries.update({ where: { id }, data: { occurrencesCreated: kept } }));
+  if (kept > 0) await tx.recurringSeriesAuditLog.create({ data: { seriesId: id, action: "CREATED", performedBy: userId, changes: { pattern, endType, appointmentsCreated: kept, stoppedEarly: true } } }); return kept; // logged with them // counted, as a finished save would
+}).then((kept) => { if (kept > 0) { revalidatePath("/dashboard/appointments"); revalidatePath("/dashboard/clients"); } // kept dates: shown straight away
+  return { success: false, error: `The staff member can no longer be booked at this branch (removed from it, or their account switched off) while the series was being saved, so ${kept === 0 ? "nothing was saved" : `it stopped after ${kept === 1 ? "1 date, which was" : `${kept} dates, which were`} kept (any still with them can be given to someone else from their upcoming bookings)`}. Refresh the page and pick someone else.` };
+});
 const SERIES_STAFF_CHANGED = "Someone else changed this series' staff member just now, so nothing was saved. Refresh the page and try again.";
+const serviceSlice = (staffId: string, start: Date, end: Date, bufferMinutes: number): Segment => ({ staffId, startMs: start.getTime(), endMs: Math.max(start.getTime(), end.getTime() - bufferMinutes * 60_000) }); // the service's own time, not the buffer (it may run into the next day)
+// Saves one occurrence, holding its provider's place at the branch meanwhile (see holdStaffAtBranch). Null when saved, else why that
+// date is skipped: the database refused a double-booking made since the check, or the provider can't be booked (or is off) then
 const saved = (salonId: string, slices: Segment[], write: (tx: Prisma.TransactionClient) => Promise<unknown>): Promise<string | null> => // slices: who, when (checked again for time off)
-  prisma.$transaction(async (tx) => { await holdStaffAtBranch(tx, slices.map((s) => s.staffId), salonId, slices); await write(tx); }).then(() => null, (e: unknown) => (isOverlapConstraintError(e) ? "Time slot conflict" : e instanceof StaffGone ? GONE : e instanceof StaffAway ? e.message : Promise.reject(e)));
+  prisma.$transaction(async (tx) => { await holdStaffAtBranch(tx, slices.map((s) => s.staffId), salonId, slices); await write(tx); }).then(() => null, (e: unknown) => (isOverlapConstraintError(e) ? "Time slot conflict" : e instanceof StaffGone ? GONE : e instanceof StaffAway ? e.message : e instanceof DateChanged ? "Changed since it was read" : Promise.reject(e)));
 
 // Log audit action
 async function logAuditAction(
@@ -281,7 +282,7 @@ export async function createRecurringSeries(
           continue;
         }
 
-        const skip = await saved(authResult.salonId, [{ staffId: altStaffId, startMs: altStartTime.getTime(), endMs: altEndTime.getTime() }], (tx) => tx.appointment.create({
+        const skip = await saved(authResult.salonId, [serviceSlice(altStaffId, altStartTime, altEndTime, validData.bufferMinutes ?? 0)], (tx) => tx.appointment.create({
           data: {
             salonId: authResult.salonId,
             clientId: validData.clientId,
@@ -306,7 +307,7 @@ export async function createRecurringSeries(
               }],
             },
           },
-        })); if (skip === GONE && altStaffId === validData.staffId) return dropNewSeries(series.id, validData.staffId); // the series' own person gone: keep none
+        })); if (skip === GONE && altStaffId === validData.staffId) return stopNewSeries(series.id, authResult.userId, validData.pattern, validData.endType); // the series' own person gone: stop
         if (skip) { skippedDates.push({ date: formatInTz(date, "MMM d, yyyy", tz), reason: skip }); continue; } // another person gone: only this date
         createdCount++;
         continue;
@@ -328,7 +329,7 @@ export async function createRecurringSeries(
         continue;
       }
 
-      const skip = await saved(authResult.salonId, [{ staffId: validData.staffId, startMs: startTime.getTime(), endMs: endTime.getTime() }], (tx) => tx.appointment.create({
+      const skip = await saved(authResult.salonId, [serviceSlice(validData.staffId, startTime, endTime, validData.bufferMinutes ?? 0)], (tx) => tx.appointment.create({
         data: {
           salonId: authResult.salonId,
           clientId: validData.clientId,
@@ -353,7 +354,7 @@ export async function createRecurringSeries(
             }],
           },
         },
-      })); if (skip === GONE) return dropNewSeries(series.id, validData.staffId); if (skip) { skippedDates.push({ date: formatInTz(date, "MMM d, yyyy", tz), reason: skip }); continue; }
+      })); if (skip === GONE) return stopNewSeries(series.id, authResult.userId, validData.pattern, validData.endType); if (skip) { skippedDates.push({ date: formatInTz(date, "MMM d, yyyy", tz), reason: skip }); continue; }
       createdCount++;
     }
 
@@ -498,7 +499,7 @@ export async function updateRecurringSeries(
     }
 
     // A new person only over the one it was read with: someone else's choice made since isn't overwritten
-    staffGuarded = Boolean(changes.staffId);
+    staffGuarded = Boolean(changes.staffId) || staffWas !== undefined; // also when only checked against: a change since isn't saved over
     const updatedSeries = await prisma.recurringAppointmentSeries.update({ where: { id: seriesId, ...(staffGuarded ? { staffId: series.staffId } : {}) }, data: updateData, include: recurringSeriesInclude });
     if (Object.keys(changes).length > 0) await logAuditAction(seriesId, "UPDATED", authResult.userId, changes);
 
@@ -623,10 +624,10 @@ export async function updateSeriesAppointments(
       if (Object.keys(appointmentUpdateData).length > 0) {
         // Moving it (another person or time): each part's person held and checked again for time off; a notes-only change holds no one
         const moving = appointmentUpdateData.services ? parts.map((pt) => ({ staffId: pt.staffId, startMs: pt.start.getTime(), endMs: Math.min(pt.end.getTime(), pt.start.getTime() + pt.duration * 60_000) })) : [];
-        const skip = await saved(authResult.salonId, moving, async (tx) => tx.appointment.update({
-          where: { id: appointment.id }, // with who had it (so it can be given back), as it is now: it may have been reassigned since it was read
-          data: { ...appointmentUpdateData, ...(staffChanging && appointmentUpdateData.services && { pastStaffIds: (await pastStaffNow(tx, appointment.id, [targetStaffId])) ?? undefined }) },
-        })); if (skip === GONE && staffChanging) { gone = true; break; } // the person picked was found removed: stop here (the changes saved stay); else only this date (its person can't be booked) is skipped
+        const skip = await saved(authResult.salonId, moving, async (tx) => { // as it is now: moved since it was read (e.g. given to someone else), skipped
+          const now = await bookingNow(tx, appointment.id, [targetStaffId]); if (appointmentUpdateData.services && (!now || !sameSlices(now.slices, computeSegments(appointment.startTime.getTime(), appointment.services)))) throw new DateChanged();
+          return tx.appointment.update({ where: { id: appointment.id }, data: { ...appointmentUpdateData, ...(staffChanging && appointmentUpdateData.services && { pastStaffIds: now?.pastStaffIds ?? undefined }) } }); // with who had it, so it can be given back
+        }); if (skip === GONE && staffChanging) { gone = true; break; } // the person picked was found removed: stop here (the changes saved stay); else only this date (its person can't be booked) is skipped
         if (skip) { skippedDueToConflict.push(formatInTz(appointment.startTime, "MMM d, yyyy", tz)); continue; }
         updatedCount++;
       }
@@ -953,7 +954,7 @@ export async function extendSeries(
         continue;
       }
 
-      const skip = await saved(series.salonId, [{ staffId: series.staffId, startMs: startTime.getTime(), endMs: endTime.getTime() }], (tx) => tx.appointment.create({
+      const skip = await saved(series.salonId, [serviceSlice(series.staffId, startTime, endTime, series.bufferMinutes)], (tx) => tx.appointment.create({
         data: {
           salonId: series.salonId,
           clientId: series.clientId,

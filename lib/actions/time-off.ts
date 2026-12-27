@@ -8,7 +8,7 @@ import { checkAuth } from "@/lib/auth-helpers";
 import { hasPermission } from "@/lib/permissions";
 import { loadOrg, lockStaffPlaces } from "@/lib/branch-authority";
 import { activeMemberAt } from "@/lib/bookable-staff";
-import { lockStaffSchedule } from "@/lib/schedule-conflicts";
+import { lockStaffHours } from "@/lib/schedule-conflicts";
 import { isModuleEnabled } from "@/lib/actions/modules";
 import { formatDateOnly, formatInTz } from "@/lib/utils/timezone";
 import type { ActionResult } from "@/lib/types";
@@ -131,14 +131,12 @@ export async function addTimeOff(input: { staffId: string; from: string; to: str
       if (refusal) return { clash: null, row: null, refusal };
       const stillHere = await tx.userSalon.findFirst({ where: { userId: staffId, ...activeMemberAt(salonId) }, select: { id: true } }); // as held
       if (!stillHere) return { clash: null, row: null, refusal: "Staff member not found or inactive" };
-      await lockStaffSchedule(tx, staffId);
+      await lockStaffHours(tx, staffId); // and their account row: a booking being saved for them meanwhile finishes first, or is checked again
       const clash = await tx.timeOff.findFirst({
         where: { staffId, salon: sameOrganizationAs(salonId), startDate: { lte: asDate(to) }, endDate: { gte: asDate(from) } },
         select: { startDate: true, endDate: true },
       });
       if (clash) return { clash, row: null, refusal: null };
-      // Written with it: a booking being saved for them meanwhile (it holds this row) finishes first, or is checked again
-      await tx.$executeRaw`UPDATE users SET "updatedAt" = now() WHERE id = ${staffId}`;
       const row = await tx.timeOff.create({
         data: { salonId, staffId, startDate: asDate(from), endDate: asDate(to), reason, createdById: authResult.userId },
         select: { id: true, createdAt: true, createdBy: { select: { firstName: true, lastName: true } } },

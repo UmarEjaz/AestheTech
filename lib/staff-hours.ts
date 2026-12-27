@@ -160,13 +160,21 @@ export const changedSlices = (segs: Segment[], unchanged: Segment[] = []): Segme
  * checked again: the booking was already theirs, like an edit that keeps them at the same time.
  */
 export async function timeOffRefusal(salonId: string, segs: Segment[], db: Prisma.TransactionClient = prisma): Promise<string | null> {
+  return refusalIn(salonId, segs, db, false);
+}
+
+/**
+ * Read through `db` (inside a booking's save): someone off then, or, with `hoursToo`, not working then by their
+ * weekly hours, as staffHoursRefusal checks before the save. Null when everyone can take their slice.
+ */
+export async function refusalIn(salonId: string, segs: Segment[], db: Prisma.TransactionClient, hoursToo: boolean): Promise<string | null> {
   if (segs.length === 0) return null;
   const [settings, hours] = await Promise.all([
     db.settings.findFirst({ where: { salonId }, select: { timezone: true } }),
     loadStaffHours(salonId, segs.map((s) => s.staffId), Math.min(...segs.map((s) => s.startMs)), db),
   ]);
   const tz = settings?.timezone || "UTC";
-  const away = segs.find((s) => dayOff(hours, s, tz));
+  const away = segs.find((s) => (hoursToo ? !worksDuring(hours, s, tz) : dayOff(hours, s, tz)));
   return away ? offHoursMessage(await fullName(away.staffId, db), hours, away, tz) : null;
 }
 

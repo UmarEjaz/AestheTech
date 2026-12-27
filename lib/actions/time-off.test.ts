@@ -17,7 +17,7 @@ const { db, mockCheckAuth, mockHasPermission, mockLogAudit, mockModuleOn, mockLo
   },
 }));
 vi.mock("server-only", () => ({}));
-vi.mock("@/lib/schedule-conflicts", () => ({ lockStaffSchedule: (...a: unknown[]) => mockLock(...a) }));
+vi.mock("@/lib/schedule-conflicts", () => ({ lockStaffHours: (...a: unknown[]) => mockLock(...a) }));
 vi.mock("@/lib/prisma", () => ({ prisma: db }));
 vi.mock("@/lib/auth-helpers", () => ({ checkAuth: (...a: unknown[]) => mockCheckAuth(...a) }));
 vi.mock("@/lib/permissions", () => ({ hasPermission: (...a: unknown[]) => mockHasPermission(...a) }));
@@ -56,11 +56,9 @@ describe("addTimeOff", () => {
     expect(await addTimeOff(input)).toEqual({ success: true, data: { id: "t1", from: "2026-12-24", to: "2026-12-26", reason: "Holiday", addedBy: "Sarah Johnson", addedAt: "2026-12-09T12:00:00.000Z" } });
     expect(db.timeOff.create.mock.calls[0][0].data).toEqual({ salonId: "main", staffId: "emma", startDate: d("2026-12-24"), endDate: d("2026-12-26"), reason: "Holiday", createdById: "me" });
     expect(db.userSalon.findFirst.mock.calls[0][0].where).toMatchObject({ userId: "emma", salonId: "main", isActive: true });
-    expect(mockLock).toHaveBeenCalledWith(db, "emma"); // one save per person at a time, so two can't overlap
-    // Their account row is written with it: a booking being saved for them (which holds that row) finishes first or is checked again
-    const [sql, id] = db.$executeRaw.mock.calls[0] as unknown as [TemplateStringsArray, string];
-    expect([sql.join("?"), id]).toEqual(['UPDATE users SET "updatedAt" = now() WHERE id = ?', "emma"]);
-    expect(db.$executeRaw.mock.invocationCallOrder[0]).toBeLessThan(db.timeOff.create.mock.invocationCallOrder[0]);
+    // One save per person at a time, with their account row written (a booking being saved for them finishes first or is checked again)
+    expect(mockLock).toHaveBeenCalledWith(db, "emma");
+    expect(mockLock.mock.invocationCallOrder[0]).toBeLessThan(db.timeOff.create.mock.invocationCallOrder[0]);
     expect(mockLogAudit).toHaveBeenCalledWith(expect.objectContaining({ action: "TIME_OFF_ADDED", salonId: "main", details: { staffId: "emma", from: "2026-12-24", to: "2026-12-26", reason: "Holiday" } }));
   });
 

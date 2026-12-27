@@ -2,8 +2,9 @@ import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 
 // Repeat bookings follow the same "who can be booked here" rule as single bookings: the person must work at
 // this branch and take bookings here (verifyStaffProviders), for a new series, a change of staff, and extending.
-const { db, mockVerify, mockWorks, mockHold, mockPastNow } = vi.hoisted(() => ({
-  mockPastNow: vi.fn(async (): Promise<string[] | null> => null), // who had a booking, worked out inside its save
+const { db, mockVerify, mockWorks, mockHold, mockNow, mockSame } = vi.hoisted(() => ({
+  mockNow: vi.fn(async (): Promise<{ pastStaffIds: string[] | null; slices: object[] } | null> => ({ pastStaffIds: null, slices: [] })), // a booking as it is inside its save
+  mockSame: vi.fn((..._a: unknown[]): boolean => true), // ...unchanged since it was read
   mockVerify: vi.fn(),
   mockHold: vi.fn(async () => undefined), // each date's save holds its provider's place at the branch
   mockWorks: Object.assign(vi.fn(async () => true), { why: vi.fn(async (): Promise<string | null> => null) }),
@@ -22,7 +23,7 @@ const { db, mockVerify, mockWorks, mockHold, mockPastNow } = vi.hoisted(() => ({
 }));
 vi.mock("server-only", () => ({}));
 vi.mock("@/lib/prisma", () => ({ prisma: db }));
-vi.mock("@/lib/staff-providers", () => ({ verifyStaffProviders: (...a: unknown[]) => mockVerify(...a), holdStaffAtBranch: (...a: unknown[]) => mockHold(...(a as [])), pastStaffNow: (...a: unknown[]) => mockPastNow(...(a as [])), StaffAway: class extends Error {}, StaffGone: class extends Error { constructor() { super("Someone on this booking no longer works at this branch. Refresh the page and pick someone else."); } } }));
+vi.mock("@/lib/staff-providers", () => ({ verifyStaffProviders: (...a: unknown[]) => mockVerify(...a), holdStaffAtBranch: (...a: unknown[]) => mockHold(...(a as [])), bookingNow: (...a: unknown[]) => mockNow(...(a as [])), sameSlices: (...a: unknown[]) => mockSame(...(a as [])), StaffAway: class extends Error {}, StaffGone: class extends Error { constructor() { super("Someone on this booking no longer works at this branch. Refresh the page and pick someone else."); } } }));
 vi.mock("@/lib/auth-helpers", () => ({ checkAuth: vi.fn(async () => ({ userId: "me", role: "admin", roleId: "admin", salonId: "main", isSuperAdmin: false })) }));
 vi.mock("@/lib/actions/settings", () => ({ getTimezone: vi.fn(async () => "UTC") }));
 vi.mock("./branch", () => ({ getOrganizationSalonIds: vi.fn(async () => ["main"]) }));
@@ -72,6 +73,11 @@ describe("repeat bookings and who can be booked", () => {
     db.recurringAppointmentSeries.update.mockRejectedValueOnce(new Prisma.PrismaClientKnownRequestError("not found", { code: "P2025", clientVersion: "x" }));
     expect(await updateRecurringSeries("s1", { staffId: "liam" })).toEqual(changed);
     expect(db.recurringAppointmentSeries.update.mock.calls[0][0].where).toEqual({ id: "s1", staffId: "zoe" });
+    // Only the time changing, but checked against Emma: the write still lands only over Emma
+    db.recurringAppointmentSeries.findFirst.mockResolvedValue({ id: "s1", staffId: "emma", isActive: true, bufferMinutes: 0, timeOfDay: "10:00" });
+    db.recurringAppointmentSeries.update.mockRejectedValueOnce(new Prisma.PrismaClientKnownRequestError("not found", { code: "P2025", clientVersion: "x" }));
+    expect(await updateRecurringSeries("s1", { timeOfDay: "15:00" }, "emma")).toEqual(changed);
+    expect(db.recurringAppointmentSeries.update.mock.calls[1][0].where).toEqual({ id: "s1", staffId: "emma" });
   });
 
   it("when the person is found removed partway through extending, counts the dates already added and says so", async () => {
@@ -100,29 +106,40 @@ describe("repeat bookings and who can be booked", () => {
   });
 });
 
-describe("a new series whose person is removed from the branch while it's being saved", () => {
-  it("keeps none of it and says so, since every later date would fail too", async () => {
+describe("a new series whose person can no longer be booked at the branch while it's being saved", () => {
+  const input = { clientId: "c1", serviceId: "sv1", staffId: "emma", pattern: "WEEKLY", timeOfDay: "10:00", dayOfWeek: 2, startDate: new Date("2027-01-01T00:00:00Z"), endType: "AFTER_COUNT", endAfterCount: 4 };
+
+  it("stops there, takes the series away when nothing was saved, and says so", async () => {
     mockVerify.mockResolvedValue({ ok: true });
     db.recurringAppointmentSeries.create.mockResolvedValue({ id: "new" });
-    mockHold.mockResolvedValueOnce(undefined).mockRejectedValueOnce(new (await import("@/lib/staff-providers")).StaffGone());
-    const input = { clientId: "c1", serviceId: "sv1", staffId: "emma", pattern: "WEEKLY", timeOfDay: "10:00", dayOfWeek: 2, startDate: new Date("2027-01-01T00:00:00Z"), endType: "AFTER_COUNT", endAfterCount: 4 };
+    mockHold.mockRejectedValueOnce(new (await import("@/lib/staff-providers")).StaffGone());
     const result = await createRecurringSeries(input as Parameters<typeof createRecurringSeries>[0]);
-    expect(result).toEqual({ success: false, error: expect.stringContaining("was removed from this branch while the series was being saved, so nothing was saved") });
-    expect(db.appointment.create).toHaveBeenCalledTimes(1); // the first date was saved before they were removed...
-    expect(db.appointment.deleteMany).toHaveBeenCalledWith({ where: { seriesId: "new", OR: [{ NOT: { pastStaffIds: { has: "emma" } } }, { services: { some: { staffId: "emma" } } }] } }); // ...and is taken away again, with the series
+    expect(result).toEqual({ success: false, error: "The staff member can no longer be booked at this branch (removed from it, or their account switched off) while the series was being saved, so nothing was saved. Refresh the page and pick someone else." });
     expect(db.recurringAppointmentSeries.delete).toHaveBeenCalledWith({ where: { id: "new" } });
   });
 
-  it("keeps a date someone gave to another person meanwhile (they were told it moved), with the series, and says so", async () => {
+  it("keeps the dates already saved (others may have edited them, or booked one with someone else), counted on the series", async () => {
     mockVerify.mockResolvedValue({ ok: true });
     db.recurringAppointmentSeries.create.mockResolvedValue({ id: "new" });
-    db.appointment.count.mockResolvedValueOnce(1); // the first date, given to Liam before Emma was removed
+    db.appointment.count.mockResolvedValueOnce(1); // the first date, saved before their account was switched off
     mockHold.mockResolvedValueOnce(undefined).mockRejectedValueOnce(new (await import("@/lib/staff-providers")).StaffGone());
-    const input = { clientId: "c1", serviceId: "sv1", staffId: "emma", pattern: "WEEKLY", timeOfDay: "10:00", dayOfWeek: 2, startDate: new Date("2027-01-01T00:00:00Z"), endType: "AFTER_COUNT", endAfterCount: 4 };
     const result = await createRecurringSeries(input as Parameters<typeof createRecurringSeries>[0]);
-    expect(result).toEqual({ success: false, error: "The staff member was removed from this branch while the series was being saved, so only the date already given to someone else was kept. Refresh the page and pick someone else." });
+    expect(result).toEqual({ success: false, error: "The staff member can no longer be booked at this branch (removed from it, or their account switched off) while the series was being saved, so it stopped after 1 date, which was kept (any still with them can be given to someone else from their upcoming bookings). Refresh the page and pick someone else." });
+    expect(db.appointment.create).toHaveBeenCalledTimes(1);
+    expect(db.appointment.deleteMany).not.toHaveBeenCalled(); // nothing already saved is taken away
     expect(db.recurringAppointmentSeries.delete).not.toHaveBeenCalled();
     expect(db.recurringAppointmentSeries.update).toHaveBeenCalledWith({ where: { id: "new" }, data: { occurrencesCreated: 1 } }); // counted, so extending it stops at its limit
+    // Kept, so logged as created and shown straight away
+    expect(db.recurringSeriesAuditLog.create).toHaveBeenCalledWith({ data: expect.objectContaining({ seriesId: "new", action: "CREATED", changes: expect.objectContaining({ appointmentsCreated: 1, stoppedEarly: true }) }) });
+    expect((await import("next/cache")).revalidatePath).toHaveBeenCalledWith("/dashboard/appointments");
+  });
+
+  it("checks each date's service time against time off in the save, not its tidy-up buffer (which may run into the next day)", async () => {
+    mockVerify.mockResolvedValue({ ok: true });
+    db.recurringAppointmentSeries.create.mockResolvedValue({ id: "new" });
+    await createRecurringSeries({ ...input, bufferMinutes: 30, endAfterCount: 1 } as Parameters<typeof createRecurringSeries>[0]);
+    const [, , , [slice]] = mockHold.mock.calls[0] as unknown as [unknown, unknown, unknown, { startMs: number; endMs: number }[]];
+    expect(slice.endMs - slice.startMs).toBe(30 * 60_000); // the 30-minute service, without the 30-minute buffer
   });
 
   it("drops it too when the alternative for a date is the series' own person, who was removed", async () => {
@@ -158,11 +175,11 @@ describe("moving a series' coming bookings to someone else", () => {
     const appt = (id: string, staffId: string): object => ({ id, startTime: at, endTime: new Date(at.getTime() + 1_800_000), pastStaffIds: [], services: [{ staffId, duration: 30 }] });
     db.recurringAppointmentSeries.findFirst.mockResolvedValue({ id: "s1", staffId: "emma", isActive: true, bufferMinutes: 0, appointments: [appt("a1", "emma"), appt("a2", "liam")], exceptions: [], service: { duration: 30, price: 20 } });
     db.recurringAppointmentSeries.update.mockResolvedValue({});
-    mockPastNow.mockResolvedValueOnce(["emma"]);
+    mockNow.mockResolvedValueOnce({ pastStaffIds: ["emma"], slices: [] });
     expect((await updateSeriesAppointments("s1", { staffId: "liam" })).success).toBe(true);
     expect(db.appointment.update).toHaveBeenCalledTimes(1);
     expect(db.appointment.update).toHaveBeenCalledWith({ where: { id: "a1" }, data: expect.objectContaining({ pastStaffIds: ["emma"] }) });
-    expect(mockPastNow).toHaveBeenCalledWith(db, "a1", ["liam"]); // worked out inside the save, as the booking is then
+    expect(mockNow).toHaveBeenCalledWith(db, "a1", ["liam"]); // worked out inside the save, as the booking is then
     // Whether the new person is free is checked at every branch of the organization
     expect((db.appointment.findMany.mock.calls as unknown as [{ where: { salon: { OR: object[] } } }][])[0][0].where.salon.OR).toEqual(expect.arrayContaining([{ id: "main" }]));
   });
@@ -231,6 +248,20 @@ describe("moving a series' coming bookings to someone else", () => {
     expect(result.success).toBe(true);
     expect(db.appointment.update).toHaveBeenCalledTimes(2); // the second date still moved
     expect(JSON.stringify(result)).toContain("Jan 5, 2027");
+  });
+
+  it("skips a date given to someone else since the series was read, rather than moving them to a time it never checked", async () => {
+    mockVerify.mockResolvedValue({ ok: true });
+    const at = new Date("2027-01-05T10:00:00Z");
+    db.recurringAppointmentSeries.findFirst.mockResolvedValue({ id: "s1", staffId: "emma", isActive: true, bufferMinutes: 0, appointments: [{ id: "a1", startTime: at, endTime: new Date(at.getTime() + 1_800_000), pastStaffIds: [], services: [{ id: "x1", staffId: "emma", duration: 30 }] }], exceptions: [], service: { duration: 30, price: 20 } });
+    mockSame.mockReturnValueOnce(false); // read as Emma's; given to Liam meanwhile
+    expect(await updateSeriesAppointments("s1", { timeOfDay: "15:00" })).toMatchObject({ success: true, data: { updatedCount: 0, skippedDueToConflict: ["Jan 5, 2027"] } });
+    expect(db.appointment.update).not.toHaveBeenCalled();
+    expect(mockSame.mock.calls[0][1]).toEqual([{ staffId: "emma", startMs: at.getTime(), endMs: at.getTime() + 1_800_000 }]); // against the date as the series read it
+    // Only the notes changing: saved even so (nobody is moved)
+    mockSame.mockReturnValueOnce(false);
+    expect(await updateSeriesAppointments("s1", { notes: "Bring photos" })).toMatchObject({ success: true, data: { updatedCount: 1 } });
+    expect(db.appointment.update).toHaveBeenCalledWith({ where: { id: "a1" }, data: { notes: "Bring photos" } });
   });
 
   it("moving only the time holds the series' person too, and checks that new time against their time off inside the save", async () => {

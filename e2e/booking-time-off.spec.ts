@@ -3,8 +3,8 @@ import { config as loadEnv } from "dotenv";
 import { PrismaClient } from "@prisma/client";
 import { login, futureWeekdayNoonUtc, clickUntil } from "./helpers";
 
-// Live end-to-end test: someone on time off can't be booked that day, and the form says why (with the
-// reason). Once the time off is removed, that refusal goes away. Needs the dev server on :3001 and
+// Live end-to-end test: someone on time off can't be booked that day, and the form says who and when (not
+// why: the reason shows only to those who may see staff time off). Once the time off is removed, that refusal goes away. Needs the dev server on :3001 and
 // a seeded database (`npm run db:seed`).
 
 loadEnv();
@@ -45,7 +45,7 @@ test.afterAll(async () => {
 });
 
 test.describe("Booking — time off", () => {
-  test("refuses someone on time off that day, says why, and stops once the time off is gone", async ({ page }) => {
+  test("refuses someone on time off that day, says who and when, and stops once the time off is gone", async ({ page }) => {
     await login(page);
     await page.goto(`/dashboard/appointments/new?startTime=${encodeURIComponent(bookDay.toISOString())}`, { waitUntil: "domcontentloaded" });
     await expect(page.getByText("Search or add a client")).toBeVisible();
@@ -79,11 +79,12 @@ test.describe("Booking — time off", () => {
     });
     timeOffId = created.id;
 
-    // A time inside opening hours is refused, naming the person and the reason
+    // A time inside opening hours is refused, naming the person and the day, but not the reason
     await page.locator("#custom-time-toggle").click();
     const timeInput = page.getByLabel("Custom start time");
     await timeInput.fill(inHours);
-    await expect(page.getByText(new RegExp(`is off on .*\\(E2E holiday\\)`)).first()).toBeVisible();
+    await expect(page.getByText(new RegExp(`${staffName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")} is off on \\w{3} \\d{1,2} \\w{3}\\.`)).first()).toBeVisible();
+    await expect(page.getByText(/E2E holiday/)).toHaveCount(0);
     await expect(page.getByText(/This time is available/i)).toHaveCount(0);
 
     // Remove the time off and check again: the same time is now free
