@@ -54,6 +54,20 @@ describe("holdStaffAtBranch: a booking's people still work at the branch while i
     expect(tx.timeOff.findMany).not.toHaveBeenCalled();
   });
 
+  it("reads their weekly hours through this save too, so hours narrowed just before it are seen; a reopened booking checks time off only", async () => {
+    const tx = {
+      ...txWith([{ userId: "emma" }]),
+      settings: { findFirst: vi.fn(async () => ({ timezone: "UTC" })) },
+      schedule: { findMany: vi.fn(async () => [{ staffId: "emma", dayOfWeek: 2, startTime: "12:00", endTime: "18:00", isAvailable: true }]) }, // Tuesdays from 12:00 now
+      timeOff: { findMany: vi.fn(async () => []) },
+      user: { findUnique: vi.fn(async () => ({ firstName: "Emma", lastName: "Wilson" })) },
+    };
+    const at = { staffId: "emma", startMs: Date.parse("2027-01-05T10:00:00Z"), endMs: Date.parse("2027-01-05T10:30:00Z") }; // Tue 10:00
+    await expect(holdStaffAtBranch(tx as never, ["emma"], "north", [at])).rejects.toThrow("Emma Wilson isn't working at that time (Emma works 12:00 PM–6:00 PM on Tuesdays).");
+    expect(tx.$queryRaw.mock.invocationCallOrder[0]).toBeLessThan(tx.schedule.findMany.mock.invocationCallOrder[0]); // after the hold
+    await expect(holdStaffAtBranch(tx as never, ["emma"], "north", [at], false)).resolves.toBeUndefined(); // reopened: theirs already, hours not checked again
+  });
+
   it("asks nothing when nobody changes", async () => {
     const tx = txWith([]);
     await holdStaffAtBranch(tx as never, [], "north");

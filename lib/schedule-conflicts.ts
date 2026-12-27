@@ -24,6 +24,16 @@ export async function lockStaffSchedule(tx: Prisma.TransactionClient, staffId: s
   await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${"staff-schedule"}), hashtext(${staffId}))`;
 }
 
+/**
+ * For a change to when someone works (their shifts, or time off): their shift lock, then their account row written.
+ * A booking being saved for them holds that row (holdStaffAtBranch), so this waits for it to finish, or, landing
+ * first, makes the booking wait and then check the new hours (a strict save is stopped and tried again).
+ */
+export async function lockStaffHours(tx: Prisma.TransactionClient, staffId: string): Promise<void> {
+  await lockStaffSchedule(tx, staffId);
+  await tx.$executeRaw`UPDATE users SET "updatedAt" = now() WHERE id = ${staffId}`;
+}
+
 interface WeeklyShift {
   dayOfWeek: number;
   startTime: string;
@@ -75,7 +85,7 @@ export async function checkScheduleConflictTx(
   excludeId?: string,
   isAvailable = true
 ): Promise<{ hasConflict: boolean; conflictWith?: string; at?: string }> {
-  await lockStaffSchedule(tx, staffId);
+  await lockStaffHours(tx, staffId);
   const here = await tx.settings.findUnique({ where: { salonId }, select: { timezone: true } });
   const saving = { dayOfWeek, startTime, endTime, tz: here?.timezone || "UTC" };
 

@@ -2,8 +2,8 @@ import "server-only";
 import { Prisma } from "@prisma/client";
 import { prisma } from "@/lib/prisma";
 import { activeMemberAt, bookableStaffAt, pastStaffAfter } from "@/lib/bookable-staff";
-import { timeOffRefusal } from "@/lib/staff-hours";
-import type { Segment } from "@/lib/appointment-segments";
+import { refusalIn } from "@/lib/staff-hours";
+import { computeSegments, type Segment } from "@/lib/appointment-segments";
 
 export const NOT_A_PROVIDER = "Staff member not found, inactive, or doesn't take bookings";
 
@@ -40,18 +40,19 @@ export class StaffGone extends Error {
  * removal (when the removal lands after a strict save started, the database stops that save and it is tried
  * again). A shared hold: bookings for the same person don't wait on each other.
  */
-export async function holdStaffAtBranch(tx: Prisma.TransactionClient, staffIds: string[], salonId: string, notOff: Segment[] = []): Promise<void> {
+export async function holdStaffAtBranch(tx: Prisma.TransactionClient, staffIds: string[], salonId: string, slices: Segment[] = [], hoursToo = true): Promise<void> {
   const ids = [...new Set(staffIds)];
   if (ids.length === 0) return;
-  // Their account too: switching it off, or saving time off for them (both write it), waits for this save or stops it
+  // Their account too: switching it off, or saving time off or hours for them (all write it), waits for this save or stops it
   const held = await tx.$queryRaw<{ userId: string }[]>`SELECT us."userId" FROM user_salons us JOIN users u ON u.id = us."userId" WHERE us."userId" IN (${Prisma.join(ids)}) AND us."salonId" = ${salonId} AND us."isActive" = true AND u."isActive" = true FOR SHARE`;
   if (held.length !== ids.length) throw new StaffGone();
-  // Held, so read through this save: time off saved before it is seen (one saved after waits for it)
-  const off = await timeOffRefusal(salonId, notOff, tx);
+  // Held, so read through this save: time off and hours saved before it are seen (one saved after waits for it).
+  // `slices`: the parts checked before the save (their service time); `hoursToo` false: time off only (a reopened booking)
+  const off = await refusalIn(salonId, slices, tx, hoursToo);
   if (off) throw new StaffAway(off);
 }
 
-/** One of the people is off then (time off saved while the booking was being made): the message says who and when. */
+/** One of the people is off, or not working, then (time off or hours saved while the booking was being made): the message says who and when. */
 export class StaffAway extends Error {}
 
 /**
@@ -59,7 +60,20 @@ export class StaffAway extends Error {}
  * so a reassignment that landed since it was read is counted, and one landing now waits. Null when nobody comes off it.
  */
 export async function pastStaffNow(tx: Prisma.TransactionClient, appointmentId: string, after: string[]): Promise<string[] | null> {
-  await tx.$queryRaw`SELECT 1 FROM appointments WHERE id = ${appointmentId} FOR UPDATE`;
-  const now = await tx.appointment.findUnique({ where: { id: appointmentId }, select: { pastStaffIds: true, services: { select: { staffId: true } } } });
-  return now ? pastStaffAfter(now.pastStaffIds, now.services.map((s) => s.staffId), after) : null;
+  return (await bookingNow(tx, appointmentId, after))?.pastStaffIds ?? null;
 }
+
+/**
+ * The booking as it stands inside the save (its row held first, so a change landing now waits): who has had it, as
+ * pastStaffNow, and its time and people, so an edit read before can tell whether someone else changed it since.
+ */
+export async function bookingNow(tx: Prisma.TransactionClient, appointmentId: string, after: string[]): Promise<{ pastStaffIds: string[] | null; slices: Segment[] } | null> {
+  await tx.$queryRaw`SELECT 1 FROM appointments WHERE id = ${appointmentId} FOR UPDATE`;
+  const now = await tx.appointment.findUnique({ where: { id: appointmentId }, select: { startTime: true, pastStaffIds: true, services: { orderBy: { order: "asc" }, select: { staffId: true, duration: true } } } });
+  if (!now) return null;
+  return { pastStaffIds: pastStaffAfter(now.pastStaffIds, now.services.map((s) => s.staffId), after), slices: computeSegments(now.startTime.getTime(), now.services) };
+}
+
+/** Same people at the same times, in the same order. */
+export const sameSlices = (a: Segment[], b: Segment[]): boolean =>
+  a.length === b.length && a.every((s, i) => s.staffId === b[i].staffId && s.startMs === b[i].startMs && s.endMs === b[i].endMs);

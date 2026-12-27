@@ -29,7 +29,7 @@ import { APPOINTMENT_NOT_FOUND, ActionResult, type DaysOff } from "@/lib/types";
 import { invalidateDashboardCache } from "@/lib/redis";
 import { getOrganizationSalonIds } from "./branch";
 import { bookableStaffAt, familiarStaffIds } from "@/lib/bookable-staff";
-import { holdStaffAtBranch, pastStaffNow, StaffAway, StaffGone, verifyStaffProviders } from "@/lib/staff-providers";
+import { bookingNow, holdStaffAtBranch, sameSlices, StaffAway, StaffGone, verifyStaffProviders } from "@/lib/staff-providers";
 import { busySegments, computeSegments, hasSegmentConflict, isOverlapConstraintError } from "@/lib/appointment-segments";
 import { sameOrganizationAs } from "@/lib/org-scope";
 import { changedSlices, loadStaffHours, offHoursRefusal, staffHoursRefusal, timeOffRefusal, worksDuring, type StaffHours } from "@/lib/staff-hours";
@@ -347,7 +347,7 @@ export async function createAppointment(
     await invalidateDashboardCache(authResult.salonId);
     return { success: true, data: serializeAppointment(appointment) };
   } catch (error) {
-    if (error instanceof StaffGone || error instanceof StaffAway) return { success: false, error: error.message }; // removed, or time off saved meanwhile
+    if (error instanceof StaffGone || error instanceof StaffAway) return { success: false, error: error.message }; // removed, or time off or hours saved meanwhile
     if (isOverlapConstraintError(error)) {
       return { success: false, error: "This time slot conflicts with another appointment" };
     }
@@ -431,7 +431,10 @@ export async function updateAppointment(
       if (await hasSegmentConflict(tx, authResult.salonId, segments, id)) {
         return { ok: false as const };
       }
-      const pastStaffIds = await pastStaffNow(tx, id, distinctStaffIds); // who had it, as it is now (it may have been reassigned since it was read)
+      // As it is now: changed by someone else since it was read (e.g. given to another person), nothing is saved over it
+      const now = await bookingNow(tx, id, distinctStaffIds);
+      if (!now || !sameSlices(now.slices, computeSegments(existing.startTime.getTime(), existing.services))) return { ok: false as const, changed: true as const };
+      const pastStaffIds = now.pastStaffIds; // who had it, with anyone this edit takes off it
       const appt = await tx.appointment.update({
         where: { id },
         data: {
@@ -465,7 +468,7 @@ export async function updateAppointment(
       return { ok: true as const, appt };
     });
     if (!outcome.ok) {
-      return { success: false, error: "This time slot conflicts with another appointment" };
+      return { success: false, error: "changed" in outcome ? BOOKING_CHANGED : "This time slot conflicts with another appointment" };
     }
     const appointment = outcome.appt;
 
@@ -483,7 +486,7 @@ export async function updateAppointment(
     await invalidateDashboardCache(authResult.salonId);
     return { success: true, data: serializeAppointment(appointment) };
   } catch (error) {
-    if (error instanceof StaffGone || error instanceof StaffAway) return { success: false, error: error.message }; // removed, or time off saved meanwhile
+    if (error instanceof StaffGone || error instanceof StaffAway) return { success: false, error: error.message }; // removed, or time off or hours saved meanwhile
     if (isOverlapConstraintError(error)) {
       return { success: false, error: "This time slot conflicts with another appointment" };
     }
@@ -560,7 +563,7 @@ export async function updateAppointmentStatus(
     // transaction (with retry). Flipping rows back to active also hits the DB exclusion constraint
     // as the final backstop.
     const outcome = await runSerializable(async (tx) => {
-      if (isReactivation) await holdStaffAtBranch(tx, existing.services.map((l) => l.staffId), authResult.salonId, computeSegments(existing.startTime.getTime(), existing.services));
+      if (isReactivation) await holdStaffAtBranch(tx, existing.services.map((l) => l.staffId), authResult.salonId, computeSegments(existing.startTime.getTime(), existing.services), false); // time off only, as checked before
       if (
         isReactivation &&
         (await hasSegmentConflict(
@@ -605,7 +608,7 @@ export async function updateAppointmentStatus(
     return { success: true, data: serializeAppointment(appointment) };
   } catch (error) {
     if (error instanceof StaffGone) return { success: false, error: "Someone on this booking no longer works at this branch, so it can't be reopened. Book a new appointment with someone else instead." };
-    if (error instanceof StaffAway) return { success: false, error: error.message }; // time off saved meanwhile
+    if (error instanceof StaffAway) return { success: false, error: error.message }; // time off or hours saved meanwhile
     if (isOverlapConstraintError(error)) {
       return {
         success: false,
@@ -689,7 +692,9 @@ export async function rescheduleAppointment(
       if (await hasSegmentConflict(tx, authResult.salonId, rescheduleSegments, id)) {
         return { ok: false as const };
       }
-      const pastStaffIds = await pastStaffNow(tx, id, rescheduleLines.map((l) => l.staffId)); // who had it, as it is now
+      const now = await bookingNow(tx, id, rescheduleLines.map((l) => l.staffId)); // as it is now: changed since it was read, not moved
+      if (!now || !sameSlices(now.slices, computeSegments(existing.startTime.getTime(), existing.services))) return { ok: false as const, changed: true as const };
+      const pastStaffIds = now.pastStaffIds;
       const appt = await tx.appointment.update({
         where: { id },
         data: {
@@ -712,7 +717,7 @@ export async function rescheduleAppointment(
       return { ok: true as const, appt };
     });
     if (!outcome.ok) {
-      return { success: false, error: "This time slot conflicts with another appointment" };
+      return { success: false, error: "changed" in outcome ? BOOKING_CHANGED : "This time slot conflicts with another appointment" };
     }
     const appointment = outcome.appt;
 
@@ -730,7 +735,7 @@ export async function rescheduleAppointment(
     await invalidateDashboardCache(authResult.salonId);
     return { success: true, data: serializeAppointment(appointment) };
   } catch (error) {
-    if (error instanceof StaffGone || error instanceof StaffAway) return { success: false, error: error.message }; // removed, or time off saved meanwhile
+    if (error instanceof StaffGone || error instanceof StaffAway) return { success: false, error: error.message }; // removed, or time off or hours saved meanwhile
     if (isOverlapConstraintError(error)) {
       return { success: false, error: "This time slot conflicts with another appointment" };
     }
@@ -1263,6 +1268,7 @@ export async function getStaffForAppointments(): Promise<ActionResult<{
   }
 }
 
+const BOOKING_CHANGED = "Someone else changed this appointment since you opened it, so nothing was saved. Refresh the page and try again.";
 type TimeOffRow = { startDate: Date; endDate: Date; reason: string | null; createdBy: { firstName: string; lastName: string } | null };
 // `why`: the reason only for those who may see someone's time off (Staff view); everyone else sees just the days
 const toDaysOff = (why: boolean) => (t: TimeOffRow): DaysOff => ({ from: t.startDate.toISOString().slice(0, 10), to: t.endDate.toISOString().slice(0, 10), reason: why ? t.reason : null, addedBy: t.createdBy && `${t.createdBy.firstName} ${t.createdBy.lastName}` });

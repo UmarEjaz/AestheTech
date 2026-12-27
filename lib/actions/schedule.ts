@@ -19,7 +19,7 @@ import { Prisma, ShiftType } from "@prisma/client";
 import { ActionResult } from "@/lib/types";
 import { logAudit } from "./audit";
 import { isModuleEnabled } from "./modules";
-import { DAY_NAMES, timeToMinutes, checkScheduleConflictTx, assertNoClashElsewhere, lockStaffSchedule, ScheduleRefusal, overlapRefusal, refusalText, shiftsOverlappingElsewhere } from "@/lib/schedule-conflicts";
+import { DAY_NAMES, timeToMinutes, checkScheduleConflictTx, assertNoClashElsewhere, lockStaffHours, ScheduleRefusal, overlapRefusal, refusalText, shiftsOverlappingElsewhere } from "@/lib/schedule-conflicts";
 
 // Include relations for schedule list
 const scheduleListInclude = Prisma.validator<Prisma.ScheduleInclude>()({
@@ -216,7 +216,7 @@ export async function updateSchedule(
     const schedule = await prisma.$transaction(async (tx) => {
       // Whose shift it is, then their lock, then the shift again: another save may have changed it meanwhile.
       const owner = await tx.schedule.findUnique({ where: { id, salonId: authResult.salonId }, select: { staffId: true } });
-      if (owner) await lockStaffSchedule(tx, owner.staffId);
+      if (owner) await lockStaffHours(tx, owner.staffId);
       const existing = await tx.schedule.findUnique({
         where: { id, salonId: authResult.salonId },
       });
@@ -287,7 +287,7 @@ export async function deleteSchedule(id: string): Promise<ActionResult<void>> {
   try {
     const schedule = await prisma.$transaction(async (tx) => {
       const row = await tx.schedule.findUniqueOrThrow({ where: { id, salonId: authResult.salonId }, select: { id: true, staffId: true, isAvailable: true } });
-      await lockStaffSchedule(tx, row.staffId); // two removals at once can't both pass the check below
+      await lockStaffHours(tx, row.staffId); // two removals at once can't both pass the check below
       const deleted = await tx.schedule.delete({
         where: { id, salonId: authResult.salonId },
         select: { staffId: true, dayOfWeek: true, startTime: true, endTime: true },
@@ -487,7 +487,7 @@ export async function setWeekSchedule(data: WeekScheduleFormData, forSalonId?: s
 
     const perms = await schedulePermissions(authResult);
     const createdSchedules = await prisma.$transaction(async (tx) => {
-      await lockStaffSchedule(tx, staffId); // first, before touching their shifts
+      await lockStaffHours(tx, staffId); // first, before touching their shifts
       await assertStillHere(tx, staffId, authResult.salonId);
       // Their week now, read under the lock: the check matches what's replaced, and it's the week the editor opened with
       const now = await tx.schedule.findMany({ where: { staffId, salonId: authResult.salonId }, select: { dayOfWeek: true, startTime: true, endTime: true, shiftType: true, isAvailable: true } });
@@ -569,7 +569,7 @@ export async function copySchedule(
     // Atomic delete + copy inside a transaction
     const perms = await schedulePermissions(authResult);
     const copiedSchedules = await prisma.$transaction(async (tx) => {
-      await lockStaffSchedule(tx, toStaffId); // first, before touching their shifts
+      await lockStaffHours(tx, toStaffId); // first, before touching their shifts
       await assertStillHere(tx, toStaffId, authResult.salonId);
       assertWeekSavePermitted(await tx.schedule.findMany({ where: { staffId: toStaffId, salonId: authResult.salonId }, select: { dayOfWeek: true } }), perms, sourceSchedules);
       await tx.schedule.deleteMany({
@@ -632,7 +632,7 @@ export async function reassignSchedule(
     const schedule = await prisma.$transaction(async (tx) => {
       // Whose shift it is, then their lock, then the shift again: another save may have changed it meanwhile.
       const owner = await tx.schedule.findUnique({ where: { id, salonId: authResult.salonId }, select: { staffId: true } });
-      if (owner) await lockStaffSchedule(tx, owner.staffId);
+      if (owner) await lockStaffHours(tx, owner.staffId);
       const existing = await tx.schedule.findUnique({
         where: { id, salonId: authResult.salonId },
       });
