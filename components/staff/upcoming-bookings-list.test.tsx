@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { describe, it, expect, vi, beforeAll, beforeEach } from "vitest";
-import { render, screen, fireEvent, waitFor } from "@testing-library/react";
+import { render, screen, fireEvent, waitFor, act } from "@testing-library/react";
 
 const mockUpcoming = vi.fn();
 const mockReassign = vi.fn();
@@ -117,6 +117,70 @@ describe("UpcomingBookingsList", () => {
     expect(mockUpcoming).toHaveBeenCalledTimes(1); // not read again
   });
 
+  it("says to check the connection when a reassignment didn't reach the server, and keeps the list as it is", async () => {
+    mockUpcoming.mockResolvedValue({ success: true, data: { total: 1, hasMore: false, items: [item(1)], reassignTo: [people[0]] } });
+    mockReassign.mockRejectedValue(new Error("offline"));
+    render(<UpcomingBookingsList userId="sara" salonId="south" timezone="UTC" onStatus={vi.fn()} />);
+    await openPicker("Reassign Client 1's booking");
+    fireEvent.click(screen.getByRole("option", { name: "Liam Brown" }));
+    await waitFor(() => expect(mockToast.error).toHaveBeenCalledWith("Couldn't reassign this booking. Check the connection and try again."));
+    await act(async () => { await new Promise((r) => setTimeout(r, 20)); }); // let any reload it might start begin
+    expect(mockUpcoming).toHaveBeenCalledTimes(1);
+  });
+
+  it("after a refusal, the list loads again and what was already reassigned stays ticked, in time order", async () => {
+    const first = { success: true, data: { total: 3, hasMore: false, items: [item(1), item(2), item(3)], reassignTo: [people[0]] } };
+    mockUpcoming.mockResolvedValueOnce(first).mockResolvedValue({ success: true, data: { total: 2, hasMore: false, items: [item(2), item(3)], reassignTo: [people[0]] } }); // 1 is Liam's now
+    mockReassign.mockResolvedValueOnce({ success: true, data: { toName: "Liam Brown" } }).mockResolvedValueOnce({ success: false, error: "Liam Brown is already booked at that time." });
+    const onStatus = vi.fn();
+    render(<UpcomingBookingsList userId="sara" salonId="south" timezone="UTC" onStatus={onStatus} />);
+    await openPicker("Reassign Client 1's booking");
+    fireEvent.click(screen.getByRole("option", { name: "Liam Brown" }));
+    expect(await screen.findByText(/Reassigned to Liam Brown/)).toBeTruthy();
+    await openPicker("Reassign Client 2's booking");
+    fireEvent.click(screen.getByRole("option", { name: "Liam Brown" }));
+    await waitFor(() => expect(mockUpcoming).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(onStatus).toHaveBeenLastCalledWith({ left: 2, canReassign: true }));
+    expect(screen.getByText(/Reassigned to Liam Brown/)).toBeTruthy(); // still ticked
+    expect(screen.getAllByText(/^Client \d · Haircut$/).map((e) => e.textContent)).toEqual(["Client 1 · Haircut", "Client 2 · Haircut", "Client 3 · Haircut"]);
+    // A reassignment after that counts only what's still listed as theirs
+    mockReassign.mockResolvedValueOnce({ success: true, data: { toName: "Liam Brown" } });
+    await openPicker("Reassign Client 3's booking");
+    fireEvent.click(screen.getByRole("option", { name: "Liam Brown" }));
+    await waitFor(() => expect(onStatus).toHaveBeenLastCalledWith({ left: 1, canReassign: true }));
+  });
+
+  it("after a refusal, one given back to them meanwhile isn't ticked, and another list (other dates) starts fresh", async () => {
+    const page = { success: true, data: { total: 2, hasMore: false, items: [item(1), item(2)], reassignTo: [people[0]] } };
+    mockUpcoming.mockResolvedValue(page); // 1 comes back as theirs on the reload
+    mockReassign.mockResolvedValueOnce({ success: true, data: { toName: "Liam Brown" } }).mockResolvedValueOnce({ success: false, error: "Liam Brown is already booked at that time." });
+    const { rerender } = render(<UpcomingBookingsList userId="sara" salonId="south" timezone="UTC" within={{ from: "2027-01-05", to: "2027-01-06" }} onStatus={vi.fn()} />);
+    await openPicker("Reassign Client 1's booking");
+    fireEvent.click(screen.getByRole("option", { name: "Liam Brown" }));
+    expect(await screen.findByText(/Reassigned to Liam Brown/)).toBeTruthy();
+    await openPicker("Reassign Client 2's booking");
+    fireEvent.click(screen.getByRole("option", { name: "Liam Brown" }));
+    await waitFor(() => expect(mockUpcoming).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(screen.queryByText(/Reassigned to/)).toBeNull()); // theirs again, so it can be reassigned
+    expect(await screen.findByRole("combobox", { name: "Reassign Client 1's booking" })).toBeTruthy();
+    // Tick one, get a refusal, then the dates change while its reload is still loading: the new list keeps no ticks
+    mockReassign.mockResolvedValueOnce({ success: true, data: { toName: "Liam Brown" } }).mockResolvedValueOnce({ success: false, error: "Liam Brown is already booked at that time." });
+    mockUpcoming.mockResolvedValue({ success: true, data: { total: 1, hasMore: false, items: [item(2)], reassignTo: [people[0]] } });
+    await openPicker("Reassign Client 1's booking");
+    fireEvent.click(screen.getByRole("option", { name: "Liam Brown" }));
+    expect(await screen.findByText(/Reassigned to Liam Brown/)).toBeTruthy();
+    let release = (): void => {};
+    mockUpcoming.mockImplementationOnce(() => new Promise((r) => { release = (): void => r(page); })); // the reload after the refusal, held open
+    await openPicker("Reassign Client 2's booking");
+    fireEvent.click(screen.getByRole("option", { name: "Liam Brown" }));
+    await waitFor(() => expect(mockUpcoming).toHaveBeenCalledTimes(3)); // that reload is under way...
+    rerender(<UpcomingBookingsList userId="sara" salonId="south" timezone="UTC" within={{ from: "2027-01-07", to: "2027-01-08" }} onStatus={vi.fn()} />);
+    await waitFor(() => expect(mockUpcoming).toHaveBeenLastCalledWith(expect.objectContaining({ within: { from: "2027-01-07", to: "2027-01-08" } }))); // ...when the dates change
+    await act(async () => { release(); await new Promise((r) => setTimeout(r, 20)); }); // the old reload's answer comes too late to count
+    expect(screen.queryByText(/Reassigned to/)).toBeNull();
+    expect(screen.queryByText("Client 1 · Haircut")).toBeNull();
+  });
+
   it("shows why a reassignment was refused, and says when no one else takes bookings", async () => {
     mockUpcoming.mockResolvedValue({ success: true, data: { total: 1, hasMore: false, items: [item(1)], reassignTo: [people[0]] } });
     mockReassign.mockResolvedValue({ success: false, error: "Liam Brown is already booked at that time." });
@@ -125,6 +189,7 @@ describe("UpcomingBookingsList", () => {
     fireEvent.click(screen.getByRole("option", { name: "Liam Brown" }));
     await waitFor(() => expect(mockToast.error).toHaveBeenCalledWith("Liam Brown is already booked at that time."));
     expect(screen.queryByText(/Reassigned to/)).toBeNull();
+    await waitFor(() => expect(mockUpcoming).toHaveBeenCalledTimes(2)); // loaded again, so the next try uses the list as it is now
     unmount();
     mockUpcoming.mockResolvedValue({ success: true, data: { total: 1, hasMore: false, items: [item(1)], reassignTo: [] } });
     render(<UpcomingBookingsList userId="sara" salonId="south" timezone="UTC" onStatus={vi.fn()} />);

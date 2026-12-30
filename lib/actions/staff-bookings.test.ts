@@ -226,13 +226,13 @@ describe("reassignBooking", () => {
 
   it("says so, and moves nothing, when the person picked was removed from the branch just before it saved", async () => {
     db.$queryRaw.mockResolvedValueOnce([]); // their place here is gone by the time it's held
-    expect(await reassignBooking(input)).toEqual({ success: false, error: "The person you picked no longer works at this branch. Refresh the list and pick someone else." });
+    expect(await reassignBooking(input)).toEqual({ success: false, error: "The person you picked no longer works at this branch, so the list is being reloaded. Pick someone else once it shows." });
     expect(db.appointmentService.updateMany).not.toHaveBeenCalled();
   });
 
   it("moves nothing when their \"Takes bookings\" was switched off just before it saved, unless it's going back to them", async () => {
     db.userSalon.findFirst.mockResolvedValueOnce({ isServiceProvider: true, user: { firstName: "Zoe", lastName: "Smith" } }).mockResolvedValueOnce({ isServiceProvider: false });
-    expect(await reassignBooking(input)).toEqual({ success: false, error: "Zoe Smith no longer takes bookings here. Refresh the list and pick someone else." });
+    expect(await reassignBooking(input)).toEqual({ success: false, error: "Zoe Smith no longer takes bookings here, so the list is being reloaded. Pick someone else once it shows." });
     expect(db.appointmentService.updateMany).not.toHaveBeenCalled();
     expect(db.userSalon.findFirst.mock.calls[1][0].where).toMatchObject({ userId: "zoe", salonId: "main", isActive: true });
     // Going back to Zoe, who had it before: allowed even so
@@ -254,12 +254,12 @@ describe("reassignBooking", () => {
   });
 
   it("moves nothing when the booking was moved since the list showed it (e.g. out of the days off being covered)", async () => {
-    expect(await reassignBooking({ ...input, seenStart: "2027-01-04T10:00:00.000Z" })).toEqual({ success: false, error: "This booking has already changed. Refresh the list and try again." });
+    expect(await reassignBooking({ ...input, seenStart: "2027-01-04T10:00:00.000Z" })).toEqual({ success: false, error: "This booking was changed by someone else, so the list is being reloaded. Try again once it shows." });
     expect(db.appointmentService.updateMany).not.toHaveBeenCalled();
     expect((await reassignBooking(input)).success).toBe(true); // as shown (same time, same services): moved
     // Same time, but its services were changed since: the lines the list showed aren't the ones there now
     db.appointmentService.updateMany.mockClear();
-    expect(await reassignBooking({ ...input, seenLines: ["old-line"] })).toEqual({ success: false, error: "This booking has already changed. Refresh the list and try again." });
+    expect(await reassignBooking({ ...input, seenLines: ["old-line"] })).toEqual({ success: false, error: "This booking was changed by someone else, so the list is being reloaded. Try again once it shows." });
     expect(db.appointmentService.updateMany).not.toHaveBeenCalled();
   });
 
@@ -311,7 +311,7 @@ describe("reassignBooking", () => {
     db.userSalon.findFirst.mockResolvedValueOnce(null);
     expect(await reassignBooking(input)).toEqual({ success: false, error: "That staff member can't take bookings." });
     db.appointment.findFirst.mockResolvedValueOnce(null);
-    expect(await reassignBooking(input)).toEqual({ success: false, error: "This booking has already changed. Refresh the list and try again." });
+    expect(await reassignBooking(input)).toEqual({ success: false, error: "This booking was changed by someone else, so the list is being reloaded. Try again once it shows." });
     expect(await reassignBooking({ ...input, toStaffId: "sara" })).toEqual({ success: false, error: "Invalid request" });
     mockCheckAuth.mockResolvedValue(null);
     expect(await reassignBooking(input)).toEqual({ success: false, error: "You don't have permission to do this." });
@@ -321,22 +321,22 @@ describe("reassignBooking", () => {
     // (the first read is outside the save; the second is inside it)
     const first = { startTime: AT, pastStaffIds: [], services: [{ id: "s1", staffId: "sara", duration: 30, active: true }, { id: "s2", staffId: "liam", duration: 30, active: true }] };
     db.appointment.findFirst.mockResolvedValueOnce(first).mockResolvedValueOnce({ ...first, services: [{ id: "s1", staffId: "max" }, { id: "s2", staffId: "liam" }] });
-    expect(await reassignBooking(input)).toEqual({ success: false, error: "This booking has already changed. Refresh the list and try again." });
+    expect(await reassignBooking(input)).toEqual({ success: false, error: "This booking was changed by someone else, so the list is being reloaded. Try again once it shows." });
     // Cancelled or finished meanwhile: no longer an upcoming booking of hers, so the read inside the save finds nothing
     db.appointment.findFirst.mockResolvedValueOnce(first).mockResolvedValueOnce(null);
-    expect(await reassignBooking(input)).toEqual({ success: false, error: "This booking has already changed. Refresh the list and try again." });
+    expect(await reassignBooking(input)).toEqual({ success: false, error: "This booking was changed by someone else, so the list is being reloaded. Try again once it shows." });
     expect(db.appointment.findFirst.mock.calls.at(-1)![0].where).toMatchObject({ id: "a1", salonId: "main", services: { some: { staffId: "sara", active: true } } });
     db.appointment.findFirst.mockResolvedValueOnce(null);
-    expect(await reassignBooking(input)).toEqual({ success: false, error: "This booking has already changed. Refresh the list and try again." });
+    expect(await reassignBooking(input)).toEqual({ success: false, error: "This booking was changed by someone else, so the list is being reloaded. Try again once it shows." });
     expect(db.appointmentService.updateMany).not.toHaveBeenCalled();
   });
 
   it("moves nothing when a length or buffer changed in the meantime: the times checked would be out of date", async () => {
     const first = { startTime: AT, pastStaffIds: [], services: [{ id: "s1", staffId: "sara", duration: 30, active: true, segmentEnd: new Date("2027-01-05T11:00:00Z") }] };
     db.appointment.findFirst.mockResolvedValueOnce(first).mockResolvedValueOnce({ ...first, services: [{ ...first.services[0], segmentEnd: new Date("2027-01-05T10:30:00Z") }] });
-    expect(await reassignBooking(input)).toEqual({ success: false, error: "This booking has already changed. Refresh the list and try again." });
+    expect(await reassignBooking(input)).toEqual({ success: false, error: "This booking was changed by someone else, so the list is being reloaded. Try again once it shows." });
     db.appointment.findFirst.mockResolvedValueOnce(first).mockResolvedValueOnce({ ...first, services: [{ ...first.services[0], duration: 45 }] });
-    expect(await reassignBooking(input)).toEqual({ success: false, error: "This booking has already changed. Refresh the list and try again." });
+    expect(await reassignBooking(input)).toEqual({ success: false, error: "This booking was changed by someone else, so the list is being reloaded. Try again once it shows." });
     expect(db.appointmentService.updateMany).not.toHaveBeenCalled();
   });
 

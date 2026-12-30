@@ -4,7 +4,7 @@ import { Prisma } from "@prisma/client";
 vi.mock("server-only", () => ({}));
 vi.mock("@/lib/prisma", () => ({ prisma: {} }));
 
-import { holdStaffAtBranch, StaffAway, StaffGone } from "./staff-providers";
+import { bookingNow, holdStaffAtBranch, sameLines, StaffAway, StaffGone } from "./staff-providers";
 import { isSerializationFailure } from "./db-retry";
 
 const txWith = (rows: { userId: string }[]): { $queryRaw: ReturnType<typeof vi.fn> } => ({ $queryRaw: vi.fn(async () => rows) });
@@ -72,6 +72,28 @@ describe("holdStaffAtBranch: a booking's people still work at the branch while i
     const tx = txWith([]);
     await holdStaffAtBranch(tx as never, [], "north");
     expect(tx.$queryRaw).not.toHaveBeenCalled();
+  });
+});
+
+describe("bookingNow: the booking as it stands inside the save", () => {
+  it("holds its row first, then gives its people, times and service lines, in order", async () => {
+    const at = new Date("2027-01-05T10:00:00Z");
+    const tx = { $queryRaw: vi.fn(async () => []), appointment: { findUnique: vi.fn(async () => ({ startTime: at, pastStaffIds: [], services: [{ id: "l1", staffId: "emma", duration: 30 }, { id: "l2", staffId: "liam", duration: 15 }] })) } };
+    const now = await bookingNow(tx as never, "a1", ["emma", "liam"]);
+    expect(now?.lineIds).toEqual(["l1", "l2"]);
+    expect(now?.slices).toEqual([{ staffId: "emma", startMs: at.getTime(), endMs: at.getTime() + 1_800_000 }, { staffId: "liam", startMs: at.getTime() + 1_800_000, endMs: at.getTime() + 2_700_000 }]);
+    expect(tx.$queryRaw.mock.invocationCallOrder[0]).toBeLessThan(tx.appointment.findUnique.mock.invocationCallOrder[0]);
+    expect(now?.closed).toBe(false);
+    for (const status of ["CANCELLED", "COMPLETED"]) {
+      tx.appointment.findUnique.mockResolvedValueOnce({ startTime: at, status, pastStaffIds: [], services: [] } as never);
+      expect((await bookingNow(tx as never, "a1", []))?.closed).toBe(true); // cancelled or completed since it was read
+    }
+  });
+
+  it("sameLines: the same lines in the same order, so ones replaced by another edit are noticed", () => {
+    expect(sameLines(["l1", "l2"], [{ id: "l1" }, { id: "l2" }])).toBe(true);
+    expect(sameLines(["l3"], [{ id: "l1" }])).toBe(false); // replaced
+    expect(sameLines(["l2", "l1"], [{ id: "l1" }, { id: "l2" }])).toBe(false);
   });
 });
 

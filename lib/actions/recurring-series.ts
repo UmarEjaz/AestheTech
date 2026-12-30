@@ -3,7 +3,7 @@
 import { revalidatePath } from "next/cache";
 import { prisma } from "@/lib/prisma";
 import { worksCheckFor, type WorksCheck } from "@/lib/staff-hours";
-import { bookingNow, holdStaffAtBranch, sameSlices, StaffAway, StaffGone, verifyStaffProviders } from "@/lib/staff-providers";
+import { bookingNow, holdStaffAtBranch, sameLines, sameSlices, StaffAway, StaffGone, verifyStaffProviders } from "@/lib/staff-providers";
 import { putSeriesBack } from "@/lib/series-staff-rollback";
 import { sameOrganizationAs } from "@/lib/org-scope";
 import { busySegments, computeSegments, hasSegmentConflict, isOverlapConstraintError, type Segment } from "@/lib/appointment-segments";
@@ -269,7 +269,7 @@ export async function createRecurringSeries(
       if (alternative) {
         // Use the alternative time/staff
         const altStartTime = new Date(alternative.startTime);
-        const altEndTime = new Date(alternative.endTime);
+        const altEndTime = new Date(altStartTime.getTime() + serviceDuration * 60_000); // from the service's own length (and buffer), not the end sent
         const altStaffId = alternative.staffId;
 
         // Verify the alternative person can be booked here, and the slot is still available
@@ -624,8 +624,8 @@ export async function updateSeriesAppointments(
       if (Object.keys(appointmentUpdateData).length > 0) {
         // Moving it (another person or time): each part's person held and checked again for time off; a notes-only change holds no one
         const moving = appointmentUpdateData.services ? parts.map((pt) => ({ staffId: pt.staffId, startMs: pt.start.getTime(), endMs: Math.min(pt.end.getTime(), pt.start.getTime() + pt.duration * 60_000) })) : [];
-        const skip = await saved(authResult.salonId, moving, async (tx) => { // as it is now: moved since it was read (e.g. given to someone else), skipped
-          const now = await bookingNow(tx, appointment.id, [targetStaffId]); if (appointmentUpdateData.services && (!now || !sameSlices(now.slices, computeSegments(appointment.startTime.getTime(), appointment.services)))) throw new DateChanged();
+        const skip = await saved(authResult.salonId, moving, async (tx) => { // as it is now: moved since it was read (e.g. given to someone else, or its lines replaced), skipped
+          const now = await bookingNow(tx, appointment.id, [targetStaffId]); if (appointmentUpdateData.services && (!now || now.closed || now.status === "NO_SHOW" || !sameSlices(now.slices, computeSegments(appointment.startTime.getTime(), appointment.services)) || !sameLines(now.lineIds, appointment.services))) throw new DateChanged();
           return tx.appointment.update({ where: { id: appointment.id }, data: { ...appointmentUpdateData, ...(staffChanging && appointmentUpdateData.services && { pastStaffIds: now?.pastStaffIds ?? undefined }) } }); // with who had it, so it can be given back
         }); if (skip === GONE && staffChanging) { gone = true; break; } // the person picked was found removed: stop here (the changes saved stay); else only this date (its person can't be booked) is skipped
         if (skip) { skippedDueToConflict.push(formatInTz(appointment.startTime, "MMM d, yyyy", tz)); continue; }
