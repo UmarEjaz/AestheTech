@@ -19,8 +19,8 @@ interface BookingsAtBranchesProps {
   within?: DayRange;
   /** Said when there are none anywhere; null to say nothing. */
   noneText?: string | null;
-  /** Told the number still with them across every branch, once every branch has reported. */
-  onTotal?: (left: number) => void;
+  /** Told the number still with them across every branch, once every branch has reported (null if one couldn't load). */
+  onTotal?: (left: number | null) => void;
 }
 
 /**
@@ -41,13 +41,15 @@ export function useEveryBranchRefusal(userId: string): string | null | undefined
   return refusal;
 }
 
-/** The total across branches, known once every branch has reported; told to `onTotal` then and whenever it changes. */
-function useTotal(rows: StaffBranchRow[] | null | undefined, statuses: Record<string, BookingsStatus | null>, onTotal?: (left: number) => void): { known: boolean; total: number } {
+/** The total across branches, known once every branch has reported; told to `onTotal` then and whenever it changes
+ *  (as null when a branch's failed to load: a count missing that branch's bookings would be wrong). */
+function useTotal(rows: StaffBranchRow[] | null | undefined, statuses: Record<string, BookingsStatus | null>, onTotal?: (left: number | null) => void): { known: boolean; total: number } {
   const known = rows ? rows.every((r) => r.salonId in statuses) : false;
+  const complete = known && (rows ?? []).every((r) => statuses[r.salonId] !== null);
   const total = rows?.reduce((sum, r) => sum + (statuses[r.salonId]?.left ?? 0), 0) ?? 0;
   useEffect(() => {
-    if (known) onTotal?.(total);
-  }, [known, total, onTotal]);
+    if (known) onTotal?.(complete ? total : null);
+  }, [known, complete, total, onTotal]);
   return { known, total };
 }
 
@@ -102,7 +104,7 @@ export function BookingsAtBranches({ userId, personName, timezone, within, noneT
             {status && (
               <p className="text-sm">
                 <span className="font-medium">{row.name}{row.isCurrent && all.length > 1 && " (this branch)"}</span>
-                <span className="text-muted-foreground">: {bookingsWord(status.left)}.{!status.canReassign && elsewhereHint(status.left, row)}</span>
+                <span className="text-muted-foreground">: {bookingsWord(status.left)}.{!status.canReassign && elsewhereHint(status.left, row, status.hidden)}</span>
               </p>
             )}
             <UpcomingBookingsList userId={userId} salonId={row.salonId} timezone={timezone} within={within} onStatus={onStatusFor(row.salonId)} />

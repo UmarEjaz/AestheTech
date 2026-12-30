@@ -20,11 +20,7 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
-import {
-  Popover,
-  PopoverContent,
-  PopoverTrigger,
-} from "@/components/ui/popover";
+import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import {
   Command,
   CommandEmpty,
@@ -40,6 +36,7 @@ import { CURRENCIES } from "@/lib/currencies";
 import { getTimezoneOptions } from "@/lib/utils/timezone-options";
 import { settingsSchema, type SettingsFormData } from "./settings-form-schema";
 import { ReceiptSettingsCard } from "./receipt-settings-card";
+import { useTimezoneConfirm } from "./use-timezone-confirm";
 
 interface SettingsFormProps {
   settings: SettingsData;
@@ -70,13 +67,15 @@ const timeOptions = generateTimeOptions();
 export function SettingsForm({ settings, canManage }: SettingsFormProps): ReactElement {
   const router = useRouter();
   const [isSubmitting, setIsSubmitting] = useState(false);
+  const { confirmTimezone, timezoneDialog, savedToast } = useTimezoneConfirm(); // asks first when a new timezone makes shifts overlap
 
   const {
     register,
     handleSubmit,
     watch,
     setValue,
-    formState: { errors, isDirty },
+    reset,
+    formState: { errors, isDirty, defaultValues },
   } = useForm<SettingsFormData>({
     // eslint-disable-next-line @typescript-eslint/no-explicit-any -- zodResolver's generics don't line up with RHF's Resolver type
     resolver: zodResolver(settingsSchema) as any,
@@ -133,21 +132,21 @@ export function SettingsForm({ settings, canManage }: SettingsFormProps): ReactE
       // Validate business hours
       if (data.businessHoursStart >= data.businessHoursEnd) {
         toast.error("Business hours end time must be after start time");
-        setIsSubmitting(false);
-        return;
+        return; // (finally, below, ends the "saving" state)
       }
+      const tzWas = defaultValues?.timezone ?? settings.timezone, tzChanged = data.timezone !== tzWas; if (tzChanged && !(await confirmTimezone(data.timezone))) return; // vs what was last saved
 
       const result = await updateSettings({
-        ...data,
+        ...data, timezone: tzChanged ? data.timezone : undefined, // only when changed here: never puts back an older one
         salonAddress: data.salonAddress || null,
         salonPhone: data.salonPhone || null,
         salonEmail: data.salonEmail || null,
         taxNumber: data.taxNumber?.trim() || null,
         receiptFooter: data.receiptFooter?.trim() || null,
-      });
-
+      }, settings.id, tzWas); // only to the branch this page was opened on, and over the timezone it was opened with
       if (result.success) {
-        toast.success("Settings updated successfully");
+        savedToast(result.data.shiftClashes);
+        reset(data); // what's saved is the new starting point: Save stays off until something else changes
         router.refresh();
       } else {
         toast.error(result.error);
@@ -160,7 +159,7 @@ export function SettingsForm({ settings, canManage }: SettingsFormProps): ReactE
   };
 
   return (
-    <form onSubmit={handleSubmit(onSubmit)} noValidate className="space-y-6">
+    <form onSubmit={handleSubmit(onSubmit)} noValidate><fieldset disabled={isSubmitting} className="m-0 min-w-0 space-y-6 border-0 p-0">{/* locked while saving, so no edit is lost when it's done */}
       {/* Salon Information */}
       <Card>
         <CardHeader>
@@ -225,7 +224,7 @@ export function SettingsForm({ settings, canManage }: SettingsFormProps): ReactE
             <Select
               value={watchedTimezone}
               onValueChange={(value) => setValue("timezone", value, { shouldDirty: true })}
-              disabled={!canManage}
+              disabled={!canManage || isSubmitting} // a dropdown opens on press, which the locked form doesn't stop
             >
               <SelectTrigger id="timezone">
                 <SelectValue placeholder="Select timezone" />
@@ -274,7 +273,7 @@ export function SettingsForm({ settings, canManage }: SettingsFormProps): ReactE
               <Select
                 value={watchedBusinessHoursStart}
                 onValueChange={(value) => setValue("businessHoursStart", value, { shouldDirty: true })}
-                disabled={!canManage}
+                disabled={!canManage || isSubmitting} // a dropdown opens on press, which the locked form doesn't stop
               >
                 <SelectTrigger id="businessHoursStart">
                   <SelectValue placeholder="Select opening time" />
@@ -296,7 +295,7 @@ export function SettingsForm({ settings, canManage }: SettingsFormProps): ReactE
               <Select
                 value={watchedBusinessHoursEnd}
                 onValueChange={(value) => setValue("businessHoursEnd", value, { shouldDirty: true })}
-                disabled={!canManage}
+                disabled={!canManage || isSubmitting} // a dropdown opens on press, which the locked form doesn't stop
               >
                 <SelectTrigger id="businessHoursEnd">
                   <SelectValue placeholder="Select closing time" />
@@ -319,7 +318,7 @@ export function SettingsForm({ settings, canManage }: SettingsFormProps): ReactE
             <Select
               value={watch("appointmentInterval").toString()}
               onValueChange={(value) => setValue("appointmentInterval", parseInt(value), { shouldDirty: true })}
-              disabled={!canManage}
+              disabled={!canManage || isSubmitting} // a dropdown opens on press, which the locked form doesn't stop
             >
               <SelectTrigger id="appointmentInterval" className="w-full sm:w-[200px]">
                 <SelectValue />
@@ -341,7 +340,7 @@ export function SettingsForm({ settings, canManage }: SettingsFormProps): ReactE
               onValueChange={(value) =>
                 setValue("defaultBookingMode", value as BookingMode, { shouldDirty: true })
               }
-              disabled={!canManage}
+              disabled={!canManage || isSubmitting} // a dropdown opens on press, which the locked form doesn't stop
             >
               <SelectTrigger id="defaultBookingMode" className="w-full sm:w-[220px]">
                 <SelectValue />
@@ -451,7 +450,7 @@ export function SettingsForm({ settings, canManage }: SettingsFormProps): ReactE
       </Card>
 
       <ReceiptSettingsCard
-        canManage={canManage}
+        canManage={canManage && !isSubmitting} // locked while saving, as the rest of the form
         receiptSize={watch("receiptSize")}
         onReceiptSizeChange={(size) => setValue("receiptSize", size, { shouldDirty: true })}
         footerField={register("receiptFooter")}
@@ -783,6 +782,7 @@ export function SettingsForm({ settings, canManage }: SettingsFormProps): ReactE
           You don&apos;t have permission to edit settings. Contact your administrator to make changes.
         </p>
       )}
-    </form>
+      {timezoneDialog}
+    </fieldset></form>
   );
 }

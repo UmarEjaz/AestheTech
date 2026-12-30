@@ -42,6 +42,13 @@ async function openPicker(name: string): Promise<void> {
 }
 
 describe("UpcomingBookingsList", () => {
+  it("says when only the count came back (you may not see appointments there)", async () => {
+    mockUpcoming.mockResolvedValue({ success: true, data: { total: 25, hasMore: false, before: 0, items: [], reassignTo: null, timezone: "UTC", countOnly: true } });
+    const onStatus = vi.fn();
+    render(<UpcomingBookingsList userId="sara" salonId="north" timezone="UTC" onStatus={onStatus} />);
+    await waitFor(() => expect(onStatus).toHaveBeenCalledWith({ left: 25, canReassign: false, hidden: true }));
+  });
+
   it("pages forward from the last booking shown, and back, and reports the count", async () => {
     const onStatus = vi.fn();
     render(<UpcomingBookingsList userId="sara" salonId="south" timezone="UTC" onStatus={onStatus} />);

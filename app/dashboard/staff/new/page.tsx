@@ -8,8 +8,10 @@ import { Button } from "@/components/ui/button";
 import { hasPermission } from "@/lib/permissions";
 import { redirectAccessDenied } from "@/lib/redirect-access-denied";
 import { requireModule } from "@/lib/require-module";
+import { getStaffBranches } from "@/lib/actions/staff-transfer";
+import type { ReactElement } from "react";
 
-export default async function NewStaffPage() {
+export default async function NewStaffPage(): Promise<ReactElement> {
   const session = await auth();
 
   if (!session) {
@@ -30,6 +32,9 @@ export default async function NewStaffPage() {
   if (!(await hasPermission(userRoleId, "staff:create", isSuperAdmin, salonId, permUserId))) {
     redirectAccessDenied(["staff:create"]);
   }
+  // The other branches they may also start at: the ones where you can add staff
+  const branches = await getStaffBranches();
+  const otherBranches = branches.success ? branches.data.filter((b) => !b.isCurrent && b.canEdit) : [];
 
   return (
     <>
@@ -51,7 +56,7 @@ export default async function NewStaffPage() {
         </div>
 
         {/* Form */}
-        <StaffForm mode="create" currentUserRole={userRole} isSuperAdmin={isSuperAdmin} />
+        <StaffForm currentUserRole={userRole} isSuperAdmin={isSuperAdmin} otherBranches={otherBranches} />
       </div>
     </>
   );

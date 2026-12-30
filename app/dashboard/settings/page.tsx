@@ -1,3 +1,4 @@
+import type { ReactElement } from "react";
 import { auth } from "@/lib/auth";
 import { getEffectiveActor } from "@/lib/effective-actor";
 import { redirect } from "next/navigation";
@@ -10,7 +11,7 @@ import { redirectAccessDenied } from "@/lib/redirect-access-denied";
 import { Shield } from "lucide-react";
 import { Button } from "@/components/ui/button";
 
-export default async function SettingsPage() {
+export default async function SettingsPage(): Promise<ReactElement> {
   const session = await auth();
 
   if (!session) {
@@ -71,7 +72,8 @@ export default async function SettingsPage() {
           )}
         </div>
 
-        <SettingsForm settings={result.data} canManage={canManage} />
+        {/* Keyed: a new branch's settings get a fresh form, never the old one's values */}
+        <SettingsForm key={result.data.id} settings={result.data} canManage={canManage} />
       </div>
     </>
   );

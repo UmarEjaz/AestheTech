@@ -34,10 +34,10 @@ export default defineConfig({
       // by hand.
       thresholds: {
         autoUpdate: true,
-        statements: 34.16,
-        branches: 29.66,
-        functions: 32.63,
-        lines: 32.71,
+        statements: 40.79,
+        branches: 36.95,
+        functions: 42.58,
+        lines: 39.27,
       },
     },
   },

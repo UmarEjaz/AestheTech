@@ -1,20 +1,25 @@
+import { Fragment, type ReactElement } from "react";
 import { auth } from "@/lib/auth";
 import { getPermissionsForRole } from "@/lib/permissions";
 import { PermissionsProvider } from "@/lib/permissions-context";
-import { RolesProvider } from "@/lib/roles-context";
+import { RolesProvider, type RoleInfo } from "@/lib/roles-context";
 import { ModulesProvider } from "@/lib/modules-context";
 import { getDisabledModulesForSalon } from "@/lib/actions/modules";
 import { getEffectiveActor } from "@/lib/effective-actor";
 import { prisma } from "@/lib/prisma";
 import { SYSTEM_ROLE_DEFINITIONS } from "@/lib/roles";
 import { DashboardLayout as DashboardChrome } from "@/components/layout/dashboard-layout";
+import { BranchMovedNotice } from "@/components/layout/branch-moved-notice";
+import { redirect } from "next/navigation";
 
 export default async function DashboardLayout({
   children,
 }: {
   children: React.ReactNode;
-}) {
+}): Promise<ReactElement> {
   const session = await auth();
+  // Removed from every branch they worked at (or their account was switched off) since signing in: sign them out
+  if (session?.user && !session.user.salonId && !session.user.isPlatformAdmin) redirect("/api/auth/no-branch");
   const roleId = session?.user?.salonRoleId ?? null;
   const isSuperAdmin = session?.user?.isSuperAdmin ?? false;
   const salonId = session?.user?.salonId ?? null;
@@ -36,14 +41,19 @@ export default async function DashboardLayout({
     <PermissionsProvider permissions={permissions}>
       <RolesProvider roles={roleDefs}>
         <ModulesProvider disabledModules={disabledModules}>
-          <DashboardChrome isSuperAdmin={isSuperAdmin}>{children}</DashboardChrome>
+          <DashboardChrome isSuperAdmin={isSuperAdmin}>
+            <BranchMovedNotice />
+            {/* Keyed on the branch, so switching branch starts every page fresh: lists, forms and
+                pickers reload for the new branch instead of keeping what they showed before. */}
+            <Fragment key={salonId ?? "none"}>{children}</Fragment>
+          </DashboardChrome>
         </ModulesProvider>
       </RolesProvider>
     </PermissionsProvider>
   );
 }
 
-async function loadRoleDefinitions(salonId: string | null) {
+async function loadRoleDefinitions(salonId: string | null): Promise<RoleInfo[]> {
   if (!salonId) {
     return SYSTEM_ROLE_DEFINITIONS.map((r) => ({
       id: r.slug, // no DB row in the fallback — slug is the stable identifier

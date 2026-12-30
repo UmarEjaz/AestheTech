@@ -19,8 +19,12 @@ import { UpcomingBookingsList, type BookingsStatus } from "./upcoming-bookings-l
 export const bookingsWord = (n: number): string => `${n.toLocaleString()} upcoming ${n === 1 ? "booking" : "bookings"}`;
 const itThem = (n: number): string => (n === 1 ? "it" : "them");
 
-/** When they can't be reassigned in the list: at another branch, switch there; here, it takes someone who may change appointments. */
-export function elsewhereHint(n: number, row: Pick<StaffBranchRow, "isCurrent" | "name">): string {
+/**
+ * When they can't be reassigned in the list: at another branch, switch there; here, or where you may not see
+ * appointments (`hidden`: only the count was given), it takes someone who may change appointments there.
+ */
+export function elsewhereHint(n: number, row: Pick<StaffBranchRow, "isCurrent" | "name">, hidden = false): string {
+  if (hidden && !row.isCurrent) return ` Ask someone who can change appointments at ${row.name} to reassign ${itThem(n)}.`;
   if (!row.isCurrent) return ` To reassign ${n === 1 ? "this booking" : "any of these bookings"}, switch to ${row.name}.`;
   return ` Ask someone who can change appointments to reassign ${itThem(n)}.`;
 }
@@ -40,7 +44,7 @@ export function BookingsOffNote({ userId, personName, row, timezone, plain = fal
         {status && left > 0 &&
           (status.canReassign
             ? ` ${personName}'s ${bookingsWord(left)} will remain assigned to ${personName} unless you reassign ${itThem(left)} to another staff member below.`
-            : ` ${personName}'s ${bookingsWord(left)} will remain assigned to ${personName}.${elsewhereHint(left, row)}`)}
+            : ` ${personName}'s ${bookingsWord(left)} will remain assigned to ${personName}.${elsewhereHint(left, row, status.hidden)}`)}
       </p>
       <UpcomingBookingsList userId={userId} salonId={row.salonId} timezone={timezone} onStatus={setStatus} />
     </div>
@@ -82,7 +86,7 @@ export function ConfirmRemove({ userId, personName, row, timezone, onClose, isPe
             {status === undefined
               ? `Checking ${personName}'s bookings at ${row.name}…`
               : blocked
-              ? `${personName} still has ${bookingsWord(left)} at ${row.name}. Please reassign ${left === 1 ? "the booking" : "these bookings"} to another staff member before removing ${personName} from ${row.name}.${status?.canReassign ? "" : elsewhereHint(left, row)}`
+              ? `${personName} still has ${bookingsWord(left)} at ${row.name}. Please reassign ${left === 1 ? "the booking" : "these bookings"} to another staff member before removing ${personName} from ${row.name}.${status?.canReassign ? "" : elsewhereHint(left, row, status?.hidden)}`
               : `${personName} will be removed from ${row.name}'s staff list and can no longer be booked there. ${
                   row.isCurrent
                     ? `Since you're signed in to ${row.name}, this profile will close and you'll return to the staff list.`

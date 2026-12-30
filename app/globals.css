@@ -125,8 +125,10 @@
 .dark .fc-event.dark\:text-orange-400 .fc-event-main,
 .dark .fc-event.dark\:text-orange-400 .fc-event-title { color: rgb(251 146 60) !important; }
 
-/* Toast close button (sonner): position top-right and reveal on hover only. */
-[data-sonner-toast] [data-close-button] {
+/* Toast close button (sonner): inside the toast's top-right corner, with room kept so text never runs under it.
+   "html" outranks the library's own rule, which puts it on the top-left edge. With a mouse it shows on hover (or
+   when tabbed to); touch screens can't hover, so there it always shows. */
+html [data-sonner-toast][data-styled="true"] [data-close-button] {
   left: auto;
   right: 8px;
   top: 8px;
@@ -134,15 +136,17 @@
   opacity: 0;
   transition: opacity 150ms ease;
 }
-[data-sonner-toast]:hover [data-close-button],
-[data-sonner-toast] [data-close-button]:focus-visible {
+html [data-sonner-toast][data-styled="true"]:hover [data-close-button],
+html [data-sonner-toast][data-styled="true"] [data-close-button]:focus-visible {
   opacity: 1;
 }
-/* Touch / no-hover devices can't reveal on hover — keep the close button visible. */
 @media (hover: none), (pointer: coarse) {
-  [data-sonner-toast] [data-close-button] {
+  html [data-sonner-toast][data-styled="true"] [data-close-button] {
     opacity: 1;
   }
+}
+html [data-sonner-toast][data-styled="true"]:has([data-close-button]) {
+  padding-right: 2.25rem;
 }
 
 /* The receipt print overlay (.receipt-print-root) is portaled to <body> by the print buttons only
