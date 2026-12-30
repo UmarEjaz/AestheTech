@@ -1,11 +1,17 @@
 "use server";
 
+import { z } from "zod";
+import { Prisma } from "@prisma/client";
 import { revalidatePath } from "next/cache";
 import { prisma } from "@/lib/prisma";
 import { ActionResult } from "@/lib/types";
 import { checkAuth, checkAuthBasic } from "@/lib/auth-helpers";
 import { logAudit } from "./audit";
 import { invalidateDashboardCache } from "@/lib/redis";
+import { shiftsOverlappingElsewhere } from "@/lib/schedule-conflicts";
+import { schedulesVisibleLater } from "@/lib/schedule-visibility";
+import { hasPermission } from "@/lib/permissions";
+import { isModuleEnabled } from "./modules";
 import { BOOKING_MODES, type BookingMode } from "@/lib/constants/booking-modes";
 import { RECEIPT_SIZES, asReceiptSize, type ReceiptSize } from "@/lib/constants/receipt-sizes";
 
@@ -54,7 +60,7 @@ export interface SettingsData {
 export async function getSettings(): Promise<ActionResult<SettingsData>> {
   const authResult = await checkAuthBasic();
   if (!authResult) {
-    return { success: false, error: "Unauthorized" };
+    return { success: false, error: "You don't have permission to do this." };
   }
 
   try {
@@ -143,14 +149,57 @@ function normalizeDocumentFields<T extends DocumentFields>(input: T): Omit<T, ke
   };
 }
 
+/**
+ * Before a timezone change is saved: the shifts here it would newly make overlap shifts at another branch (not
+ * those overlapping already), so Settings can ask first (it may still be saved: it may be fixing a wrong timezone).
+ * None when it isn't a change. `canSeeSchedules`: whether this person can open the Schedules page to fix them.
+ */
+export async function previewTimezoneOverlaps(timezone: string): Promise<ActionResult<{ clashes: string[]; more: number; canSeeSchedules: boolean }>> {
+  const authResult = await checkAuth("settings:manage");
+  if (!authResult) return { success: false, error: "You don't have permission to do this." };
+  try {
+    new Intl.DateTimeFormat("en-US", { timeZone: timezone });
+  } catch {
+    return { success: false, error: "Invalid timezone" };
+  }
+  try {
+    const current = await prisma.settings.findUnique({ where: { salonId: authResult.salonId }, select: { timezone: true } });
+    if (!current) return { success: false, error: "Settings not found" };
+    const [found, canSeeSchedules] = await Promise.all([
+      current.timezone === timezone ? { clashes: [], more: 0 } : shiftsOverlappingElsewhere(prisma, authResult.salonId, timezone, { except: current.timezone, describes: schedulesVisibleLater(authResult) }),
+      seesSchedules(authResult),
+    ]);
+    return { success: true, data: { ...(canSeeSchedules ? found : countOnly(found)), canSeeSchedules } };
+  } catch (error) {
+    console.error("Error checking shifts for a timezone change:", error);
+    return { success: false, error: "Couldn't check the shifts for that timezone. Please try again." };
+  }
+}
+
+/** Only how many overlaps, for someone who can't open Schedules: whose shifts and when are the Schedules page's to show. */
+const countOnly = (found: { clashes: string[]; more: number }): { clashes: string[]; more: number } => ({ clashes: [], more: found.clashes.length + found.more });
+
+/** Can this person open the Schedules page (where overlaps are listed)? A super admin can even with the module off. */
+async function seesSchedules(auth: { roleId: string | null; isSuperAdmin: boolean; salonId: string; userId: string }): Promise<boolean> {
+  const [canView, schedulesOn] = await Promise.all([
+    hasPermission(auth.roleId || null, "schedules:view", auth.isSuperAdmin, auth.salonId, auth.userId),
+    isModuleEnabled(auth.salonId, "schedules"),
+  ]);
+  return canView && (auth.isSuperAdmin || schedulesOn);
+}
+
 /** Updates salon settings with server-side validation for thresholds, multipliers, and loyalty fields. */
 export async function updateSettings(
-  input: Partial<Omit<SettingsData, "id">>
-): Promise<ActionResult<SettingsData>> {
+  input: Partial<Omit<SettingsData, "id">>,
+  /** The settings the form was opened on: refused if the branch you're using has changed since (e.g. in another tab). */
+  forSettingsId?: string,
+  /** The timezone the form was opened with: a new one is refused if someone else changed it since. */
+  timezoneWas?: string
+): Promise<ActionResult<SettingsData & { shiftClashes?: { clashes: string[]; more: number } }>> {
   const data = normalizeDocumentFields(input);
   const authResult = await checkAuth("settings:manage");
   if (!authResult) {
-    return { success: false, error: "Unauthorized" };
+    return { success: false, error: "You don't have permission to do this." };
   }
 
   try {
@@ -160,6 +209,13 @@ export async function updateSettings(
 
     if (!existingSettings) {
       return { success: false, error: "Settings not found" };
+    }
+    if (forSettingsId !== undefined && forSettingsId !== existingSettings.id) {
+      return { success: false, error: "You've switched to another branch since this page was opened, so nothing was saved. Refresh the page and try again." };
+    }
+    if (timezoneWas !== undefined && !z.string().min(1).safeParse(timezoneWas).success) return { success: false, error: "Invalid request" };
+    if (data.timezone !== undefined && timezoneWas !== undefined && timezoneWas !== existingSettings.timezone) {
+      return { success: false, error: `Someone else changed the timezone to ${existingSettings.timezone} since this page was opened, so nothing was saved. Refresh the page and try again.` };
     }
 
     // Validate timezone if provided. Use Intl.DateTimeFormat (accepts "UTC" and all
@@ -248,7 +304,8 @@ export async function updateSettings(
     }
 
     const updatedSettings = await prisma.settings.update({
-      where: { id: existingSettings.id },
+      // A new timezone only over the one the page was opened with, even if another save lands just now
+      where: { id: existingSettings.id, ...(data.timezone !== undefined && timezoneWas !== undefined ? { timezone: timezoneWas } : {}) },
       data,
     });
 
@@ -295,10 +352,18 @@ export async function updateSettings(
     revalidatePath("/dashboard");
     revalidatePath("/dashboard/settings");
     await invalidateDashboardCache(authResult.salonId);
+    // A new timezone can make someone's shifts here overlap theirs at another branch: saved anyway, and said
+    const clashesFound = data.timezone !== undefined && data.timezone !== existingSettings.timezone
+      ? await shiftsOverlappingElsewhere(prisma, authResult.salonId, updatedSettings.timezone, { describes: schedulesVisibleLater(authResult) }).catch((e: unknown): { clashes: string[]; more: number } => { console.error("Couldn't check shifts after a timezone change:", e); return { clashes: [], more: 0 }; })
+      : { clashes: [], more: 0 };
+    // Already saved: if checking who may see the list fails, give only the count
+    const listed = clashesFound.clashes.length + clashesFound.more === 0 || (await seesSchedules(authResult).catch((e: unknown): boolean => { console.error("Couldn't check Schedules access after saving settings:", e); return false; }));
+    const shiftClashes = listed ? clashesFound : countOnly(clashesFound);
 
     return {
       success: true,
       data: {
+        ...(shiftClashes.clashes.length + shiftClashes.more > 0 && { shiftClashes }),
         ...updatedSettings,
         defaultBookingMode: asBookingMode(updatedSettings.defaultBookingMode),
         receiptSize: asReceiptSize(updatedSettings.receiptSize),
@@ -309,6 +374,8 @@ export async function updateSettings(
       },
     };
   } catch (error) {
+    // The timezone changed between the check above and the save: nothing saved
+    if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === "P2025" && input.timezone !== undefined && timezoneWas !== undefined) return { success: false, error: "Someone else changed the timezone since this page was opened, so nothing was saved. Refresh the page and try again." };
     console.error("Error updating settings:", error);
     return { success: false, error: "Failed to update settings" };
   }

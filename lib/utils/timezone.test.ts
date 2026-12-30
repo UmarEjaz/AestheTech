@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { formatInTz, formatTimeRangeInTz, formatDateOnly } from "./timezone";
+import { formatInTz, formatTimeRangeInTz, formatDateOnly, formatClockTime, walkInStart } from "./timezone";
 
 // Asia/Karachi is UTC+5 year-round (no DST), which keeps these assertions unambiguous.
 const KHI = "Asia/Karachi";
@@ -52,10 +52,23 @@ describe("formatTimeRangeInTz", () => {
   });
 });
 
+describe("formatClockTime", () => {
+  it("shows a shift's wall-clock time with AM/PM, midnight and noon included", () => {
+    expect(["00:00", "09:05", "12:00", "17:30"].map(formatClockTime)).toEqual(["12:00 AM", "9:05 AM", "12:00 PM", "5:30 PM"]);
+  });
+});
+
 describe("formatDateOnly", () => {
   it("formats the UTC calendar day without shifting timezone", () => {
     // Late-evening UTC must not roll to the next day (no tz conversion here).
     expect(formatDateOnly("2026-08-07T23:00:00Z", "yyyy-MM-dd")).toBe("2026-08-07");
     expect(formatDateOnly("2026-08-07T00:00:00Z", "MMM d")).toBe("Aug 7");
+  });
+});
+
+describe("walkInStart", () => {
+  it("starts a walk-in now, to the whole minute", () => {
+    expect(walkInStart(new Date("2027-01-05T10:07:42.913Z"))).toEqual(new Date("2027-01-05T10:07:00.000Z"));
+    expect(walkInStart(new Date("2027-01-05T10:07:00.000Z"))).toEqual(new Date("2027-01-05T10:07:00.000Z"));
   });
 });

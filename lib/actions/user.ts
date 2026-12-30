@@ -1,11 +1,16 @@
 "use server";
 
 import { revalidatePath } from "next/cache";
-import { Prisma } from "@prisma/client";
+import { Prisma, type ShiftType } from "@prisma/client";
 import { prisma } from "@/lib/prisma";
+import { auditActor } from "@/lib/effective-actor";
 import { canManageRole, hasPermission } from "@/lib/permissions";
+import { accountChangeRefusal, accountRefusalWhileHeld, changesSharedDetails, isOrgOwnerOver } from "@/lib/user-account-guard";
+import { everyBranchRefusal, lockOrgPeople, orgUserWithPhone, phoneTaken } from "@/lib/staff-identity";
+import { branchPlaceRefusal, loadOrg, lockStaffPlaces, ownBookingsSwitchable } from "@/lib/branch-authority";
 import { checkAuth, checkAuthBasic } from "@/lib/auth-helpers";
 import { SYSTEM_ROLES } from "@/lib/roles";
+import { isSuperAdminEmail } from "@/lib/super-admin";
 import {
   userSchema,
   userUpdateSchema,
@@ -13,30 +18,54 @@ import {
   UserFormData,
   UserUpdateData,
   PasswordChangeData,
-  UserSearchParams,
 } from "@/lib/validations/user";
 import bcrypt from "bcryptjs";
 import { ActionResult } from "@/lib/types";
 import { logAudit } from "./audit";
 import { isModuleEnabled } from "./modules";
+import { seesAppointmentsAt } from "@/lib/appointment-visibility";
 
-export type UserListItem = {
-  id: string;
-  firstName: string;
-  lastName: string;
-  email: string;
-  phone: string | null;
-  role: string;        // Slug (e.g., "owner") — for matching/logic
-  roleName: string;    // Display name (e.g., "Owner") — for UI
-  roleColor: string;   // Hex color (e.g., "#9333EA") — for badge styling
-  isActive: boolean;
-  createdAt: Date;
-  updatedAt: Date;
-  _count: {
-    appointments: number;
-    sales: number;
-  };
-};
+type AuditPlace = { salonId: string; doneFrom: string | null };
+/** Where such a change is logged, looked up before it's made: if this fails, nothing is changed (so no change goes unlogged). */
+async function auditPlace(a: { salonId: string }): Promise<AuditPlace | null> {
+  try {
+    const at = await prisma.salon.findUnique({ where: { id: a.salonId }, select: { name: true, parentSalonId: true } });
+    return { salonId: at?.parentSalonId ?? a.salonId, doneFrom: at?.parentSalonId ? at.name : null };
+  } catch (e) {
+    console.error("Couldn't look up where to log an account change:", e);
+    return null;
+  }
+}
+const NOT_SAVED = "Couldn't save the change. Please try again.";
+/**
+ * An account-wide change (password, active or not, deletion) is the organization's: logged at its main salon, by
+ * whoever made it. Made from another branch, the entry says which (`doneFrom`); with none, it was made at the main
+ * salon (a salon without branches only has that one).
+ */
+function accountAudit(a: { userId: string; role: string; salonId: string }, at: AuditPlace, details: Record<string, string | null>): { userId: string; userRole: string; salonId: string; details: Record<string, string | null> } {
+  return { ...auditActor(a), salonId: at.salonId, details: at.doneFrom ? { ...details, doneFrom: at.doneFrom } : details };
+}
+
+const KEEP_HISTORY = "This user has appointments, sales or other records. Please deactivate the account instead of deleting.";
+
+/**
+ * Why you can't make a change that affects this person at every branch (deactivate, delete, their login details,
+ * time off), or null if you can: you must be above them at every branch they work at, and it's never for yourself
+ * unless you're the org owner. Asked before showing such a box, so it explains up front, not after you fill it in.
+ */
+export async function getEveryBranchRefusal(id: string): Promise<ActionResult<string | null>> {
+  const authResult = await checkAuth("staff:view");
+  if (!authResult) return { success: false, error: "You don't have permission to do this." };
+  if (typeof id !== "string" || id.length === 0) return { success: false, error: "Invalid request" };
+  try {
+    const target = await prisma.user.findFirst({ where: { id, isSuperAdmin: false, userSalons: { some: { salonId: authResult.salonId, isActive: true } } }, select: { id: true, firstName: true } });
+    if (!target) return { success: false, error: "Staff member not found" };
+    return { success: true, data: await everyBranchRefusal(authResult, target) };
+  } catch (error) {
+    console.error("Error checking who may change this person:", error);
+    return { success: false, error: "Couldn't check who may make this change" };
+  }
+}
 
 export type UserDetail = {
   id: string;
@@ -48,6 +77,7 @@ export type UserDetail = {
   roleLabel: string;
   roleColor: string;
   roleDefinitionId: string | null;
+  roleIsSystem: boolean;
   isActive: boolean;
   isServiceProvider: boolean;
   createdAt: Date;
@@ -72,6 +102,7 @@ export type UserDetail = {
     startTime: string;
     endTime: string;
     isAvailable: boolean;
+    shiftType: ShiftType;
   }[];
   _count: {
     appointments: number;
@@ -79,127 +110,10 @@ export type UserDetail = {
   };
 };
 
-export async function getUsers(params: UserSearchParams = {}): Promise<ActionResult<{
-  users: UserListItem[];
-  total: number;
-  page: number;
-  totalPages: number;
-}>> {
-  const authResult = await checkAuth("staff:view");
-  if (!authResult) {
-    return { success: false, error: "Unauthorized" };
-  }
-
-  const { query, role, isActive, page = 1, limit = 10 } = params;
-  const safePage = Number.isInteger(page) && page > 0 ? page : 1;
-  const safeLimit = Number.isInteger(limit) && limit > 0 ? Math.min(limit, 100) : 10;
-  const skip = (safePage - 1) * safeLimit;
-
-  try {
-    // Resolve staff via branch membership (UserSalon). `User.salonId` is volatile (it's
-    // the user's last-used branch), so it can't be used to determine who works here.
-    // Pulling the role from UserSalon also gives this user's role AT THIS BRANCH.
-    const where = {
-      salonId: authResult.salonId,
-      isActive: true,
-      ...(role && { roleDefinitionId: role }),
-      user: {
-        // Platform-level super admins are never tenant staff — never list them.
-        isSuperAdmin: false,
-        ...(isActive !== undefined && { isActive }),
-        ...(query && {
-          OR: [
-            { firstName: { contains: query, mode: "insensitive" as const } },
-            { lastName: { contains: query, mode: "insensitive" as const } },
-            { email: { contains: query, mode: "insensitive" as const } },
-            { phone: { contains: query } },
-          ],
-        }),
-      },
-    };
-
-    const [userSalons, total] = await Promise.all([
-      prisma.userSalon.findMany({
-        where,
-        orderBy: { user: { createdAt: "desc" } },
-        skip,
-        take: safeLimit,
-        select: {
-          roleDefinitionId: true,
-          roleDefinition: { select: { slug: true, name: true, color: true } },
-          user: {
-            select: {
-              id: true,
-              firstName: true,
-              lastName: true,
-              email: true,
-              phone: true,
-              isActive: true,
-              createdAt: true,
-              updatedAt: true,
-              _count: {
-                select: {
-                  // Appointment count is derived separately (distinct appointments) below — a raw
-                  // appointmentServices count double-counts staff who do 2+ services in one booking.
-                  sales: { where: { salonId: authResult.salonId } },
-                },
-              },
-            },
-          },
-        },
-      }),
-      prisma.userSalon.count({ where }),
-    ]);
-
-    // Distinct appointment count per staff for this page, in ONE query. Counting
-    // AppointmentService rows would over-count a staff member who performs multiple services
-    // within the same appointment, so count DISTINCT appointments instead.
-    const userIds = userSalons.map((us) => us.user.id);
-    const apptCountRows =
-      userIds.length > 0
-        ? await prisma.$queryRaw<{ staffId: string; count: bigint }[]>`
-            SELECT "staffId", COUNT(DISTINCT "appointmentId") AS count
-            FROM "appointment_services"
-            WHERE "salonId" = ${authResult.salonId} AND "staffId" IN (${Prisma.join(userIds)})
-            GROUP BY "staffId"
-          `
-        : [];
-    const apptCountByStaff = new Map(apptCountRows.map((r) => [r.staffId, Number(r.count)]));
-
-    const mappedUsers: UserListItem[] = userSalons.map((us) => ({
-      id: us.user.id,
-      firstName: us.user.firstName,
-      lastName: us.user.lastName,
-      email: us.user.email,
-      phone: us.user.phone,
-      role: us.roleDefinition?.slug ?? "",
-      roleName: us.roleDefinition?.name ?? "",
-      roleColor: us.roleDefinition?.color ?? "#6B7280",
-      isActive: us.user.isActive,
-      createdAt: us.user.createdAt,
-      updatedAt: us.user.updatedAt,
-      _count: { appointments: apptCountByStaff.get(us.user.id) ?? 0, sales: us.user._count.sales },
-    }));
-
-    return {
-      success: true,
-      data: {
-        users: mappedUsers,
-        total,
-        page: safePage,
-        totalPages: Math.max(1, Math.ceil(total / safeLimit)),
-      },
-    };
-  } catch (error) {
-    console.error("Error fetching users:", error);
-    return { success: false, error: "Failed to fetch users" };
-  }
-}
-
 export async function getUserById(id: string): Promise<ActionResult<UserDetail>> {
   const authResult = await checkAuth("staff:view");
   if (!authResult) {
-    return { success: false, error: "Unauthorized" };
+    return { success: false, error: "You don't have permission to do this." };
   }
 
   try {
@@ -211,12 +125,7 @@ export async function getUserById(id: string): Promise<ActionResult<UserDetail>>
         lastName: true,
         email: true,
         phone: true,
-        roleDefinitionId: true,
-        roleDefinition: { select: { name: true, slug: true, color: true } },
-        salonId: true,
-        isSuperAdmin: true,
         isActive: true,
-        isServiceProvider: true,
         createdAt: true,
         updatedAt: true,
         schedules: {
@@ -227,7 +136,7 @@ export async function getUserById(id: string): Promise<ActionResult<UserDetail>>
             dayOfWeek: true,
             startTime: true,
             endTime: true,
-            isAvailable: true,
+            isAvailable: true, shiftType: true,
           },
         },
         _count: {
@@ -245,32 +154,25 @@ export async function getUserById(id: string): Promise<ActionResult<UserDetail>>
     // Verify membership via UserSalon, not the volatile User.salonId (which only
     // tracks the user's last-active salon — a branch member's may point elsewhere).
     // The membership also carries the user's role AT THIS SALON (role definitions
-    // are per-salon), which is what we display/edit — not the denormalized
-    // User.roleDefinitionId. Super admins are never editable as tenant staff.
+    // are per-salon), which is what we display/edit. Super admins are never editable as tenant staff.
     const membership = await prisma.userSalon.findFirst({
-      where: { userId: id, salonId: authResult.salonId, isActive: true },
+      where: { userId: id, salonId: authResult.salonId, isActive: true, user: { isSuperAdmin: false } }, // never the platform's super admin
       select: {
         roleDefinitionId: true,
-        roleDefinition: { select: { slug: true, name: true, color: true } },
+        isServiceProvider: true, // can be booked at THIS branch
+        roleDefinition: { select: { slug: true, name: true, color: true, isSystem: true } },
       },
     });
-    if (user.isSuperAdmin || !membership) {
+    if (!membership) {
       return { success: false, error: "User is not a member of this salon" };
-    }
-
-    if (!membership.roleDefinitionId) {
-      return { success: false, error: "User has no role assigned" };
     }
 
     // Staff history spans EVERY service this user performs, not only appointments where they
     // are the primary provider — query through the per-service relation so secondary services
     // still count toward their recent list and total.
-    const staffAppointmentWhere = {
-      salonId: authResult.salonId,
-      services: { some: { staffId: id } },
-    };
-    const [recentAppointments, appointmentCount] = await Promise.all([
-      prisma.appointment.findMany({
+    const staffAppointmentWhere = { salonId: authResult.salonId, services: { some: { staffId: id } } };
+    const [recentAppointments, appointmentCount] = await Promise.all([ // which clients and when: only for someone who may see appointments
+      seesAppointmentsAt(authResult.salonId, authResult.roleId, authResult.isSuperAdmin, authResult.userId).then((sees) => !sees ? [] : prisma.appointment.findMany({
         where: staffAppointmentWhere,
         orderBy: { startTime: "desc" },
         take: 10,
@@ -285,7 +187,7 @@ export async function getUserById(id: string): Promise<ActionResult<UserDetail>>
             select: { service: { select: { name: true } } },
           },
         },
-      }),
+      })),
       prisma.appointment.count({ where: staffAppointmentWhere }),
     ]);
 
@@ -299,8 +201,9 @@ export async function getUserById(id: string): Promise<ActionResult<UserDetail>>
       roleLabel: membership.roleDefinition?.name ?? "",
       roleColor: membership.roleDefinition?.color ?? "#6B7280",
       roleDefinitionId: membership.roleDefinitionId,
+      roleIsSystem: membership.roleDefinition.isSystem,
       isActive: user.isActive,
-      isServiceProvider: user.isServiceProvider,
+      isServiceProvider: membership.isServiceProvider,
       createdAt: user.createdAt,
       updatedAt: user.updatedAt,
       appointments: recentAppointments,
@@ -318,7 +221,7 @@ export async function getUserById(id: string): Promise<ActionResult<UserDetail>>
 export async function createUser(data: UserFormData): Promise<ActionResult<{ id: string }>> {
   const authResult = await checkAuth("staff:create");
   if (!authResult) {
-    return { success: false, error: "Unauthorized" };
+    return { success: false, error: "You don't have permission to do this." };
   }
 
   // Validate input
@@ -328,11 +231,18 @@ export async function createUser(data: UserFormData): Promise<ActionResult<{ id:
   }
 
   // eslint-disable-next-line @typescript-eslint/no-unused-vars
-  const { confirmPassword, role: roleDefinitionId, ...userData } = validationResult.data;
+  const { confirmPassword, role: roleDefinitionId, isServiceProvider, otherBranches = [], ...userData } = validationResult.data;
 
   // Check if the user can manage the target role
   if (!(await canManageRole(authResult.roleId, roleDefinitionId, authResult.isSuperAdmin, authResult.salonId))) {
     return { success: false, error: "You cannot create a user with this role" };
+  }
+  // Other branches they start at, each judged by the actor's own role at that branch
+  const extra = otherBranches.filter((b, i) => b.salonId !== authResult.salonId && otherBranches.findIndex((x) => x.salonId === b.salonId) === i);
+  const org = extra.length > 0 ? await loadOrg(authResult.salonId) : null;
+  for (const b of extra) {
+    const refusal = org ? await branchPlaceRefusal(authResult, org, { userId: null, current: null }, b) : "Salon not found";
+    if (refusal) return { success: false, error: refusal };
   }
 
   // Resolve the organization seat limit up front. Enforcement happens INSIDE the
@@ -340,16 +250,11 @@ export async function createUser(data: UserFormData): Promise<ActionResult<{ id:
   // creates can't both pass the check and exceed the cap. Effective super admins
   // (Enter salon / platform) bypass the cap entirely.
   let seatLimit: number | null = null;
-  let orgSalonIds: string[] = [];
-  let orgRootId = authResult.salonId;
+  const { getOrgRootSalonId, getOrganizationSalonIds } = await import("./branch");
+  const orgRootId = await getOrgRootSalonId(authResult.salonId);
+  const orgSalonIds = await getOrganizationSalonIds(authResult.salonId);
   if (!authResult.isSuperAdmin) {
-    const { getOrgRootSalonId, getOrganizationSalonIds } = await import("./branch");
-    orgRootId = await getOrgRootSalonId(authResult.salonId);
-    const [ids, root] = await Promise.all([
-      getOrganizationSalonIds(authResult.salonId),
-      prisma.salon.findUnique({ where: { id: orgRootId }, select: { maxStaff: true } }),
-    ]);
-    orgSalonIds = ids;
+    const root = await prisma.salon.findUnique({ where: { id: orgRootId }, select: { maxStaff: true } });
     seatLimit = root?.maxStaff ?? null;
   }
 
@@ -358,7 +263,7 @@ export async function createUser(data: UserFormData): Promise<ActionResult<{ id:
     where: { email: userData.email },
   });
 
-  if (existingUser) {
+  if (existingUser || isSuperAdminEmail(userData.email)) { // the platform's super-admin address is reserved
     return { success: false, error: "A user with this email already exists" };
   }
 
@@ -370,12 +275,16 @@ export async function createUser(data: UserFormData): Promise<ActionResult<{ id:
   // is atomic with the insert (no two concurrent creates can both pass).
   const SEAT_LIMIT_REACHED = "SEAT_LIMIT_REACHED";
   let user;
+  let samePhone: { firstName: string; lastName: string } | null = null;
   try {
     user = await prisma.$transaction(async (tx) => {
+      // One change to the organization's people at a time, held until this commits: the phone and staff-limit
+      // checks below can't both pass for two saves at once
+      await lockOrgPeople(tx, orgRootId);
+      // A phone number belongs to one person: someone in the organization with it already has an account
+      samePhone = await orgUserWithPhone(orgSalonIds, userData.phone, undefined, tx);
+      if (samePhone) return null;
       if (seatLimit !== null) {
-        // Serialize concurrent staff creates for this organization. The lock is
-        // held until the transaction commits/rolls back.
-        await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${orgRootId}))`;
         const members = await tx.userSalon.findMany({
           where: {
             salonId: { in: orgSalonIds },
@@ -397,22 +306,20 @@ export async function createUser(data: UserFormData): Promise<ActionResult<{ id:
           email: userData.email,
           password: hashedPassword,
           phone: userData.phone || null,
-          isServiceProvider: data.isServiceProvider ?? false,
           salonId: authResult.salonId,
-          roleDefinitionId,
         },
       });
 
-      await tx.userSalon.create({
-        data: {
-          userId: newUser.id,
-          salonId: authResult.salonId,
-          roleDefinitionId,
-        },
+      await tx.userSalon.createMany({
+        data: [
+          { userId: newUser.id, salonId: authResult.salonId, roleDefinitionId, isServiceProvider: isServiceProvider ?? false },
+          ...extra.map((b) => ({ userId: newUser.id, salonId: b.salonId, roleDefinitionId: b.roleId, isServiceProvider: b.isServiceProvider })),
+        ],
       });
 
       return newUser;
     });
+    if (!user) return { success: false, error: phoneTaken(samePhone!) };
   } catch (error) {
     if (error instanceof Error && error.message === SEAT_LIMIT_REACHED) {
       return {
@@ -427,9 +334,8 @@ export async function createUser(data: UserFormData): Promise<ActionResult<{ id:
     action: "USER_CREATED",
     entityType: "User",
     entityId: user.id,
-    userId: authResult.userId,
-    userRole: authResult.role,
-    details: { email: userData.email, roleDefinitionId, firstName: userData.firstName, lastName: userData.lastName },
+    ...auditActor(authResult),
+    details: { email: userData.email, roleDefinitionId, firstName: userData.firstName, lastName: userData.lastName, ...(extra.length > 0 && { otherBranches: extra.map((b) => b.salonId) }) },
   });
 
   revalidatePath("/dashboard/staff");
@@ -440,7 +346,7 @@ export async function createUser(data: UserFormData): Promise<ActionResult<{ id:
 export async function updateUser(data: UserUpdateData): Promise<ActionResult<{ id: string }>> {
   const authResult = await checkAuthBasic();
   if (!authResult) {
-    return { success: false, error: "Unauthorized" };
+    return { success: false, error: "You don't have permission to do this." };
   }
   if (!authResult.isSuperAdmin && !(await isModuleEnabled(authResult.salonId, "staff"))) {
     return { success: false, error: "Staff is not enabled for this salon." };
@@ -461,7 +367,7 @@ export async function updateUser(data: UserUpdateData): Promise<ActionResult<{ i
   if (!isSelfEdit) {
     const hasUpdatePerm = await hasPermission(authResult.roleId || null, "staff:update", authResult.isSuperAdmin, authResult.salonId, authResult.userId);
     if (!hasUpdatePerm) {
-      return { success: false, error: "Unauthorized" };
+      return { success: false, error: "You don't have permission to do this." };
     }
   }
 
@@ -477,20 +383,18 @@ export async function updateUser(data: UserUpdateData): Promise<ActionResult<{ i
   // Verify membership via UserSalon, not the volatile User.salonId (a branch
   // member's may point at a different salon). The membership also carries the
   // user's role AT THIS SALON — role definitions are per-salon, so we must use
-  // this (not the denormalized User.roleDefinitionId, which reflects the user's
-  // last-active salon) for the hierarchy check.
+  // this for the hierarchy check.
   const membership = await prisma.userSalon.findFirst({
-    where: { userId: id, salonId: authResult.salonId, isActive: true },
-    select: { roleDefinitionId: true, roleDefinition: { select: { slug: true } } },
+    where: { userId: id, salonId: authResult.salonId, isActive: true, user: { isSuperAdmin: false } }, // never the platform's super admin
+    select: { roleDefinitionId: true, isServiceProvider: true, roleDefinition: { select: { slug: true, isSystem: true } } },
   });
   if (!membership) {
     return { success: false, error: "User is not a member of this salon" };
   }
+  // "Can take bookings" is per branch: this edit changes it at this branch only
+  const bookableChanges = updateData.isServiceProvider !== undefined && updateData.isServiceProvider !== membership.isServiceProvider;
 
   const existingRoleDefId = membership.roleDefinitionId;
-  if (!existingRoleDefId) {
-    return { success: false, error: "User has no role assigned" };
-  }
   const targetIsOwner = membership.roleDefinition?.slug === SYSTEM_ROLES.OWNER;
 
   if (isSelfEdit) {
@@ -501,81 +405,114 @@ export async function updateUser(data: UserUpdateData): Promise<ActionResult<{ i
     if (newRoleDefId && newRoleDefId !== existingRoleDefId) {
       return { success: false, error: "You can't change your own role — ask your owner or an admin to change it for you." };
     }
+    // Nor switch your own account off (or on): the same rule as the Deactivate button
+    if (updateData.isActive !== undefined && updateData.isActive !== existingUser.isActive) {
+      return { success: false, error: "You cannot deactivate your own account" };
+    }
 
-    // Self-edit: only Owner can toggle isServiceProvider for themselves
-    if (updateData.isServiceProvider !== undefined && updateData.isServiceProvider !== existingUser.isServiceProvider) {
-      if (authResult.role !== SYSTEM_ROLES.OWNER && !authResult.isSuperAdmin) {
-        return { success: false, error: "You can't change your own service provider status. Ask the salon owner to update it for you." };
+    // Self-edit: only an Owner here (or the organization's owner) may switch their own bookings
+    if (bookableChanges) {
+      if (!(await ownBookingsSwitchable(authResult, authResult.salonId, membership.roleDefinition))) {
+        return { success: false, error: "You can't change whether you take bookings. Ask the owner to change it for you." };
       }
     }
   } else {
     // Editing others: check hierarchy
-    if (!(await canManageRole(authResult.roleId, existingRoleDefId, authResult.isSuperAdmin, authResult.salonId))) {
+    if (!(await canManageRole(authResult.roleId, existingRoleDefId, authResult.isSuperAdmin, authResult.salonId)) && !(await isOrgOwnerOver(authResult.userId, id, authResult.salonId))) {
       return {
         success: false,
         error: targetIsOwner
           ? "The owner's profile can only be edited by the owner."
-          : "You can only edit staff members whose role is below your own.",
+          : "You can only make this change for someone with a lower role than yours.",
       };
+    }
+    // A role-only change here stays with this branch's check above; shared details need every branch's.
+    if (changesSharedDetails(existingUser, updateData)) {
+      const refusal = await accountChangeRefusal(authResult, existingUser);
+      if (refusal) return { success: false, error: refusal };
     }
 
     // If changing role, check if can assign new role
     if (newRoleDefId && newRoleDefId !== existingRoleDefId) {
       if (!(await canManageRole(authResult.roleId, newRoleDefId, authResult.isSuperAdmin, authResult.salonId))) {
-        return { success: false, error: "You can only assign roles below your own." };
+        return { success: false, error: "You can only give someone a role lower than yours." };
       }
     }
   }
 
   // Check if email is being changed and if it's already taken
-  if (updateData.email !== existingUser.email) {
+  if (updateData.email !== undefined && updateData.email !== existingUser.email) {
     const emailExists = await prisma.user.findUnique({
       where: { email: updateData.email },
     });
-    if (emailExists) {
+    if (emailExists || isSuperAdminEmail(updateData.email)) { // the platform's super-admin address is reserved
       return { success: false, error: "A user with this email already exists" };
     }
   }
 
-  // Update user and sync UserSalon roleDefinitionId if changed
-  await prisma.$transaction(async (tx) => {
+  // A phone number belongs to one person in the organization: checked inside the save, one at a time
+  const phoneChanges = updateData.phone !== undefined && (updateData.phone || null) !== existingUser.phone;
+  const { getOrgRootSalonId, getOrganizationSalonIds } = await import("./branch");
+  const [orgRootId, orgSalonIds] = phoneChanges ? await Promise.all([getOrgRootSalonId(authResult.salonId), getOrganizationSalonIds(authResult.salonId)]) : ["", []];
+
+  // Update the person, and their role at this salon if it changed
+  const roleChanges = !isSelfEdit && Boolean(newRoleDefId) && newRoleDefId !== existingRoleDefId;
+  const outcome = await prisma.$transaction(async (tx) => {
+    if (phoneChanges) {
+      await lockOrgPeople(tx, orgRootId);
+      const taken = await orgUserWithPhone(orgSalonIds, updateData.phone, id, tx);
+      if (taken) return taken;
+    }
+    // Shared details: decided again while both people's places are held (a role given meanwhile elsewhere counts)
+    const refused = !isSelfEdit && changesSharedDetails(existingUser, updateData) ? await accountRefusalWhileHeld(tx, authResult, existingUser) : null; // your own: always yours
+    if (refused) return { refused };
+    // Their place here changes one save at a time with the Branches editor's, and only if their role is still the one
+    // the checks above judged (a change made meanwhile is never undone by this one)
+    if (roleChanges || bookableChanges) {
+      await lockStaffPlaces(tx, id);
+      const now = await tx.userSalon.findFirst({ where: { userId: id, salonId: authResult.salonId, isActive: true }, select: { roleDefinitionId: true } });
+      if (!now) return "removed" as const;
+      if (now.roleDefinitionId !== existingRoleDefId) return "changed" as const;
+    }
     await tx.user.update({
-      where: { id, salonId: authResult.salonId },
+      where: { id }, // membership checked above (User.salonId goes stale for branch members)
       data: {
-        firstName: updateData.firstName,
-        lastName: updateData.lastName,
-        email: updateData.email,
-        phone: updateData.phone || null,
-        ...(!isSelfEdit && newRoleDefId && newRoleDefId !== existingRoleDefId && { roleDefinitionId: newRoleDefId }),
-        ...(updateData.isActive !== undefined && { isActive: updateData.isActive }),
-        ...(updateData.isServiceProvider !== undefined && { isServiceProvider: updateData.isServiceProvider }),
+        // Only what was sent AND differs from now: a detail left out, or sent as it already is, isn't written at all.
+        // (The profile's editors send only what the person changed in the form, so others' edits aren't undone.)
+        ...(updateData.firstName !== undefined && updateData.firstName !== existingUser.firstName && { firstName: updateData.firstName }),
+        ...(updateData.lastName !== undefined && updateData.lastName !== existingUser.lastName && { lastName: updateData.lastName }),
+        ...(updateData.email !== undefined && updateData.email !== existingUser.email && { email: updateData.email }),
+        ...(phoneChanges && { phone: updateData.phone || null }),
+        ...(updateData.isActive !== undefined && updateData.isActive !== existingUser.isActive && { isActive: updateData.isActive }),
       },
     });
 
-    // Keep UserSalon.roleDefinitionId in sync with the denormalized User.roleDefinitionId
-    if (!isSelfEdit && newRoleDefId && newRoleDefId !== existingRoleDefId) {
-      await tx.userSalon.upsert({
+    // Their role and "Takes bookings" here live only on this membership
+    if (roleChanges || bookableChanges) {
+      await tx.userSalon.update({
         where: { userId_salonId: { userId: id, salonId: authResult.salonId } },
-        update: { roleDefinitionId: newRoleDefId },
-        create: { userId: id, salonId: authResult.salonId, roleDefinitionId: newRoleDefId },
+        data: { ...(roleChanges && { roleDefinitionId: newRoleDefId }), ...(bookableChanges && { isServiceProvider: updateData.isServiceProvider }) },
       });
     }
+    return null;
   });
+  if (outcome === "removed") return { success: false, error: "They no longer work at this branch. Refresh the page and try again." };
+  if (outcome === "changed") return { success: false, error: "Their role changed in the meantime. Refresh the page and try again." };
+  if (outcome && "refused" in outcome) return { success: false, error: outcome.refused };
+  if (outcome) return { success: false, error: phoneTaken(outcome) }; // someone else has that phone number
 
   const changes: Record<string, { from: string; to: string }> = {};
-  if (updateData.email !== existingUser.email) changes.email = { from: existingUser.email, to: updateData.email };
+  if (updateData.email !== undefined && updateData.email !== existingUser.email) changes.email = { from: existingUser.email, to: updateData.email };
   if (newRoleDefId && newRoleDefId !== existingRoleDefId) changes.roleDefinitionId = { from: existingRoleDefId, to: newRoleDefId };
-  if (updateData.firstName !== existingUser.firstName) changes.firstName = { from: existingUser.firstName, to: updateData.firstName };
-  if (updateData.lastName !== existingUser.lastName) changes.lastName = { from: existingUser.lastName, to: updateData.lastName };
+  if (updateData.firstName !== undefined && updateData.firstName !== existingUser.firstName) changes.firstName = { from: existingUser.firstName, to: updateData.firstName };
+  if (updateData.lastName !== undefined && updateData.lastName !== existingUser.lastName) changes.lastName = { from: existingUser.lastName, to: updateData.lastName };
+  if (phoneChanges) changes.phone = { from: existingUser.phone ?? "", to: updateData.phone || "" };
+  if (updateData.isActive !== undefined && updateData.isActive !== existingUser.isActive) changes.isActive = { from: String(existingUser.isActive), to: String(updateData.isActive) };
 
-  await logAudit({
-    action: "USER_UPDATED",
-    entityType: "User",
-    entityId: id,
-    userId: authResult.userId,
-    userRole: authResult.role,
-    details: changes,
-  });
+  // Logged only when something changed
+  if (Object.keys(changes).length > 0 || bookableChanges) {
+    await logAudit({ action: "USER_UPDATED", entityType: "User", entityId: id, ...auditActor(authResult), details: { ...changes, ...(bookableChanges && { isServiceProvider: { from: String(!updateData.isServiceProvider), to: String(updateData.isServiceProvider) } }) } });
+  }
 
   revalidatePath("/dashboard/staff");
   revalidatePath(`/dashboard/staff/${id}`);
@@ -586,7 +523,7 @@ export async function updateUser(data: UserUpdateData): Promise<ActionResult<{ i
 export async function changePassword(data: PasswordChangeData): Promise<ActionResult> {
   const authResult = await checkAuth("staff:update");
   if (!authResult) {
-    return { success: false, error: "Unauthorized" };
+    return { success: false, error: "You don't have permission to do this." };
   }
 
   // Validate input
@@ -606,46 +543,47 @@ export async function changePassword(data: PasswordChangeData): Promise<ActionRe
     return { success: false, error: "User not found" };
   }
 
-  if (existingUser.salonId !== authResult.salonId) {
-    return { success: false, error: "User is not a member of this salon" };
-  }
+  // Membership + role come from UserSalon at the current salon, not the stale User.salonId stamp.
+  const membership = await prisma.userSalon.findFirst({ where: { userId, salonId: authResult.salonId, isActive: true, user: { isSuperAdmin: false } }, select: { roleDefinitionId: true } });
+  if (!membership) return { success: false, error: "User is not a member of this salon" };
 
-  const targetRoleDefId = existingUser.roleDefinitionId;
-  if (!targetRoleDefId) {
-    return { success: false, error: "User has no role assigned" };
-  }
-
-  // Check if the user can manage the target user
-  if (!(await canManageRole(authResult.roleId, targetRoleDefId, authResult.isSuperAdmin, authResult.salonId))) {
+  // Check if the user can manage the target user (one password signs them in at every branch they work at)
+  if (!(await canManageRole(authResult.roleId, membership.roleDefinitionId, authResult.isSuperAdmin, authResult.salonId)) && !(await isOrgOwnerOver(authResult.userId, userId, authResult.salonId))) {
     return { success: false, error: "You cannot modify this user's password" };
   }
+  const refusal = await accountChangeRefusal(authResult, existingUser);
+  if (refusal) return { success: false, error: refusal };
+
+  const place = await auditPlace(authResult);
+  if (!place) return { success: false, error: NOT_SAVED };
 
   // Hash new password
   const hashedPassword = await bcrypt.hash(newPassword, 12);
 
-  // Update password
-  await prisma.user.update({
-    where: { id: userId, salonId: authResult.salonId },
-    data: { password: hashedPassword },
+  // Saved only if still allowed while both people's places are held (a role given meanwhile at another branch counts)
+  const refusedNow = await prisma.$transaction(async (tx) => {
+    const refused = await accountRefusalWhileHeld(tx, authResult, existingUser);
+    if (!refused) await tx.user.update({ where: { id: userId }, data: { password: hashedPassword } });
+    return refused;
   });
+  if (refusedNow) return { success: false, error: refusedNow };
 
   await logAudit({
     action: "PASSWORD_CHANGED",
     entityType: "User",
     entityId: userId,
-    userId: authResult.userId,
-    userRole: authResult.role,
-    details: { targetUser: existingUser.email },
+    ...accountAudit(authResult, place, { targetUser: existingUser.email }),
   });
 
   return { success: true, data: undefined };
 }
 
-export async function toggleUserActive(id: string): Promise<ActionResult<{ isActive: boolean }>> {
+export async function toggleUserActive(id: string, want?: boolean): Promise<ActionResult<{ isActive: boolean }>> {
   const authResult = await checkAuth("staff:update");
   if (!authResult) {
-    return { success: false, error: "Unauthorized" };
+    return { success: false, error: "You don't have permission to do this." };
   }
+  if (typeof id !== "string" || !id || (want !== undefined && typeof want !== "boolean")) return { success: false, error: "Invalid request" };
 
   // Get current user data
   const existingUser = await prisma.user.findUnique({
@@ -659,7 +597,7 @@ export async function toggleUserActive(id: string): Promise<ActionResult<{ isAct
   // Membership + role come from UserSalon at the current salon (roles are
   // per-salon; User.salonId is the volatile last-active stamp).
   const membership = await prisma.userSalon.findFirst({
-    where: { userId: id, salonId: authResult.salonId, isActive: true },
+    where: { userId: id, salonId: authResult.salonId, isActive: true, user: { isSuperAdmin: false } }, // never the platform's super admin
     select: { roleDefinitionId: true },
   });
   if (!membership) {
@@ -667,9 +605,6 @@ export async function toggleUserActive(id: string): Promise<ActionResult<{ isAct
   }
 
   const targetRoleDefId = membership.roleDefinitionId;
-  if (!targetRoleDefId) {
-    return { success: false, error: "User has no role assigned" };
-  }
 
   // Prevent deactivating yourself — checked before the hierarchy check so the
   // user gets the accurate message (not the generic "role below your own").
@@ -678,35 +613,56 @@ export async function toggleUserActive(id: string): Promise<ActionResult<{ isAct
   }
 
   // Check if the user can manage the target user
-  if (!(await canManageRole(authResult.roleId, targetRoleDefId, authResult.isSuperAdmin, authResult.salonId))) {
-    return { success: false, error: "You can only deactivate staff members whose role is below your own." };
+  if (!(await canManageRole(authResult.roleId, targetRoleDefId, authResult.isSuperAdmin, authResult.salonId)) && !(await isOrgOwnerOver(authResult.userId, id, authResult.salonId))) {
+    return { success: false, error: "You can only make this change for someone with a lower role than yours." };
   }
+  const refusal = await accountChangeRefusal(authResult, existingUser);
+  if (refusal) return { success: false, error: refusal };
 
-  // Toggle active status (User.isActive is global, not per-salon)
-  const updatedUser = await prisma.user.update({
-    where: { id },
-    data: { isActive: !existingUser.isActive },
+  // Set the state asked for (`want`), so a page loaded earlier can't flip it back; else toggle. Global, not per-salon.
+  // Written only if it isn't so already, decided by the write itself: a change made meanwhile is neither undone by
+  // a toggle nor reported as this one (nothing changed, so nothing is logged)
+  const next = want ?? !existingUser.isActive;
+  const place = await auditPlace(authResult);
+  if (!place) return { success: false, error: NOT_SAVED };
+  const saved = await prisma.$transaction(async (tx) => { // only if still allowed while both people's places are held
+    const refused = await accountRefusalWhileHeld(tx, authResult, existingUser);
+    return refused ? { refused, count: 0 } : { refused, count: (await tx.user.updateMany({ where: { id, isActive: !next }, data: { isActive: next } })).count };
   });
+  if (saved.refused) return { success: false, error: saved.refused };
+  if (saved.count === 0) return { success: true, data: { isActive: next } };
 
   await logAudit({
-    action: updatedUser.isActive ? "USER_ACTIVATED" : "USER_DEACTIVATED",
+    action: next ? "USER_ACTIVATED" : "USER_DEACTIVATED",
     entityType: "User",
     entityId: id,
-    userId: authResult.userId,
-    userRole: authResult.role,
-    details: { targetUser: existingUser.email, targetRoleDefId },
+    ...accountAudit(authResult, place, { targetUser: existingUser.email, targetRoleDefId }),
   });
 
   revalidatePath("/dashboard/staff");
   revalidatePath(`/dashboard/staff/${id}`);
 
-  return { success: true, data: { isActive: updatedUser.isActive } };
+  return { success: true, data: { isActive: next } };
+}
+
+// Anything else sent (a role, an active flag) is dropped, not saved
+const staffDetailsSchema = userUpdateSchema.pick({ id: true, firstName: true, lastName: true, email: true, phone: true });
+
+/**
+ * Saves only the details given (the profile's name editor sends the name, its contact card the email and phone),
+ * so two edits saved at once each keep the other's change. Only these four: role, bookings and active status have
+ * their own actions. Everything is checked as in updateUser.
+ */
+export async function updateStaffDetails(changes: { id: string; firstName?: string; lastName?: string; email?: string; phone?: string }): Promise<ActionResult<{ id: string }>> {
+  const parsed = staffDetailsSchema.safeParse(changes);
+  if (!parsed.success) return { success: false, error: parsed.error.issues[0].message };
+  return updateUser(parsed.data);
 }
 
 export async function deleteUser(id: string): Promise<ActionResult> {
   const authResult = await checkAuth("staff:delete");
   if (!authResult) {
-    return { success: false, error: "Unauthorized" };
+    return { success: false, error: "You don't have permission to do this." };
   }
 
   // Get current user data
@@ -716,9 +672,10 @@ export async function deleteUser(id: string): Promise<ActionResult> {
       _count: {
         select: {
           // Involvement in appointments is now via per-service assignments (no appointment.staffId).
-          appointmentServices: { where: { salonId: authResult.salonId } },
-          sales: { where: { salonId: authResult.salonId } },
-          recurringSeries: { where: { salonId: authResult.salonId } },
+          // Every branch's: the delete below removes the account everywhere.
+          appointmentServices: true,
+          sales: true,
+          recurringSeries: true,
         },
       },
     },
@@ -731,7 +688,7 @@ export async function deleteUser(id: string): Promise<ActionResult> {
   // Membership + role come from UserSalon at the current salon (roles are
   // per-salon; User.salonId is the volatile last-active stamp).
   const membership = await prisma.userSalon.findFirst({
-    where: { userId: id, salonId: authResult.salonId, isActive: true },
+    where: { userId: id, salonId: authResult.salonId, isActive: true, user: { isSuperAdmin: false } }, // never the platform's super admin
     select: { roleDefinitionId: true },
   });
   if (!membership) {
@@ -739,9 +696,6 @@ export async function deleteUser(id: string): Promise<ActionResult> {
   }
 
   const targetRoleDefId = membership.roleDefinitionId;
-  if (!targetRoleDefId) {
-    return { success: false, error: "User has no role assigned" };
-  }
 
   // Prevent deleting yourself — checked before the hierarchy check so the user
   // gets the accurate message (not the generic "role below your own").
@@ -750,30 +704,39 @@ export async function deleteUser(id: string): Promise<ActionResult> {
   }
 
   // Check if the user can manage the target user
-  if (!(await canManageRole(authResult.roleId, targetRoleDefId, authResult.isSuperAdmin, authResult.salonId))) {
-    return { success: false, error: "You can only delete staff members whose role is below your own." };
+  if (!(await canManageRole(authResult.roleId, targetRoleDefId, authResult.isSuperAdmin, authResult.salonId)) && !(await isOrgOwnerOver(authResult.userId, id, authResult.salonId))) {
+    return { success: false, error: "You can only make this change for someone with a lower role than yours." };
   }
+  const refusal = await accountChangeRefusal(authResult, existingUser);
+  if (refusal) return { success: false, error: refusal };
 
   // Check for existing data - recommend deactivation instead
-  if (existingUser._count.appointmentServices > 0 || existingUser._count.sales > 0 || existingUser._count.recurringSeries > 0) {
-    return {
-      success: false,
-      error: "This user has associated appointments, sales, or recurring series. Please deactivate the account instead of deleting.",
-    };
-  }
+  // A booking handed to someone else still remembers them (to give it back), so that counts as history too
+  const handedOn = await prisma.appointment.count({ where: { pastStaffIds: { has: id } } });
+  if (existingUser._count.appointmentServices > 0 || existingUser._count.sales > 0 || existingUser._count.recurringSeries > 0 || handedOn > 0) return { success: false, error: KEEP_HISTORY };
 
-  // Delete the user (global; membership + hierarchy verified above)
-  await prisma.user.delete({
-    where: { id },
-  });
+  const place = await auditPlace(authResult);
+  if (!place) return { success: false, error: NOT_SAVED };
+
+  // Delete the user (global): only if still allowed while both people's places are held (a role given meanwhile counts)
+  try {
+    const refused = await prisma.$transaction(async (tx) => {
+      const why = await accountRefusalWhileHeld(tx, authResult, existingUser);
+      if (!why) await tx.user.delete({ where: { id } });
+      return why;
+    });
+    if (refused) return { success: false, error: refused };
+  } catch (error) {
+    // Other records (sale items, refunds, expenses, payroll) also keep the account; the database refuses.
+    if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === "P2003") return { success: false, error: KEEP_HISTORY };
+    throw error;
+  }
 
   await logAudit({
     action: "USER_DELETED",
     entityType: "User",
     entityId: id,
-    userId: authResult.userId,
-    userRole: authResult.role,
-    details: { email: existingUser.email, roleDefinitionId: targetRoleDefId, firstName: existingUser.firstName, lastName: existingUser.lastName },
+    ...accountAudit(authResult, place, { email: existingUser.email, roleDefinitionId: targetRoleDefId, firstName: existingUser.firstName, lastName: existingUser.lastName }),
   });
 
   revalidatePath("/dashboard/staff");
@@ -785,7 +748,7 @@ export async function deleteUser(id: string): Promise<ActionResult> {
 export async function getActiveStaff(branchFilter: "current" | "all" = "current"): Promise<ActionResult<{ id: string; firstName: string; lastName: string; role: string }[]>> {
   const authResult = await checkAuth("staff:view");
   if (!authResult) {
-    return { success: false, error: "Unauthorized" };
+    return { success: false, error: "You don't have permission to do this." };
   }
 
   try {
@@ -801,7 +764,7 @@ export async function getActiveStaff(branchFilter: "current" | "all" = "current"
       where: {
         salonId: salonFilter,
         isActive: true,
-        user: { isActive: true },
+        user: { isActive: true, isSuperAdmin: false },
       },
       select: {
         roleDefinitionId: true,

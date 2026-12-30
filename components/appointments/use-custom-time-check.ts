@@ -6,7 +6,7 @@ import { formatInTz } from "@/lib/utils/timezone";
 // The salon-local calendar day ("yyyy-MM-dd") encoded by a picked date. Matches how buildInstant
 // reads selectedDate (its local Y/M/D fields ARE the salon day), so it lines up with formatInTz of a
 // resolved instant.
-const localDayKey = (d: Date) =>
+const localDayKey = (d: Date): string =>
   `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
 
 // Server-checked status of the typed custom time (business hours, past, provider conflict).
@@ -22,6 +22,17 @@ export type CustomTimeCheck = {
 };
 
 type Assignment = { serviceId: string; staffId: string };
+
+/** What the hook gives the booking form. */
+interface UseCustomTimeCheck {
+  customTime: string;
+  customTimeMode: boolean;
+  customTimeCheck: CustomTimeCheck;
+  customTimeReady: boolean;
+  applyCustomTime: (hhmm: string, day?: Date) => void;
+  setCustomTimeMode: (on: boolean) => void;
+  clearForSlot: () => void;
+}
 
 interface UseCustomTimeCheckParams {
   /** Service→staff pairs to conflict-check (empty = nothing to check yet). */
@@ -64,7 +75,7 @@ export function useCustomTimeCheck({
   setStartTime,
   setSelectedDate,
   clearSlotError,
-}: UseCustomTimeCheckParams) {
+}: UseCustomTimeCheckParams): UseCustomTimeCheck {
   // A custom "HH:MM" start time typed by staff — lets them book at any minute (e.g. 9:20), not just
   // the listed interval slots. Empty = using a listed slot. The server still conflict-checks it.
   const [customTime, setCustomTime] = useState<string>("");
@@ -101,7 +112,7 @@ export function useCustomTimeCheck({
 
   // Ask the server whether a typed custom start time is bookable (business hours, past, conflict),
   // then show a friendly inline message. Debounced by the caller; guarded against stale responses.
-  const runCustomTimeCheck = async (startInstant: Date) => {
+  const runCustomTimeCheck = async (startInstant: Date): Promise<void> => {
     if (assignments.length === 0) {
       // No service+staff to check against — don't leave the status stuck on "checking".
       setCustomTimeCheck({ status: "idle" });
@@ -139,7 +150,9 @@ export function useCustomTimeCheck({
         ? "That time has already passed — pick a later time."
         : data.reason === "outside-hours"
           ? `Outside business hours (${data.openLabel}–${data.closeLabel}).`
-          : "That time overlaps another booking for this staff — pick a free time.";
+          : data.reason === "staff-hours"
+            ? `${data.message ?? "That staff member isn't working then."} Pick another time.`
+            : "That time overlaps another booking for this staff — pick a free time.";
     setCustomTimeCheck({
       status: "invalid",
       message,
@@ -151,7 +164,7 @@ export function useCustomTimeCheck({
 
   // Apply a typed custom start time (HH:MM). An optional `day` moves the form to a later date first
   // (used when accepting a suggestion whose next-free slot rolled to another day).
-  const applyCustomTime = (hhmm: string, day?: Date) => {
+  const applyCustomTime = (hhmm: string, day?: Date): void => {
     setCustomTime(hhmm);
     if (day) setSelectedDate(day);
     if (customTimeTimer.current) clearTimeout(customTimeTimer.current);
@@ -174,7 +187,7 @@ export function useCustomTimeCheck({
 
   // Flip the "Custom time" header toggle. Turning it on clears any auto-picked slot so nothing
   // books until a minute is typed; turning it off clears the typed time so slot auto-select resumes.
-  const setMode = (on: boolean) => {
+  const setMode = (on: boolean): void => {
     setCustomTimeMode(on);
     if (customTimeTimer.current) clearTimeout(customTimeTimer.current);
     customTimeSeq.current++; // cancel any in-flight check
@@ -202,7 +215,7 @@ export function useCustomTimeCheck({
 
   // Picking a listed slot clears any custom time (the slot wins). Like the other entry points, bump
   // the sequence and drop any pending debounce so a late in-flight check can't revive the old time.
-  const clearForSlot = () => {
+  const clearForSlot = (): void => {
     if (customTimeTimer.current) clearTimeout(customTimeTimer.current);
     customTimeSeq.current++; // cancel any in-flight check
     setCustomTime("");

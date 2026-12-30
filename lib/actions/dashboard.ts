@@ -103,7 +103,7 @@ export async function getDashboardStats(params?: {
 }): Promise<ActionResult<DashboardStats>> {
   const authResult = await checkAuthBasic();
   if (!authResult) {
-    return { success: false, error: "Unauthorized" };
+    return { success: false, error: "You don't have permission to do this." };
   }
 
   try {

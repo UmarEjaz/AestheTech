@@ -2,6 +2,7 @@
 
 import { prisma } from "@/lib/prisma";
 import { checkAuth } from "@/lib/auth-helpers";
+import { mayManagePersonHere } from "@/lib/user-account-guard";
 import { invalidatePermissionCache, invalidateUserPermissionCache } from "@/lib/redis";
 import { logAudit } from "@/lib/actions/audit";
 import {
@@ -33,7 +34,7 @@ export interface PermissionMatrixData {
 export async function getPermissionMatrix(): Promise<ActionResult<PermissionMatrixData>> {
   const authResult = await checkAuth("permissions:manage");
   if (!authResult) {
-    return { success: false, error: "Unauthorized" };
+    return { success: false, error: "You don't have permission to do this." };
   }
 
   try {
@@ -117,7 +118,7 @@ export async function updateRolePermissions(input: {
 }): Promise<ActionResult<null>> {
   const authResult = await checkAuth("permissions:manage");
   if (!authResult) {
-    return { success: false, error: "Unauthorized" };
+    return { success: false, error: "You don't have permission to do this." };
   }
 
   // Validate input shape
@@ -316,7 +317,7 @@ export async function updateRolePermissions(input: {
 export async function resetRolePermissionsToDefaults(roleDefinitionId: string): Promise<ActionResult<null>> {
   const authResult = await checkAuth("permissions:manage");
   if (!authResult) {
-    return { success: false, error: "Unauthorized" };
+    return { success: false, error: "You don't have permission to do this." };
   }
 
   try {
@@ -427,7 +428,7 @@ export async function getUserPermissionOverrides(
 ): Promise<ActionResult<UserPermissionOverrideData>> {
   const authResult = await checkAuth("permissions:manage");
   if (!authResult) {
-    return { success: false, error: "Unauthorized" };
+    return { success: false, error: "You don't have permission to do this." };
   }
 
   try {
@@ -448,13 +449,7 @@ export async function getUserPermissionOverrides(
 
     // Hierarchy guard: same check applied by updateUserPermissions/clearUserPermissionOverrides.
     // The read path needs it too so a caller can't peek at override state for higher-level users.
-    const { canManageRole } = await import("@/lib/permissions");
-    if (!(await canManageRole(
-      authResult.roleId,
-      membership.roleDefinitionId,
-      authResult.isSuperAdmin,
-      authResult.salonId
-    ))) {
+    if (!(await mayManagePersonHere(authResult, targetUserId, membership.roleDefinitionId))) {
       return { success: false, error: "You cannot view permissions for this user" };
     }
 
@@ -527,7 +522,7 @@ export async function updateUserPermissions(
 ): Promise<ActionResult<null>> {
   const authResult = await checkAuth("permissions:manage");
   if (!authResult) {
-    return { success: false, error: "Unauthorized" };
+    return { success: false, error: "You don't have permission to do this." };
   }
 
   // Validate input
@@ -554,8 +549,8 @@ export async function updateUserPermissions(
     }
 
     // Enforce role hierarchy: you can only set overrides on users you can manage
-    const { canManageRole } = await import("@/lib/permissions");
-    if (!(await canManageRole(authResult.roleId, membership.roleDefinitionId, authResult.isSuperAdmin, authResult.salonId))) {
+    // The organization's owner may also set them for a branch's Owner (never for a co-owner)
+    if (!(await mayManagePersonHere(authResult, targetUserId, membership.roleDefinitionId))) {
       return { success: false, error: "You cannot modify permissions for this user" };
     }
 
@@ -675,7 +670,7 @@ export async function clearUserPermissionOverrides(
 ): Promise<ActionResult<null>> {
   const authResult = await checkAuth("permissions:manage");
   if (!authResult) {
-    return { success: false, error: "Unauthorized" };
+    return { success: false, error: "You don't have permission to do this." };
   }
 
   try {
@@ -689,8 +684,8 @@ export async function clearUserPermissionOverrides(
       return { success: false, error: "User not found in this salon" };
     }
 
-    const { canManageRole } = await import("@/lib/permissions");
-    if (!(await canManageRole(authResult.roleId, membership.roleDefinitionId, authResult.isSuperAdmin, authResult.salonId))) {
+    // The organization's owner may also set them for a branch's Owner (never for a co-owner)
+    if (!(await mayManagePersonHere(authResult, targetUserId, membership.roleDefinitionId))) {
       return { success: false, error: "You cannot modify permissions for this user" };
     }
 

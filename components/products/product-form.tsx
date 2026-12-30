@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useState, type ReactElement } from "react";
 import { useRouter } from "next/navigation";
 import { useForm, Controller } from "react-hook-form";
 import { zodResolver } from "@hookform/resolvers/zod";
@@ -40,7 +40,7 @@ interface ProductFormProps {
   currencyCode?: string;
 }
 
-export function ProductForm({ product, mode, categories, currencyCode = "USD" }: ProductFormProps) {
+export function ProductForm({ product, mode, categories, currencyCode = "USD" }: ProductFormProps): ReactElement {
   // Refined dropdown order: pin the product's current category at the top (labelled),
   // then show other active categories alphabetically. Other inactive categories are hidden.
   const originalCategoryId = product?.categoryId ?? null;
@@ -75,7 +75,7 @@ export function ProductForm({ product, mode, categories, currencyCode = "USD" }:
     },
   });
 
-  const onSubmit = async (data: ProductFormData) => {
+  const onSubmit = async (data: ProductFormData): Promise<void> => {
     setIsSubmitting(true);
 
     try {
@@ -264,7 +264,7 @@ export function ProductForm({ product, mode, categories, currencyCode = "USD" }:
         </CardContent>
       </Card>
 
-      <div className="flex gap-4">
+      <div className="flex justify-end gap-4">
         <Button
           type="button"
           variant="outline"

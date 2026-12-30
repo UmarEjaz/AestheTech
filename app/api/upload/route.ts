@@ -14,10 +14,10 @@ const EXT_BY_MIME: Record<string, string> = {
 
 const MAX_SIZE = 5 * 1024 * 1024; // 5MB
 
-export async function POST(request: NextRequest) {
+export async function POST(request: NextRequest): Promise<NextResponse> {
   const session = await auth();
   if (!session?.user) {
-    return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+    return NextResponse.json({ error: "You don't have permission to do this." }, { status: 401 });
   }
 
   const salonId = session.user.salonId;
@@ -28,7 +28,7 @@ export async function POST(request: NextRequest) {
   // RBAC check — only users who can manage clients may upload
   const isSuperAdmin = session.user.isSuperAdmin === true;
   if (!session.user.salonRole && !isSuperAdmin) {
-    return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+    return NextResponse.json({ error: "You don't have permission to do this." }, { status: 401 });
   }
   const roleId = session.user.salonRoleId ?? null;
   if (!(await hasPermission(roleId, "clients:update", isSuperAdmin, salonId, session.user.id))) {
@@ -86,10 +86,10 @@ export async function POST(request: NextRequest) {
   }
 }
 
-export async function DELETE(request: NextRequest) {
+export async function DELETE(request: NextRequest): Promise<NextResponse> {
   const session = await auth();
   if (!session?.user) {
-    return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+    return NextResponse.json({ error: "You don't have permission to do this." }, { status: 401 });
   }
 
   const salonId = session.user.salonId;
@@ -99,7 +99,7 @@ export async function DELETE(request: NextRequest) {
 
   const isSuperAdmin = session.user.isSuperAdmin === true;
   if (!session.user.salonRole && !isSuperAdmin) {
-    return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+    return NextResponse.json({ error: "You don't have permission to do this." }, { status: 401 });
   }
   const roleId = session.user.salonRoleId ?? null;
   if (!(await hasPermission(roleId, "clients:update", isSuperAdmin, salonId, session.user.id))) {

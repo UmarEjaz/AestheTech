@@ -1,3 +1,4 @@
+import type { Prisma } from "@prisma/client";
 import { prisma } from "@/lib/prisma";
 import { cacheGet, cacheSet } from "@/lib/redis";
 import { DEFAULT_PERMISSION_ROLES } from "./permissions-defaults";
@@ -137,6 +138,13 @@ function getUserOverrides(salonId: string, userId: string): Promise<Map<string, 
 
 const hierarchyCache = new Map<string, Promise<Record<string, number>>>();
 
+/** Each role's level: system roles, plus this salon's own. Read through `db` (a save's own connection, if in one). */
+async function queryLevels(db: Pick<Prisma.TransactionClient, "roleDefinition">, salonId?: string | null): Promise<Record<string, number>> {
+  const where = salonId ? { OR: [{ salonId: null }, { salonId }], isActive: true } : { isSystem: true, isActive: true };
+  const roleDefs = await db.roleDefinition.findMany({ where, select: { id: true, hierarchyLevel: true } });
+  return Object.fromEntries(roleDefs.map((rd) => [rd.id, rd.hierarchyLevel]));
+}
+
 /**
  * Load role hierarchy levels from DB, with fallback to system defaults.
  * Returns a map of roleDefinitionId → hierarchyLevel.
@@ -150,23 +158,8 @@ async function loadHierarchyLevels(salonId?: string | null): Promise<Record<stri
 
   try {
     // Query role definitions: system roles (salonId=null) + salon custom roles
-    const where = salonId
-      ? { OR: [{ salonId: null }, { salonId }], isActive: true }
-      : { isSystem: true, isActive: true };
-
-    const roleDefs = await prisma.roleDefinition.findMany({
-      where,
-      select: { id: true, hierarchyLevel: true },
-    });
-
-    if (roleDefs.length === 0) {
-      return {};
-    }
-
-    const levels: Record<string, number> = {};
-    for (const rd of roleDefs) {
-      levels[rd.id] = rd.hierarchyLevel;
-    }
+    const levels = await queryLevels(prisma, salonId);
+    if (Object.keys(levels).length === 0) return {};
 
     // Cache in Redis
     await cacheSet(cacheKey, levels, PERMISSION_CACHE_TTL);
@@ -363,12 +356,14 @@ export async function canManageRole(
   managerRoleId: string | null,
   targetRoleId: string,
   isSuperAdmin = false,
-  salonId?: string | null
+  salonId?: string | null,
+  /** Inside a save: read through it (no second connection while it holds one), uncached. */
+  db?: Pick<Prisma.TransactionClient, "roleDefinition">
 ): Promise<boolean> {
   if (isSuperAdmin) return true;
   if (!managerRoleId) return false;
 
-  const levels = await getHierarchyLevels(salonId);
+  const levels = db ? await queryLevels(db, salonId) : await getHierarchyLevels(salonId);
 
   const managerLevel = levels[managerRoleId];
   const targetLevel = levels[targetRoleId];

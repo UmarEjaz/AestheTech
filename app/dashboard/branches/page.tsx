@@ -10,8 +10,9 @@ import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { Plus, MapPin, Phone, Mail, Users } from "lucide-react";
+import type { ReactElement } from "react";
 
-export default async function BranchesPage() {
+export default async function BranchesPage(): Promise<ReactElement> {
   const session = await auth();
   if (!session) redirect("/login");
 
@@ -83,42 +84,40 @@ export default async function BranchesPage() {
         ) : (
           <div className="grid gap-4 md:grid-cols-2 lg:grid-cols-3">
             {branches.map((branch) => (
-              <Link key={branch.id} href={`/dashboard/branches/${branch.id}`}>
-                <Card className="hover:border-primary/50 transition-colors cursor-pointer h-full">
-                  <CardHeader className="pb-3">
-                    <div className="flex items-start justify-between">
-                      <CardTitle className="text-lg">{branch.name}</CardTitle>
-                      <Badge variant={branch.isActive ? "default" : "secondary"}>
-                        {branch.isActive ? "Active" : "Inactive"}
-                      </Badge>
+              <Card key={branch.id} className="h-full">
+                <CardHeader className="pb-3">
+                  <div className="flex items-start justify-between">
+                    <CardTitle className="text-lg">{branch.name}</CardTitle>
+                    <Badge variant={branch.isActive ? "default" : "secondary"}>
+                      {branch.isActive ? "Active" : "Inactive"}
+                    </Badge>
+                  </div>
+                </CardHeader>
+                <CardContent className="space-y-2 text-sm text-muted-foreground">
+                  {branch.address && (
+                    <div className="flex items-center gap-2">
+                      <MapPin className="h-4 w-4 flex-shrink-0" />
+                      <span className="truncate">{branch.address}</span>
                     </div>
-                  </CardHeader>
-                  <CardContent className="space-y-2 text-sm text-muted-foreground">
-                    {branch.address && (
-                      <div className="flex items-center gap-2">
-                        <MapPin className="h-4 w-4 flex-shrink-0" />
-                        <span className="truncate">{branch.address}</span>
-                      </div>
-                    )}
-                    {branch.phone && (
-                      <div className="flex items-center gap-2">
-                        <Phone className="h-4 w-4 flex-shrink-0" />
-                        <span>{branch.phone}</span>
-                      </div>
-                    )}
-                    {branch.email && (
-                      <div className="flex items-center gap-2">
-                        <Mail className="h-4 w-4 flex-shrink-0" />
-                        <span className="truncate">{branch.email}</span>
-                      </div>
-                    )}
-                    <div className="flex items-center gap-2 pt-1">
-                      <Users className="h-4 w-4 flex-shrink-0" />
-                      <span>{branch._count.users} staff member{branch._count.users !== 1 ? "s" : ""}</span>
+                  )}
+                  {branch.phone && (
+                    <div className="flex items-center gap-2">
+                      <Phone className="h-4 w-4 flex-shrink-0" />
+                      <span>{branch.phone}</span>
                     </div>
-                  </CardContent>
-                </Card>
-              </Link>
+                  )}
+                  {branch.email && (
+                    <div className="flex items-center gap-2">
+                      <Mail className="h-4 w-4 flex-shrink-0" />
+                      <span className="truncate">{branch.email}</span>
+                    </div>
+                  )}
+                  <div className="flex items-center gap-2 pt-1">
+                    <Users className="h-4 w-4 flex-shrink-0" />
+                    <span>{branch._count.userSalons} staff member{branch._count.userSalons !== 1 ? "s" : ""}</span>
+                  </div>
+                </CardContent>
+              </Card>
             ))}
           </div>
         )}

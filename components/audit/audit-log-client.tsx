@@ -1,17 +1,12 @@
 "use client";
 
+import type { ReactElement } from "react";
 import { useRouter, useSearchParams } from "next/navigation";
 import { ShieldCheck, ChevronLeft, ChevronRight, Filter, X } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Badge } from "@/components/ui/badge";
-import {
-  Select,
-  SelectContent,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
-} from "@/components/ui/select";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import {
   Table,
   TableBody,
@@ -89,7 +84,7 @@ function formatDetails(details: unknown): string {
         const v = value as { from: string; to: string };
         return `${key}: ${v.from} → ${v.to}`;
       }
-      return `${key}: ${String(value)}`;
+      return `${key === "doneFrom" ? "Done from" : key}: ${String(value)}`;
     })
     .join(", ");
 }
@@ -108,12 +103,12 @@ export function AuditLogClient({
   staff,
   timezone,
   filters,
-}: AuditLogClientProps) {
+}: AuditLogClientProps): ReactElement {
   const router = useRouter();
   const searchParams = useSearchParams();
   const totalPages = Math.max(1, Math.ceil(total / pageSize));
 
-  const updateFilter = (key: string, value: string | undefined) => {
+  const updateFilter = (key: string, value: string | undefined): void => {
     const params = new URLSearchParams(searchParams.toString());
     if (value) {
       params.set(key, value);
@@ -124,11 +119,11 @@ export function AuditLogClient({
     router.push(`/dashboard/audit-log?${params.toString()}`);
   };
 
-  const clearFilters = () => {
+  const clearFilters = (): void => {
     router.push("/dashboard/audit-log");
   };
 
-  const goToPage = (p: number) => {
+  const goToPage = (p: number): void => {
     const params = new URLSearchParams(searchParams.toString());
     params.set("page", String(p));
     router.push(`/dashboard/audit-log?${params.toString()}`);

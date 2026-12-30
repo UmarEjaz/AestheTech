@@ -57,7 +57,7 @@ export function getEffectiveActor(user: Session["user"]): EffectiveActor {
     };
   }
 
-  // PLATFORM impersonation, or an ordinary user / legacy super admin pinned to a salon.
+  // PLATFORM impersonation, an ordinary tenant user, or an unimpersonated super admin.
   const bypass = user.isSuperAdmin && (!imp || imp.mode === "PLATFORM");
   return {
     userId: user.id,
@@ -67,4 +67,9 @@ export function getEffectiveActor(user: Session["user"]): EffectiveActor {
     isSuperAdmin: bypass,
     expired,
   };
+}
+
+/** Who made a change, for an audit-log entry: the signed-in person, their role, and the branch they're using. */
+export function auditActor(a: { userId: string; role: string; salonId: string }): { userId: string; userRole: string; salonId: string } {
+  return { userId: a.userId, userRole: a.role, salonId: a.salonId };
 }

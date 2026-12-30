@@ -1,7 +1,7 @@
 "use server";
 
 import { prisma } from "@/lib/prisma";
-import { checkAuthBasic } from "@/lib/auth-helpers";
+import { checkSignedIn } from "@/lib/auth-helpers";
 import { ActionResult } from "@/lib/types";
 export type UserSalonItem = {
   salonId: string;
@@ -11,9 +11,9 @@ export type UserSalonItem = {
 };
 
 export async function getUserSalons(): Promise<ActionResult<UserSalonItem[]>> {
-  const authResult = await checkAuthBasic();
+  const authResult = await checkSignedIn(); // not checkAuthBasic: someone removed from the branch they're using must still be able to leave it
   if (!authResult) {
-    return { success: false, error: "Unauthorized" };
+    return { success: false, error: "You don't have permission to do this." };
   }
 
   try {
@@ -51,9 +51,9 @@ export async function getUserSalons(): Promise<ActionResult<UserSalonItem[]>> {
 export async function switchSalon(
   targetSalonId: string
 ): Promise<ActionResult<{ salonId: string; role: string }>> {
-  const authResult = await checkAuthBasic();
+  const authResult = await checkSignedIn(); // not checkAuthBasic: someone removed from the branch they're using must still be able to leave it
   if (!authResult) {
-    return { success: false, error: "Unauthorized" };
+    return { success: false, error: "You don't have permission to do this." };
   }
 
   try {
@@ -79,13 +79,10 @@ export async function switchSalon(
       return { success: false, error: "This salon is not active" };
     }
 
-    // Update user's current salon and roleDefinitionId
+    // Remember this branch so their next sign-in lands here (their role here lives on the membership)
     await prisma.user.update({
       where: { id: authResult.userId },
-      data: {
-        salonId: targetSalonId,
-        roleDefinitionId: userSalon.roleDefinitionId,
-      },
+      data: { salonId: targetSalonId },
     });
 
     return {

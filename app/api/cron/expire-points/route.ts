@@ -14,7 +14,7 @@ export async function GET(request: Request): Promise<NextResponse> {
   const cronSecret = process.env.CRON_SECRET;
 
   if (!cronSecret || !matchesSecret(request.headers.get("authorization"), cronSecret)) {
-    return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+    return NextResponse.json({ error: "You don't have permission to do this." }, { status: 401 });
   }
 
   try {

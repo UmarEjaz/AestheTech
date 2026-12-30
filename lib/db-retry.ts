@@ -10,6 +10,15 @@ import { Prisma } from "@prisma/client";
  * error P2034); that just means "someone else got there first — try again". We retry a few
  * times before giving up.
  */
+/**
+ * "Someone else got there first": P2034 from a normal query, or the same database error (40001) raised by a raw
+ * query, such as a hold on rows another save changed after this one started.
+ */
+export function isSerializationFailure(error: unknown): boolean {
+  if (!(error instanceof Prisma.PrismaClientKnownRequestError)) return false;
+  return error.code === "P2034" || (error.code === "P2010" && (error.meta as { code?: unknown } | undefined)?.code === "40001");
+}
+
 export async function runSerializable<T>(
   fn: (tx: Prisma.TransactionClient) => Promise<T>,
   maxRetries = 3
@@ -22,7 +31,7 @@ export async function runSerializable<T>(
         isolationLevel: Prisma.TransactionIsolationLevel.Serializable,
       });
     } catch (error) {
-      if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === "P2034") {
+      if (isSerializationFailure(error)) {
         lastError = error;
         // Exponential backoff + jitter so two colliding requests don't retry in lockstep and keep
         // conflicting. Skip the wait after the final attempt.

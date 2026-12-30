@@ -2,6 +2,7 @@
 
 import { revalidatePath } from "next/cache";
 import { prisma } from "@/lib/prisma";
+import { auditActor } from "@/lib/effective-actor";
 import { checkAuth } from "@/lib/auth-helpers";
 import { clientSchema, clientUpdateSchema, walkInClientSchema, bookingClientSchema, ClientFormData, ClientSearchParams, WalkInClientData, BookingClientData } from "@/lib/validations/client";
 import { Prisma, LoyaltyTier, AppointmentStatus } from "@prisma/client";
@@ -33,7 +34,7 @@ export async function getClients(params: ClientSearchParams = {}): Promise<Actio
 }>> {
   const authResult = await checkAuth("clients:view");
   if (!authResult) {
-    return { success: false, error: "Unauthorized" };
+    return { success: false, error: "You don't have permission to do this." };
   }
 
   const { query, tags, isActive = true, isWalkIn, page = 1, limit = 10 } = params;
@@ -90,76 +91,72 @@ export async function getClients(params: ClientSearchParams = {}): Promise<Actio
   }
 }
 
-// Function to get client include with fresh date filter (avoids stale date issue)
-function getClientInclude() {
-  return {
-    loyaltyPoints: true,
-    // "Total visits" = completed appointments only (not scheduled/cancelled/no-show).
-    _count: {
-      select: {
-        appointments: { where: { status: "COMPLETED" as const } },
-      },
+// The client's related records; "upcoming" gets today's date from getClientInclude on each call (never a stale one)
+const clientIncludeShape = {
+  loyaltyPoints: true,
+  // "Total visits" = completed appointments only (not scheduled/cancelled/no-show).
+  _count: {
+    select: {
+      appointments: { where: { status: "COMPLETED" as const } },
     },
-    appointments: {
-      orderBy: { startTime: "desc" as const },
-      take: 10,
-      include: {
-        services: {
-          orderBy: { order: "asc" as const },
-          select: {
-            service: { select: { name: true } },
-            staff: { select: { firstName: true, lastName: true } },
-          },
-        },
-      },
-    },
-    sales: {
-      orderBy: { createdAt: "desc" as const },
-      take: 10,
-      include: {
-        items: {
-          include: {
-            service: true,
-            product: true,
-          },
+  },
+  appointments: {
+    orderBy: { startTime: "desc" as const },
+    take: 10,
+    include: {
+      services: {
+        orderBy: { order: "asc" as const },
+        select: {
+          service: { select: { name: true } },
+          staff: { select: { firstName: true, lastName: true } },
         },
       },
     },
-    loyaltyTransactions: {
-      orderBy: { createdAt: "desc" as const },
-      take: 50,
-    },
-    recurringSeries: {
-      orderBy: { createdAt: "desc" as const },
-      include: {
-        service: {
-          select: { name: true, duration: true },
+  },
+  sales: {
+    orderBy: { createdAt: "desc" as const },
+    take: 10,
+    include: { items: { include: { service: true, product: true } } },
+  },
+  loyaltyTransactions: {
+    orderBy: { createdAt: "desc" as const },
+    take: 50,
+  },
+  recurringSeries: {
+    orderBy: { createdAt: "desc" as const },
+    include: {
+      service: {
+        select: { name: true, duration: true },
+      },
+      staff: {
+        select: { firstName: true, lastName: true },
+      },
+      client: {
+        select: { firstName: true, lastName: true },
+      },
+      exceptions: {
+        select: { id: true, date: true, reason: true },
+        orderBy: { date: "asc" as const },
+      },
+      appointments: {
+        where: {
+          startTime: { gte: new Date(0) }, // replaced with now by getClientInclude
+          status: { notIn: ["CANCELLED", "NO_SHOW"] as const },
         },
-        staff: {
-          select: { firstName: true, lastName: true },
-        },
-        client: {
-          select: { firstName: true, lastName: true },
-        },
-        exceptions: {
-          select: { id: true, date: true, reason: true },
-          orderBy: { date: "asc" as const },
-        },
-        appointments: {
-          where: {
-            startTime: { gte: new Date() }, // Evaluated fresh on each call
-            status: { notIn: ["CANCELLED", "NO_SHOW"] as const },
-          },
-          orderBy: { startTime: "asc" as const },
-          select: {
-            id: true,
-            startTime: true,
-            status: true,
-          },
+        orderBy: { startTime: "asc" as const },
+        select: {
+          id: true,
+          startTime: true,
+          status: true,
         },
       },
     },
-  } satisfies Prisma.ClientInclude;
+  },
+} satisfies Prisma.ClientInclude;
+
+function getClientInclude(): typeof clientIncludeShape {
+  const s = clientIncludeShape.recurringSeries, a = s.include.appointments;
+  return { ...clientIncludeShape, recurringSeries: { ...s, include: { ...s.include, appointments: { ...a, where: { ...a.where, startTime: { gte: new Date() } } } } } };
 }
 
 export type ClientWithRelations = Prisma.ClientGetPayload<{
@@ -188,7 +185,7 @@ export async function getClientHeldDeposits(clientId: string): Promise<number> {
 export async function getClient(id: string): Promise<ActionResult<ClientWithRelations | null>> {
   const authResult = await checkAuth("clients:view");
   if (!authResult) {
-    return { success: false, error: "Unauthorized" };
+    return { success: false, error: "You don't have permission to do this." };
   }
 
   try {
@@ -214,7 +211,7 @@ export async function getClient(id: string): Promise<ActionResult<ClientWithRela
 export async function createClient(data: ClientFormData): Promise<ActionResult<{ id: string }>> {
   const authResult = await checkAuth("clients:create");
   if (!authResult) {
-    return { success: false, error: "Unauthorized" };
+    return { success: false, error: "You don't have permission to do this." };
   }
 
   const validationResult = clientSchema.safeParse(data);
@@ -258,8 +255,7 @@ export async function createClient(data: ClientFormData): Promise<ActionResult<{
     action: "CLIENT_CREATED",
     entityType: "Client",
     entityId: client.id,
-    userId: authResult.userId,
-    userRole: authResult.role,
+    ...auditActor(authResult),
     details: { firstName: rest.firstName, lastName: rest.lastName, phone: rest.phone },
   });
 
@@ -272,7 +268,7 @@ export async function createClient(data: ClientFormData): Promise<ActionResult<{
 export async function createWalkInClient(data: WalkInClientData): Promise<ActionResult<{ id: string; firstName: string }>> {
   const authResult = await checkAuth("clients:create");
   if (!authResult) {
-    return { success: false, error: "Unauthorized" };
+    return { success: false, error: "You don't have permission to do this." };
   }
 
   const validationResult = walkInClientSchema.safeParse(data);
@@ -322,8 +318,7 @@ export async function createWalkInClient(data: WalkInClientData): Promise<Action
     action: "WALKIN_CLIENT_CREATED",
     entityType: "Client",
     entityId: client.id,
-    userId: authResult.userId,
-    userRole: authResult.role,
+    ...auditActor(authResult),
     details: { firstName, phone: normalizedPhone },
   });
 
@@ -338,7 +333,7 @@ export async function createWalkInClient(data: WalkInClientData): Promise<Action
 export async function createBookingClient(data: BookingClientData): Promise<ActionResult<{ id: string; firstName: string }>> {
   const authResult = await checkAuth("clients:create");
   if (!authResult) {
-    return { success: false, error: "Unauthorized" };
+    return { success: false, error: "You don't have permission to do this." };
   }
 
   const validationResult = bookingClientSchema.safeParse(data);
@@ -375,8 +370,7 @@ export async function createBookingClient(data: BookingClientData): Promise<Acti
     action: "CLIENT_CREATED",
     entityType: "Client",
     entityId: client.id,
-    userId: authResult.userId,
-    userRole: authResult.role,
+    ...auditActor(authResult),
     details: { firstName, phone: normalizedPhone },
   });
 
@@ -388,7 +382,7 @@ export async function createBookingClient(data: BookingClientData): Promise<Acti
 export async function updateClient(data: { id: string } & Partial<ClientFormData>): Promise<ActionResult> {
   const authResult = await checkAuth("clients:update");
   if (!authResult) {
-    return { success: false, error: "Unauthorized" };
+    return { success: false, error: "You don't have permission to do this." };
   }
 
   const validationResult = clientUpdateSchema.safeParse(data);
@@ -441,12 +435,14 @@ export async function updateClient(data: { id: string } & Partial<ClientFormData
     entityId: id,
     userId: authResult.userId,
     userRole: authResult.role,
+    salonId: existingClient.salonId,
     details: changes,
   });
 
   revalidatePath("/dashboard/clients");
   revalidatePath(`/dashboard/clients/${id}`);
-  await invalidateDashboardCache(authResult.salonId);
+  await invalidateDashboardCache(existingClient.salonId); // the client's branch, and yours when that's another
+  if (authResult.salonId !== existingClient.salonId) await invalidateDashboardCache(authResult.salonId);
   return { success: true, data: undefined };
 }
 
@@ -475,7 +471,7 @@ export async function getClientBookingContext(
 ): Promise<ActionResult<ClientBookingContext>> {
   const authResult = await checkAuth("clients:view");
   if (!authResult) {
-    return { success: false, error: "Unauthorized" };
+    return { success: false, error: "You don't have permission to do this." };
   }
 
   const orgSalonIds = await getOrganizationSalonIds(authResult.salonId);
@@ -533,7 +529,7 @@ export async function getClientBookingContext(
 export async function deleteClient(id: string): Promise<ActionResult> {
   const authResult = await checkAuth("clients:delete");
   if (!authResult) {
-    return { success: false, error: "Unauthorized" };
+    return { success: false, error: "You don't have permission to do this." };
   }
 
   // Allow deleting clients from any branch in the org
@@ -566,18 +562,19 @@ export async function deleteClient(id: string): Promise<ActionResult> {
     entityId: id,
     userId: authResult.userId,
     userRole: authResult.role,
+    salonId: client.salonId,
     details: { firstName: client.firstName, lastName: client.lastName },
   });
 
   revalidatePath("/dashboard/clients");
-  await invalidateDashboardCache(authResult.salonId);
+  await invalidateDashboardCache(client.salonId);
   return { success: true, data: undefined };
 }
 
 export async function restoreClient(id: string): Promise<ActionResult> {
   const authResult = await checkAuth("clients:update");
   if (!authResult) {
-    return { success: false, error: "Unauthorized" };
+    return { success: false, error: "You don't have permission to do this." };
   }
 
   const orgSalonIds = await getOrganizationSalonIds(authResult.salonId);
@@ -600,18 +597,19 @@ export async function restoreClient(id: string): Promise<ActionResult> {
     entityId: id,
     userId: authResult.userId,
     userRole: authResult.role,
+    salonId: client.salonId,
     details: { firstName: client.firstName, lastName: client.lastName },
   });
 
   revalidatePath("/dashboard/clients");
-  await invalidateDashboardCache(authResult.salonId);
+  await invalidateDashboardCache(client.salonId);
   return { success: true, data: undefined };
 }
 
 export async function getAllTags(): Promise<ActionResult<string[]>> {
   const authResult = await checkAuth("clients:view");
   if (!authResult) {
-    return { success: false, error: "Unauthorized" };
+    return { success: false, error: "You don't have permission to do this." };
   }
 
   try {

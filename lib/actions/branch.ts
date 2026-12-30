@@ -2,6 +2,7 @@
 
 import { revalidatePath } from "next/cache";
 import { prisma } from "@/lib/prisma";
+import { lockStaffPlaces } from "@/lib/branch-authority";
 import { checkAuth } from "@/lib/auth-helpers";
 import { ActionResult } from "@/lib/types";
 import { branchSchema, BranchFormData } from "@/lib/validations/branch";
@@ -57,20 +58,7 @@ export type BranchListItem = {
   email: string | null;
   isActive: boolean;
   createdAt: Date;
-  _count: { users: number };
-};
-
-export type BranchDetail = BranchListItem & {
-  staff: {
-    id: string;
-    firstName: string;
-    lastName: string;
-    email: string;
-    role: string;       // Slug — for matching/logic
-    roleName: string;   // Display name — for UI
-    roleColor: string;  // Hex color — for badge styling
-    isActive: boolean;
-  }[];
+  _count: { userSalons: number }; // people who work here (active memberships, super admins excluded)
 };
 
 /**
@@ -79,7 +67,7 @@ export type BranchDetail = BranchListItem & {
 export async function getBranches(): Promise<ActionResult<BranchListItem[]>> {
   const authResult = await checkAuth("branches:view");
   if (!authResult) {
-    return { success: false, error: "Unauthorized" };
+    return { success: false, error: "You don't have permission to do this." };
   }
 
   try {
@@ -114,7 +102,7 @@ export async function getBranches(): Promise<ActionResult<BranchListItem[]>> {
         isActive: true,
         createdAt: true,
         _count: {
-          select: { users: true },
+          select: { userSalons: { where: { isActive: true, user: { isSuperAdmin: false } } } },
         },
       },
       orderBy: { createdAt: "asc" },
@@ -135,7 +123,7 @@ export async function createBranch(
 ): Promise<ActionResult<{ id: string }>> {
   const authResult = await checkAuth("branches:create");
   if (!authResult) {
-    return { success: false, error: "Unauthorized" };
+    return { success: false, error: "You don't have permission to do this." };
   }
 
   const validationResult = branchSchema.safeParse(data);
@@ -174,6 +162,13 @@ export async function createBranch(
     if (!ownerRoleDef) {
       return { success: false, error: "System role OWNER not found" };
     }
+    // The new branch belongs to the organization's owners, plus whoever created it. Not to a super admin
+    // working inside the salon: they aren't one of its people, and the real owners would be left out.
+    const orgOwners = await prisma.userSalon.findMany({
+      where: { salonId: parentId, isActive: true, roleDefinitionId: ownerRoleDef.id, user: { isSuperAdmin: false } },
+      select: { userId: true },
+    });
+    const ownerIds = [...new Set([...orgOwners.map((o) => o.userId), ...(authResult.isSuperAdmin ? [] : [authResult.userId])])];
 
     // Create branch salon with settings + per-salon default roles in a transaction
     const branch = await prisma.$transaction(async (tx) => {
@@ -206,14 +201,12 @@ export async function createBranch(
       const { seedDefaultSalonRoles } = await import("@/lib/actions/role");
       await seedDefaultSalonRoles(newBranch.id, tx);
 
-      // Give the current user (Owner) access to the new branch
-      await tx.userSalon.create({
-        data: {
-          userId: authResult.userId,
-          salonId: newBranch.id,
-          roleDefinitionId: ownerRoleDef.id,
-        },
-      });
+      // Give the owners (above) access to the new branch: each under their own lock (in a fixed order), and only if
+      // still an owner then, so someone removed as owner meanwhile isn't made owner here
+      for (const userId of [...ownerIds].sort()) await lockStaffPlaces(tx, userId);
+      const stillOwners = await tx.userSalon.findMany({ where: { userId: { in: ownerIds }, salonId: parentId, isActive: true, roleDefinitionId: ownerRoleDef.id }, select: { userId: true } });
+      const grant = ownerIds.filter((id) => id === authResult.userId || stillOwners.some((o) => o.userId === id));
+      await tx.userSalon.createMany({ data: grant.map((userId) => ({ userId, salonId: newBranch.id, roleDefinitionId: ownerRoleDef.id })) });
 
       // Seed default permissions inside the same transaction so a failure here rolls back
       // everything — no half-built branch with rows but no permissions.
@@ -229,6 +222,7 @@ export async function createBranch(
       entityId: branch.id,
       userId: authResult.userId,
       userRole: authResult.role,
+      salonId: parentId,
       details: { name, slug, parentSalonId: parentId },
     });
 
@@ -241,106 +235,3 @@ export async function createBranch(
   }
 }
 
-/**
- * Get branch detail including staff list.
- */
-export async function getBranchDetail(
-  branchSalonId: string
-): Promise<ActionResult<BranchDetail>> {
-  const authResult = await checkAuth("branches:view");
-  if (!authResult) {
-    return { success: false, error: "Unauthorized" };
-  }
-
-  try {
-    // Verify the branch belongs to the same organization
-    const currentSalon = await prisma.salon.findUnique({
-      where: { id: authResult.salonId },
-      select: { id: true, parentSalonId: true },
-    });
-
-    if (!currentSalon) {
-      return { success: false, error: "Salon not found" };
-    }
-
-    const rootSalonId = currentSalon.parentSalonId || currentSalon.id;
-
-    const branch = await prisma.salon.findUnique({
-      where: { id: branchSalonId },
-      select: {
-        id: true,
-        name: true,
-        slug: true,
-        address: true,
-        phone: true,
-        email: true,
-        isActive: true,
-        parentSalonId: true,
-        createdAt: true,
-        _count: { select: { users: true } },
-      },
-    });
-
-    if (!branch) {
-      return { success: false, error: "Branch not found" };
-    }
-
-    // Verify same organization
-    const branchRoot = branch.parentSalonId || branch.id;
-    if (branchRoot !== rootSalonId && branch.id !== rootSalonId) {
-      return { success: false, error: "Branch does not belong to your organization" };
-    }
-
-    // Get staff assigned to this branch via UserSalon
-    const userSalons = await prisma.userSalon.findMany({
-      where: {
-        salonId: branchSalonId,
-        isActive: true,
-      },
-      include: {
-        user: {
-          select: {
-            id: true,
-            firstName: true,
-            lastName: true,
-            email: true,
-            isActive: true,
-          },
-        },
-        roleDefinition: {
-          select: { slug: true, name: true, color: true },
-        },
-      },
-      orderBy: { user: { firstName: "asc" } },
-    });
-
-    const staff = userSalons.map((us) => ({
-      id: us.user.id,
-      firstName: us.user.firstName,
-      lastName: us.user.lastName,
-      email: us.user.email,
-      role: us.roleDefinition.slug,
-      roleName: us.roleDefinition.name,
-      roleColor: us.roleDefinition.color,
-      isActive: us.user.isActive,
-    }));
-
-    const result: BranchDetail = {
-      id: branch.id,
-      name: branch.name,
-      slug: branch.slug,
-      address: branch.address,
-      phone: branch.phone,
-      email: branch.email,
-      isActive: branch.isActive,
-      createdAt: branch.createdAt,
-      _count: branch._count,
-      staff,
-    };
-
-    return { success: true, data: result };
-  } catch (error) {
-    console.error("Error fetching branch detail:", error);
-    return { success: false, error: "Failed to fetch branch details" };
-  }
-}

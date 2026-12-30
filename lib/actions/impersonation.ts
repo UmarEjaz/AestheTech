@@ -1,6 +1,7 @@
 "use server";
 
 import { auth } from "@/lib/auth";
+import type { Session } from "next-auth";
 import { prisma } from "@/lib/prisma";
 import { logAudit } from "./audit";
 import { SYSTEM_ROLES } from "@/lib/roles";
@@ -9,7 +10,7 @@ import { ActionResult, ActiveImpersonation } from "@/lib/types";
 /** Default support-session lifetime (time-box). */
 const IMPERSONATION_TTL_MINUTES = 60;
 
-async function requireSuperAdmin() {
+async function requireSuperAdmin(): Promise<Session["user"] | null> {
   const session = await auth();
   // Real platform identity — stays true even while acting as a tenant user, so
   // the operator can always switch sessions or exit.
@@ -66,7 +67,7 @@ export async function enterSalon(
   reason?: string
 ): Promise<ActionResult<{ sessionId: string; expiresAt: string }>> {
   const sa = await requireSuperAdmin();
-  if (!sa) return { success: false, error: "Unauthorized" };
+  if (!sa) return { success: false, error: "You don't have permission to do this." };
 
   const salon = await prisma.salon.findUnique({
     where: { id: salonId },
@@ -115,7 +116,7 @@ export async function loginAsUser(
   reason?: string
 ): Promise<ActionResult<{ sessionId: string; expiresAt: string }>> {
   const sa = await requireSuperAdmin();
-  if (!sa) return { success: false, error: "Unauthorized" };
+  if (!sa) return { success: false, error: "You don't have permission to do this." };
 
   const membership = await prisma.userSalon.findUnique({
     where: { userId_salonId: { userId: targetUserId, salonId } },
@@ -171,7 +172,7 @@ export async function loginAsOwner(
   reason?: string
 ): Promise<ActionResult<{ sessionId: string; expiresAt: string }>> {
   const sa = await requireSuperAdmin();
-  if (!sa) return { success: false, error: "Unauthorized" };
+  if (!sa) return { success: false, error: "You don't have permission to do this." };
 
   const ownerMembership = await prisma.userSalon.findFirst({
     where: {
@@ -197,7 +198,7 @@ export async function loginAsOwner(
  */
 export async function exitImpersonation(): Promise<ActionResult<{ ended: boolean }>> {
   const sa = await requireSuperAdmin();
-  if (!sa) return { success: false, error: "Unauthorized" };
+  if (!sa) return { success: false, error: "You don't have permission to do this." };
 
   await closeActiveSessions(sa.id, { audit: true });
   return { success: true, data: { ended: true } };
@@ -209,7 +210,7 @@ export async function exitImpersonation(): Promise<ActionResult<{ ended: boolean
  */
 export async function getActiveImpersonation(): Promise<ActionResult<ActiveImpersonation | null>> {
   const session = await auth();
-  if (!session?.user?.isPlatformAdmin) return { success: false, error: "Unauthorized" };
+  if (!session?.user?.isPlatformAdmin) return { success: false, error: "You don't have permission to do this." };
 
   const sessionId = session.user.impersonation?.sessionId;
   if (!sessionId) return { success: true, data: null };

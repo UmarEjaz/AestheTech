@@ -61,7 +61,7 @@ export default auth((req) => {
           return NextResponse.redirect(new URL("/admin", nextUrl));
         }
         // User has no salon — sign them out to avoid infinite redirect loop
-        return NextResponse.redirect(new URL("/api/auth/signout", nextUrl));
+        return NextResponse.redirect(new URL("/api/auth/no-branch", nextUrl));
       }
     }
   }

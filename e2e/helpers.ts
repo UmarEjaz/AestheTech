@@ -142,19 +142,18 @@ export async function seedAppointment(prisma: PrismaClient, hour: number): Promi
   };
 }
 
-// Log in as the seeded owner. Before hydration React can re-mount and wipe our input, so instead of a
-// fixed sleep we re-fill until the value STICKS — that persistence is the signal the form is live.
+// Log in as the seeded owner. Clicking "Sign in" before the page is live submits the plain HTML form, which
+// just reloads the login page with the fields empty. So wait for the page to settle, and if the click didn't
+// sign in (still on the login page), fill the form and click again (that retry is what makes it safe not to
+// wait for the network to go quiet first).
 export async function login(page: Page): Promise<void> {
   await page.goto("/login", { waitUntil: "domcontentloaded" });
-  await expect(page.getByLabel("Email")).toBeVisible();
   await expect(async () => {
+    if (/dashboard/.test(page.url())) return;
     await page.getByLabel("Email").fill("owner@aesthetech.com");
     await page.getByLabel("Password").fill("password123");
     await expect(page.getByLabel("Email")).toHaveValue("owner@aesthetech.com", { timeout: 1_000 });
-  }).toPass({ timeout: 30_000 });
-  // Race the navigation with the submit (dev-server route compiles can be slow on the first hit).
-  await Promise.all([
-    page.waitForURL(/dashboard/, { timeout: 90_000 }),
-    page.getByRole("button", { name: /sign in/i }).click(),
-  ]);
+    // The first dashboard visit can be slow while the dev server compiles it
+    await Promise.all([page.waitForURL(/dashboard/, { timeout: 45_000 }), page.getByRole("button", { name: /sign in/i }).click()]);
+  }).toPass({ timeout: 150_000 });
 }

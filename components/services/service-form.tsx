@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useState, type ReactElement } from "react";
 import { useRouter } from "next/navigation";
 import { useForm, Controller } from "react-hook-form";
 import { zodResolver } from "@hookform/resolvers/zod";
@@ -39,7 +39,7 @@ interface ServiceFormProps {
   currencyCode?: string;
 }
 
-export function ServiceForm({ service, mode, categories, currencyCode = "USD" }: ServiceFormProps) {
+export function ServiceForm({ service, mode, categories, currencyCode = "USD" }: ServiceFormProps): ReactElement {
   const router = useRouter();
   const [isSubmitting, setIsSubmitting] = useState(false);
   const decimals = getCurrencyDecimals(currencyCode);
@@ -76,7 +76,7 @@ export function ServiceForm({ service, mode, categories, currencyCode = "USD" }:
     },
   });
 
-  const onSubmit = async (data: ServiceFormData) => {
+  const onSubmit = async (data: ServiceFormData): Promise<void> => {
     setIsSubmitting(true);
 
     try {
@@ -234,7 +234,7 @@ export function ServiceForm({ service, mode, categories, currencyCode = "USD" }:
         </CardContent>
       </Card>
 
-      <div className="flex gap-4">
+      <div className="flex justify-end gap-4">
         <Button
           type="button"
           variant="outline"

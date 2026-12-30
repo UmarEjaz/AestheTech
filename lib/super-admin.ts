@@ -79,12 +79,14 @@ export async function findOrCreateSuperAdminUser(
   });
 
   if (existing) {
-    // Self-heal: guarantee the flag is set even if the row predates env config.
+    // Self-heal: guarantee the flag is set even if the row predates env config. A super admin is never
+    // one of a salon's people (prisma/constraints.sql refuses it), so any salon memberships the account
+    // had are removed in the same step.
     if (!existing.isSuperAdmin) {
-      await prisma.user.update({
-        where: { id: existing.id },
-        data: { isSuperAdmin: true },
-      });
+      await prisma.$transaction([
+        prisma.userSalon.deleteMany({ where: { userId: existing.id } }),
+        prisma.user.update({ where: { id: existing.id }, data: { isSuperAdmin: true, salonId: null } }),
+      ]);
     }
     return {
       id: existing.id,
@@ -106,7 +108,6 @@ export async function findOrCreateSuperAdminUser(
       isSuperAdmin: true,
       // Platform-level only — no salon, no tenant role.
       salonId: null,
-      roleDefinitionId: null,
     },
     select: { id: true, email: true, firstName: true, lastName: true },
   });

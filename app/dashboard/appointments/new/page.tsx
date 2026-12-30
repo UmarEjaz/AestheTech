@@ -8,6 +8,8 @@ import { requireModule } from "@/lib/require-module";
 import { getActiveServices } from "@/lib/actions/service";
 import { prisma } from "@/lib/prisma";
 import { z } from "zod";
+import type { ReactElement } from "react";
+import { bookableStaffAt } from "@/lib/bookable-staff";
 
 interface PageProps {
   searchParams: Promise<{ startTime?: string; staffId?: string }>;
@@ -21,7 +23,7 @@ const newApptParamsSchema = z.object({
   staffId: z.string().optional(),
 });
 
-export default async function NewAppointmentPage({ searchParams }: PageProps) {
+export default async function NewAppointmentPage({ searchParams }: PageProps): Promise<ReactElement> {
   const session = await auth();
 
   if (!session) {
@@ -59,11 +61,7 @@ export default async function NewAppointmentPage({ searchParams }: PageProps) {
     // Resolve providers via branch membership (UserSalon) so staff assigned to this
     // branch are included regardless of their volatile `User.salonId` value.
     prisma.userSalon.findMany({
-      where: {
-        salonId,
-        isActive: true,
-        user: { isActive: true, isServiceProvider: true },
-      },
+      where: bookableStaffAt(salonId),
       select: {
         user: { select: { id: true, firstName: true, lastName: true } },
       },

@@ -34,28 +34,37 @@ export const userSchema = z.object({
     .or(z.literal("")),
   role: z.string().min(1, "Please select a role"),
   isServiceProvider: z.boolean().optional(),
+  /** Other branches of the organization they start at, besides the one the form is used at. */
+  otherBranches: z
+    .array(z.object({ salonId: z.string().min(1), roleId: z.string().min(1), isServiceProvider: z.boolean() }))
+    .max(100)
+    .optional(),
 }).refine((data) => data.password === data.confirmPassword, {
   message: "Passwords don't match",
   path: ["confirmPassword"],
 });
 
+// Only the details sent are saved, so two edits made at once (say a name and a phone) never undo each other
 export const userUpdateSchema = z.object({
   id: z.string().min(1, "User ID is required"),
   firstName: z
     .string()
     .trim()
     .min(1, "First name is required")
-    .max(50, "First name must be less than 50 characters"),
+    .max(50, "First name must be less than 50 characters")
+    .optional(), // left out = unchanged
   lastName: z
     .string()
     .trim()
     .min(1, "Last name is required")
-    .max(50, "Last name must be less than 50 characters"),
+    .max(50, "Last name must be less than 50 characters")
+    .optional(), // left out = unchanged
   email: z
     .string()
     .trim()
     .min(1, "Email is required")
-    .email("Invalid email address"),
+    .email("Invalid email address")
+    .optional(), // left out = unchanged
   phone: z
     .string()
     .trim()
@@ -63,7 +72,7 @@ export const userUpdateSchema = z.object({
     .regex(/^[\d\s\-+()]*$/, "Invalid phone number format")
     .optional()
     .or(z.literal("")),
-  role: z.string().min(1, "Please select a role"),
+  role: z.string().min(1, "Please select a role").optional(), // left out = unchanged
   isActive: z.boolean().optional(),
   isServiceProvider: z.boolean().optional(),
 });

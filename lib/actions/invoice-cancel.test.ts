@@ -62,7 +62,7 @@ beforeEach(() => {
 describe("cancelInvoice", () => {
   it("refuses without the cancel permission", async () => {
     mockCheckAuth.mockResolvedValueOnce(null);
-    expect(await cancelInvoice({ invoiceId: "inv1", expectedPaid: 0 })).toEqual({ success: false, error: "Unauthorized" });
+    expect(await cancelInvoice({ invoiceId: "inv1", expectedPaid: 0 })).toEqual({ success: false, error: "You don't have permission to do this." });
     expect(mockFindFirst).not.toHaveBeenCalled();
   });
 

@@ -194,7 +194,7 @@ export function SalaryConfigForm({ config, mode, staff, currencyCode = "USD" }: 
         </CardContent>
       </Card>
 
-      <div className="flex gap-4">
+      <div className="flex justify-end gap-4">
         <Button
           type="button"
           variant="outline"
