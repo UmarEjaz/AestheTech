@@ -29,7 +29,7 @@ import { APPOINTMENT_NOT_FOUND, ActionResult, type DaysOff } from "@/lib/types";
 import { invalidateDashboardCache } from "@/lib/redis";
 import { getOrganizationSalonIds } from "./branch";
 import { bookableStaffAt, familiarStaffIds } from "@/lib/bookable-staff";
-import { bookingNow, holdStaffAtBranch, sameSlices, StaffAway, StaffGone, verifyStaffProviders } from "@/lib/staff-providers";
+import { bookingNow, holdStaffAtBranch, sameLines, sameSlices, StaffAway, StaffGone, verifyStaffProviders } from "@/lib/staff-providers";
 import { busySegments, computeSegments, hasSegmentConflict, isOverlapConstraintError } from "@/lib/appointment-segments";
 import { sameOrganizationAs } from "@/lib/org-scope";
 import { changedSlices, loadStaffHours, offHoursRefusal, staffHoursRefusal, timeOffRefusal, worksDuring, type StaffHours } from "@/lib/staff-hours";
@@ -433,7 +433,7 @@ export async function updateAppointment(
       }
       // As it is now: changed by someone else since it was read (e.g. given to another person), nothing is saved over it
       const now = await bookingNow(tx, id, distinctStaffIds);
-      if (!now || !sameSlices(now.slices, computeSegments(existing.startTime.getTime(), existing.services))) return { ok: false as const, changed: true as const };
+      if (!now || now.closed || !sameSlices(now.slices, computeSegments(existing.startTime.getTime(), existing.services))) return { ok: false as const, changed: true as const };
       const pastStaffIds = now.pastStaffIds; // who had it, with anyone this edit takes off it
       const appt = await tx.appointment.update({
         where: { id },
@@ -692,8 +692,8 @@ export async function rescheduleAppointment(
       if (await hasSegmentConflict(tx, authResult.salonId, rescheduleSegments, id)) {
         return { ok: false as const };
       }
-      const now = await bookingNow(tx, id, rescheduleLines.map((l) => l.staffId)); // as it is now: changed since it was read, not moved
-      if (!now || !sameSlices(now.slices, computeSegments(existing.startTime.getTime(), existing.services))) return { ok: false as const, changed: true as const };
+      const now = await bookingNow(tx, id, rescheduleLines.map((l) => l.staffId)); // as it is now: changed since it was read (its lines too, which are updated by id), not moved
+      if (!now || now.closed || !sameSlices(now.slices, computeSegments(existing.startTime.getTime(), existing.services)) || !sameLines(now.lineIds, existing.services)) return { ok: false as const, changed: true as const };
       const pastStaffIds = now.pastStaffIds;
       const appt = await tx.appointment.update({
         where: { id },

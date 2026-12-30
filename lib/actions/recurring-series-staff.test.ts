@@ -2,9 +2,10 @@ import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 
 // Repeat bookings follow the same "who can be booked here" rule as single bookings: the person must work at
 // this branch and take bookings here (verifyStaffProviders), for a new series, a change of staff, and extending.
-const { db, mockVerify, mockWorks, mockHold, mockNow, mockSame } = vi.hoisted(() => ({
-  mockNow: vi.fn(async (): Promise<{ pastStaffIds: string[] | null; slices: object[] } | null> => ({ pastStaffIds: null, slices: [] })), // a booking as it is inside its save
+const { db, mockVerify, mockWorks, mockHold, mockNow, mockSame, mockLines } = vi.hoisted(() => ({
+  mockNow: vi.fn(async (): Promise<{ pastStaffIds: string[] | null; slices: object[]; lineIds: string[]; closed?: boolean; status?: string } | null> => ({ pastStaffIds: null, slices: [], lineIds: [] })), // a booking as it is inside its save
   mockSame: vi.fn((..._a: unknown[]): boolean => true), // ...unchanged since it was read
+  mockLines: vi.fn((..._a: unknown[]): boolean => true), // ...its service lines too
   mockVerify: vi.fn(),
   mockHold: vi.fn(async () => undefined), // each date's save holds its provider's place at the branch
   mockWorks: Object.assign(vi.fn(async () => true), { why: vi.fn(async (): Promise<string | null> => null) }),
@@ -23,7 +24,7 @@ const { db, mockVerify, mockWorks, mockHold, mockNow, mockSame } = vi.hoisted(()
 }));
 vi.mock("server-only", () => ({}));
 vi.mock("@/lib/prisma", () => ({ prisma: db }));
-vi.mock("@/lib/staff-providers", () => ({ verifyStaffProviders: (...a: unknown[]) => mockVerify(...a), holdStaffAtBranch: (...a: unknown[]) => mockHold(...(a as [])), bookingNow: (...a: unknown[]) => mockNow(...(a as [])), sameSlices: (...a: unknown[]) => mockSame(...(a as [])), StaffAway: class extends Error {}, StaffGone: class extends Error { constructor() { super("Someone on this booking no longer works at this branch. Refresh the page and pick someone else."); } } }));
+vi.mock("@/lib/staff-providers", () => ({ verifyStaffProviders: (...a: unknown[]) => mockVerify(...a), holdStaffAtBranch: (...a: unknown[]) => mockHold(...(a as [])), bookingNow: (...a: unknown[]) => mockNow(...(a as [])), sameSlices: (...a: unknown[]) => mockSame(...(a as [])), sameLines: (...a: unknown[]) => mockLines(...(a as [])), StaffAway: class extends Error {}, StaffGone: class extends Error { constructor() { super("Someone on this booking no longer works at this branch. Refresh the page and pick someone else."); } } }));
 vi.mock("@/lib/auth-helpers", () => ({ checkAuth: vi.fn(async () => ({ userId: "me", role: "admin", roleId: "admin", salonId: "main", isSuperAdmin: false })) }));
 vi.mock("@/lib/actions/settings", () => ({ getTimezone: vi.fn(async () => "UTC") }));
 vi.mock("./branch", () => ({ getOrganizationSalonIds: vi.fn(async () => ["main"]) }));
@@ -142,6 +143,17 @@ describe("a new series whose person can no longer be booked at the branch while 
     expect(slice.endMs - slice.startMs).toBe(30 * 60_000); // the 30-minute service, without the 30-minute buffer
   });
 
+  it("an alternative picked for a date lasts the service's own length (and buffer), whatever end was sent, and only the service time is checked", async () => {
+    mockVerify.mockResolvedValue({ ok: true });
+    db.recurringAppointmentSeries.create.mockResolvedValue({ id: "new" });
+    const alt = { date: new Date("2027-01-05T00:00:00Z"), startTime: new Date("2027-01-05T11:00:00Z"), endTime: new Date("2027-01-05T15:00:00Z"), staffId: "emma", staffName: "Emma Wilson" }; // sent as 4 hours
+    await createRecurringSeries({ ...input, bufferMinutes: 30, endAfterCount: 1, selectedAlternatives: [{ originalDate: new Date("2027-01-05T10:00:00Z"), alternative: alt }] } as Parameters<typeof createRecurringSeries>[0]);
+    const start = alt.startTime.getTime();
+    expect(db.appointment.create).toHaveBeenCalledWith({ data: expect.objectContaining({ startTime: alt.startTime, endTime: new Date(start + 60 * 60_000) }) }); // 30-minute service + 30-minute buffer
+    const [, , , [slice]] = mockHold.mock.calls[0] as unknown as [unknown, unknown, unknown, { startMs: number; endMs: number }[]];
+    expect([slice.startMs, slice.endMs]).toEqual([start, start + 30 * 60_000]); // the service, not the buffer or the end sent
+  });
+
   it("drops it too when the alternative for a date is the series' own person, who was removed", async () => {
     mockVerify.mockResolvedValue({ ok: true });
     db.recurringAppointmentSeries.create.mockResolvedValue({ id: "new" });
@@ -175,7 +187,7 @@ describe("moving a series' coming bookings to someone else", () => {
     const appt = (id: string, staffId: string): object => ({ id, startTime: at, endTime: new Date(at.getTime() + 1_800_000), pastStaffIds: [], services: [{ staffId, duration: 30 }] });
     db.recurringAppointmentSeries.findFirst.mockResolvedValue({ id: "s1", staffId: "emma", isActive: true, bufferMinutes: 0, appointments: [appt("a1", "emma"), appt("a2", "liam")], exceptions: [], service: { duration: 30, price: 20 } });
     db.recurringAppointmentSeries.update.mockResolvedValue({});
-    mockNow.mockResolvedValueOnce({ pastStaffIds: ["emma"], slices: [] });
+    mockNow.mockResolvedValueOnce({ pastStaffIds: ["emma"], slices: [], lineIds: [] });
     expect((await updateSeriesAppointments("s1", { staffId: "liam" })).success).toBe(true);
     expect(db.appointment.update).toHaveBeenCalledTimes(1);
     expect(db.appointment.update).toHaveBeenCalledWith({ where: { id: "a1" }, data: expect.objectContaining({ pastStaffIds: ["emma"] }) });
@@ -258,6 +270,16 @@ describe("moving a series' coming bookings to someone else", () => {
     expect(await updateSeriesAppointments("s1", { timeOfDay: "15:00" })).toMatchObject({ success: true, data: { updatedCount: 0, skippedDueToConflict: ["Jan 5, 2027"] } });
     expect(db.appointment.update).not.toHaveBeenCalled();
     expect(mockSame.mock.calls[0][1]).toEqual([{ staffId: "emma", startMs: at.getTime(), endMs: at.getTime() + 1_800_000 }]); // against the date as the series read it
+    // Its service lines replaced meanwhile (same person and time): skipped too, as the ones read are gone
+    mockLines.mockReturnValueOnce(false);
+    expect(await updateSeriesAppointments("s1", { timeOfDay: "15:00" })).toMatchObject({ success: true, data: { updatedCount: 0, skippedDueToConflict: ["Jan 5, 2027"] } });
+    expect(mockLines).toHaveBeenCalledWith([], [expect.objectContaining({ id: "x1" })]); // the lines as it is now against the ones read
+    // Cancelled, completed or marked a no-show meanwhile: skipped too, not moved
+    for (const now of [{ closed: true, status: "CANCELLED" }, { closed: false, status: "NO_SHOW" }]) {
+      mockNow.mockResolvedValueOnce({ pastStaffIds: null, slices: [], lineIds: [], ...now });
+      expect(await updateSeriesAppointments("s1", { timeOfDay: "15:00" })).toMatchObject({ success: true, data: { updatedCount: 0, skippedDueToConflict: ["Jan 5, 2027"] } });
+    }
+    expect(db.appointment.update).not.toHaveBeenCalled();
     // Only the notes changing: saved even so (nobody is moved)
     mockSame.mockReturnValueOnce(false);
     expect(await updateSeriesAppointments("s1", { notes: "Bring photos" })).toMatchObject({ success: true, data: { updatedCount: 1 } });

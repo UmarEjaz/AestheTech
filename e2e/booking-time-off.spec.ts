@@ -2,6 +2,7 @@ import { test, expect } from "@playwright/test";
 import { config as loadEnv } from "dotenv";
 import { PrismaClient } from "@prisma/client";
 import { login, futureWeekdayNoonUtc, clickUntil } from "./helpers";
+import { formatInTz } from "../lib/utils/timezone";
 
 // Live end-to-end test: someone on time off can't be booked that day, and the form says who and when (not
 // why: the reason shows only to those who may see staff time off). Once the time off is removed, that refusal goes away. Needs the dev server on :3001 and
@@ -83,7 +84,7 @@ test.describe("Booking — time off", () => {
     await page.locator("#custom-time-toggle").click();
     const timeInput = page.getByLabel("Custom start time");
     await timeInput.fill(inHours);
-    await expect(page.getByText(new RegExp(`${staffName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")} is off on \\w{3} \\d{1,2} \\w{3}\\.`)).first()).toBeVisible();
+    await expect(page.getByText(`${staffName} is off on ${formatInTz(bookDay, "EEE d MMM", tz)}.`).first()).toBeVisible(); // that day, in the salon's timezone
     await expect(page.getByText(/E2E holiday/)).toHaveCount(0);
     await expect(page.getByText(/This time is available/i)).toHaveCount(0);
 

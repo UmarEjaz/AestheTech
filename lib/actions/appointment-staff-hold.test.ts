@@ -76,7 +76,7 @@ describe("holding each person's place at the branch while a booking is saved", (
 
   it("changing or moving a booking to someone else remembers who has had it, as it is in the save", async () => {
     db.appointment.findFirst.mockResolvedValue(booking()); // read as Emma's
-    db.appointment.findUnique.mockResolvedValue({ startTime: AT, pastStaffIds: ["zoe"], services: [{ staffId: "emma", duration: 30 }] }); // still so in the save
+    db.appointment.findUnique.mockResolvedValue({ startTime: AT, pastStaffIds: ["zoe"], services: [{ id: "as1", staffId: "emma", duration: 30 }] }); // still so in the save
     db.appointment.update.mockResolvedValue({ id: "a1", services: [], payments: [] });
     expect((await updateAppointment("a1", { clientId: "c1", services: [{ serviceId: "sv1", staffId: "nora" }], startTime: AT })).success).toBe(true);
     expect((await rescheduleAppointment("a1", { startTime: new Date("2027-01-05T11:00:00Z"), staffId: "nora" })).success).toBe(true);
@@ -94,6 +94,13 @@ describe("holding each person's place at the branch while a booking is saved", (
     expect(await rescheduleAppointment("a1", { startTime: new Date("2027-01-05T11:00:00Z"), staffId: "emma" })).toEqual(changed);
     // Moved to another time meanwhile: the same
     db.appointment.findUnique.mockResolvedValue({ startTime: new Date("2027-01-05T15:00:00Z"), pastStaffIds: [], services: [{ staffId: "emma", duration: 30 }] });
+    expect(await updateAppointment("a1", { clientId: "c1", services: [{ serviceId: "sv1", staffId: "emma" }], startTime: AT, notes: "x" })).toEqual(changed);
+    // Its service lines replaced by another edit (same person and time): a move refuses too, as it updates the lines it read
+    db.appointment.findUnique.mockResolvedValue({ startTime: AT, pastStaffIds: [], services: [{ id: "as2", staffId: "emma", duration: 30 }] });
+    expect(await rescheduleAppointment("a1", { startTime: new Date("2027-01-05T11:00:00Z"), staffId: "emma" })).toEqual(changed);
+    // Cancelled meanwhile (same lines, person and time): neither an edit nor a move goes ahead
+    db.appointment.findUnique.mockResolvedValue({ startTime: AT, status: "CANCELLED", pastStaffIds: [], services: [{ id: "as1", staffId: "emma", duration: 30 }] });
+    expect(await rescheduleAppointment("a1", { startTime: new Date("2027-01-05T11:00:00Z"), staffId: "emma" })).toEqual(changed);
     expect(await updateAppointment("a1", { clientId: "c1", services: [{ serviceId: "sv1", staffId: "emma" }], startTime: AT, notes: "x" })).toEqual(changed);
     expect(db.appointment.update).not.toHaveBeenCalled();
   });

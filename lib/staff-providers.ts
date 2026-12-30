@@ -65,15 +65,18 @@ export async function pastStaffNow(tx: Prisma.TransactionClient, appointmentId: 
 
 /**
  * The booking as it stands inside the save (its row held first, so a change landing now waits): who has had it, as
- * pastStaffNow, and its time and people, so an edit read before can tell whether someone else changed it since.
+ * pastStaffNow, and its time, people, service lines and whether it's since been completed or cancelled, so an edit read before can tell whether someone else changed it since.
  */
-export async function bookingNow(tx: Prisma.TransactionClient, appointmentId: string, after: string[]): Promise<{ pastStaffIds: string[] | null; slices: Segment[] } | null> {
+export async function bookingNow(tx: Prisma.TransactionClient, appointmentId: string, after: string[]): Promise<{ pastStaffIds: string[] | null; slices: Segment[]; lineIds: string[]; closed: boolean; status: string } | null> {
   await tx.$queryRaw`SELECT 1 FROM appointments WHERE id = ${appointmentId} FOR UPDATE`;
-  const now = await tx.appointment.findUnique({ where: { id: appointmentId }, select: { startTime: true, pastStaffIds: true, services: { orderBy: { order: "asc" }, select: { staffId: true, duration: true } } } });
+  const now = await tx.appointment.findUnique({ where: { id: appointmentId }, select: { startTime: true, status: true, pastStaffIds: true, services: { orderBy: { order: "asc" }, select: { id: true, staffId: true, duration: true } } } });
   if (!now) return null;
-  return { pastStaffIds: pastStaffAfter(now.pastStaffIds, now.services.map((s) => s.staffId), after), slices: computeSegments(now.startTime.getTime(), now.services) };
+  return { pastStaffIds: pastStaffAfter(now.pastStaffIds, now.services.map((s) => s.staffId), after), slices: computeSegments(now.startTime.getTime(), now.services), lineIds: now.services.map((s) => s.id), closed: now.status === "COMPLETED" || now.status === "CANCELLED", status: now.status };
 }
 
 /** Same people at the same times, in the same order. */
 export const sameSlices = (a: Segment[], b: Segment[]): boolean =>
   a.length === b.length && a.every((s, i) => s.staffId === b[i].staffId && s.startMs === b[i].startMs && s.endMs === b[i].endMs);
+
+/** The same service lines, in the same order: an edit that replaced them leaves the ones read gone, so they can't be updated. */
+export const sameLines = (now: string[], read: { id: string }[]): boolean => now.join() === read.map((l) => l.id).join();

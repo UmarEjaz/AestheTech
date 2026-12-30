@@ -238,7 +238,7 @@ export async function reassignBooking(input: { appointmentId: string; fromStaffI
       }),
       prisma.userSalon.findFirst({ where: { userId: toStaffId, ...activeMemberAt(salonId) }, select: { isServiceProvider: true, user: { select: { firstName: true, lastName: true } } } }),
     ]);
-    if (!appt || appt.startTime.getTime() !== new Date(seenStart).getTime()) return { success: false, error: "This booking has already changed. Refresh the list and try again." };
+    if (!appt || appt.startTime.getTime() !== new Date(seenStart).getTime()) return { success: false, error: "This booking was changed by someone else, so the list is being reloaded. Try again once it shows." };
     // Anyone who takes bookings here, or someone it's going back to
     if (!to || (!to.isServiceProvider && !appt.pastStaffIds.includes(toStaffId))) return { success: false, error: "That staff member can't take bookings." };
     const toName = `${to.user.firstName} ${to.user.lastName}`;
@@ -247,7 +247,7 @@ export async function reassignBooking(input: { appointmentId: string; fromStaffI
     const movesLine = (s: { staffId: string; active: boolean }): boolean => s.staffId === fromStaffId && s.active;
     const lines = appt.services.map((s) => ({ staffId: movesLine(s) ? toStaffId : s.staffId, duration: s.duration, segmentEnd: s.segmentEnd }));
     const moved = appt.services.filter(movesLine).map((s) => s.id);
-    if ([...moved].sort().join() !== [...seenLines].sort().join()) return { success: false, error: "This booking has already changed. Refresh the list and try again." };
+    if ([...moved].sort().join() !== [...seenLines].sort().join()) return { success: false, error: "This booking was changed by someone else, so the list is being reloaded. Try again once it shows." };
     // Only the slices they'd take over are checked: the service itself against their hours (a buffer may run past the
     // end of their shift), and below the whole busy time, buffer included, against their other bookings
     const theirs = computeSegments(appt.startTime.getTime(), lines).filter((_, i) => movesLine(appt.services[i]));
@@ -271,8 +271,8 @@ export async function reassignBooking(input: { appointmentId: string; fromStaffI
       if (past) await tx.appointment.update({ where: { id: appointmentId }, data: { pastStaffIds: past } });
       return "moved";
     });
-    if (outcome === "changed") return { success: false, error: "This booking has already changed. Refresh the list and try again." };
-    if (outcome === "cant") return { success: false, error: `${toName} no longer takes bookings here. Refresh the list and pick someone else.` };
+    if (outcome === "changed") return { success: false, error: "This booking was changed by someone else, so the list is being reloaded. Try again once it shows." };
+    if (outcome === "cant") return { success: false, error: `${toName} no longer takes bookings here, so the list is being reloaded. Pick someone else once it shows.` };
     if (outcome === "busy") return { success: false, error: `${toName} is already booked at that time.` };
 
     await logAudit({
@@ -290,7 +290,7 @@ export async function reassignBooking(input: { appointmentId: string; fromStaffI
     return { success: true, data: { toName } };
   } catch (error) {
     if (isOverlapConstraintError(error)) return { success: false, error: "That staff member is already booked at that time." };
-    if (error instanceof StaffGone) return { success: false, error: "The person you picked no longer works at this branch. Refresh the list and pick someone else." };
+    if (error instanceof StaffGone) return { success: false, error: "The person you picked no longer works at this branch, so the list is being reloaded. Pick someone else once it shows." };
     if (error instanceof StaffAway) return { success: false, error: error.message }; // time off saved meanwhile
     console.error("Error reassigning booking:", error);
     return { success: false, error: "Failed to reassign the booking" };
